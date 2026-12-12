@@ -92,6 +92,14 @@ def prepare_omni_shot(request: VideoGenerationRequest) -> VideoGenerationRequest
     """Bind the production request and review evidence to actual LTX controls."""
     resolution = request.resolution or "480p"
     width, height = ltx_canvas(request.width, request.height, resolution)
+    plan = request.shot_plan or {}
+    required = set(plan.get("required_engine_capabilities") or [])
+    if required and (not request.reference_image or request.request_mode != "first_frame"):
+        raise GenerationProviderError("Directed LTX shots require the approved first frame")
+    if "multi_character" in required and (plan.get("visible_character_count") or 0) < 2:
+        raise GenerationProviderError("A multi-character LTX shot needs at least two visible character references")
+    if required - {"identity_reference", "motion_control", "performance_control", "multi_character"}:
+        raise GenerationProviderError("Unsupported first-frame LTX shot requirement")
     divisor = math.gcd(width, height)
     return replace(
         request,
@@ -545,6 +553,7 @@ class LocalOmniProvider(ApiVideoProvider):
         request = replace(request, model=request.model or LTX_MODEL)
         files = self._form(request)
         self.last_result_metadata.update(
+            first_frame_review_requirements=list((request.shot_plan or {}).get("required_engine_capabilities") or []),
             local_video_model=omni_configuration_fingerprint(
                 request.resolution, endpoint=self.endpoint, request_mode=request.request_mode,
             ),

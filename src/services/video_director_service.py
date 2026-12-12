@@ -118,11 +118,15 @@ class VideoDirectorService:
             from src.services.local_omni_provider import LTX_FPS, LTX_MAX_SECONDS, ltx_frames
 
             fps, capacity = LTX_FPS, LTX_MAX_SECONDS
-            if specification and (specification.required_engine_capabilities
-                                  or specification.motion_reference_video
-                                  or specification.performance_reference_audio):
+            if specification and (
+                "temporal_keyframes" in specification.required_engine_capabilities
+                or specification.motion_reference_video
+                or specification.performance_reference_audio
+            ):
                 raise ValueError("local_omni only supports first-frame conditioning. "
                                  "Choose a workflow supporting the shot's required controls.")
+            if specification and specification.required_engine_capabilities and not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
+                raise ValueError("Enable video review to verify character and performance requirements for local_omni")
         else:
             fps = max(8, int(settings.GENERATION_VIDEO_MODEL_FPS))
             capacity = min(float(settings.GENERATION_VIDEO_MAX_SECONDS), int(settings.GENERATION_VIDEO_MAX_FRAMES) / fps)

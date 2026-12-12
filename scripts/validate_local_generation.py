@@ -704,6 +704,7 @@ def _video_performance_gates_passed(video_review_report: dict | None) -> bool:
 def render_omni_sample(output: Path, first_frame: Path, description: str, resolution: str, duration: float):
     """Exercise the production candidate pipeline without requiring an approved episode."""
     from src.services.video_director_service import VideoDirectorService
+    from src.services.shot_complexity_service import infer_shot_execution_contract
     from src.tasks.video_tasks import (
         _ComfyVideoGenerator, _generate_quality_video_candidates, _native_audio_enabled,
         _review_final_video_after_postprocess,
@@ -719,6 +720,7 @@ def render_omni_sample(output: Path, first_frame: Path, description: str, resolu
     scene = SimpleNamespace(
         id=1, scene_number=1, project_id=None, image_path=str(first_frame.resolve()),
         visual_description=description, image_prompt=description, dialogue="", audio_path=None,
+        shot_spec=infer_shot_execution_contract(description, "", ["lead"]),
     )
     director = VideoDirectorService(provider="local_omni", duration_override=duration)
     plan = director.plan_scene(scene)

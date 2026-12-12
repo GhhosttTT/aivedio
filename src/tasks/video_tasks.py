@@ -2682,6 +2682,31 @@ def _review_final_video_after_postprocess(
     return quality_report
 
 
+def _first_frame_review_error(review: dict, metadata: dict, metrics: dict) -> str | None:
+    """Require observable evidence for script goals conveyed by the first frame and prompt."""
+    required = set(metadata.get("first_frame_review_requirements") or [])
+    if not required:
+        return None
+    if "identity_reference" in required or "multi_character" in required:
+        opening = metrics.get("start_frame_reference") or {}
+        score = opening.get("score")
+        if (opening.get("status") != "available" or isinstance(score, bool)
+                or not isinstance(score, (int, float)) or not isfinite(score)
+                or score < settings.GENERATION_VIDEO_START_FRAME_REFERENCE_MIN_SCORE
+                or review.get("gate_evidence_complete") is not True):
+            return "First-frame identity evidence is missing or below threshold"
+    if "multi_character" in required and not _video_summary_gate_passes(review.get("character_distinctiveness_gate") or {}):
+        return "First-frame multi-character shot requires a passing character distinctiveness review"
+    if required.intersection({"motion_control", "performance_control"}):
+        if not _video_summary_gate_passes(review.get("video_performance_gate") or {}):
+            return "First-frame motion or performance shot requires a passing performance review"
+    if "motion_control" in required:
+        energy = metrics.get("motion_energy")
+        if isinstance(energy, bool) or not isinstance(energy, (float, int)) or not isfinite(energy) or energy < 0.4:
+            return "First-frame action shot lacks measurable motion"
+    return None
+
+
 def _final_video_acceptance_error(
     final_review: dict,
     gate_ok: bool,
@@ -2933,6 +2958,10 @@ def _final_video_acceptance_error(
                     f"{settings.GENERATION_VIDEO_KEYFRAME_REFERENCE_MIN_SCORE}"
                 )
     provider_metadata = final_review.get("provider_metadata")
+    if isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni":
+        requirement_error = _first_frame_review_error(final_review, provider_metadata, technical_metrics)
+        if requirement_error:
+            return requirement_error
     requested_resolution = (
         str(provider_metadata.get("requested_resolution") or "").lower()
         if isinstance(provider_metadata, dict) else ""

@@ -572,10 +572,12 @@ def test_standalone_omni_validation_uses_production_pipeline_and_same_clip(
         return report
 
     monkeypatch.setattr(review.GenerationReviewService, "review_video", mock_review)
-    result_report = validator.render_omni_sample(output, first, "She slowly turns.", "480p", 2)
+    result_report = validator.render_omni_sample(output, first, "她转身看向窗外。", "480p", 2)
     assert len(requests) == 4
     assert result_report["status"] == "passed"
     clip_path = Path(result_report["video"])
+    metadata = json.loads(clip_path.with_suffix(".quality.json").read_text())["selected_provider_metadata"]
+    assert metadata["first_frame_review_requirements"] == ["identity_reference", "motion_control"]
     digest = validator._sha256(clip_path)
     assert digest == result_report["video_sha256"]
     summary = validator.summarize_validation(output)
@@ -598,3 +600,37 @@ def test_standalone_omni_validation_uses_production_pipeline_and_same_clip(
     assert any(w.code == "sample_validation_omni_clip_missing" for w in warnings)
     monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "https://changed.invalid/v1/videos")
     assert not check([], "local_omni")["local_video_model"]["binding_matches"]
+
+
+def test_first_frame_review_requires_motion_identity_and_separate_faces():
+    from src.tasks.video_tasks import _first_frame_review_error
+
+    metadata = {"first_frame_review_requirements": [
+        "identity_reference", "performance_control", "motion_control", "multi_character",
+    ]}
+    gate = {"status": "passed", "average": 4.8, "min_score": 4.0}
+    review = {"gate_evidence_complete": True, "character_distinctiveness_gate": gate, "video_performance_gate": gate}
+    metrics = {"motion_energy": 4, "start_frame_reference": {"status": "available", "score": 5}}
+    assert _first_frame_review_error(review, metadata, metrics) is None
+    for key in review:
+        assert _first_frame_review_error({**review, key: None}, metadata, metrics)
+    assert _first_frame_review_error(review, metadata, {**metrics, "motion_energy": 0})
+    assert _first_frame_review_error(review, metadata, {**metrics, "start_frame_reference": None})
+
+
+def test_directed_omni_dialogue_keeps_exact_line_and_requires_cast_evidence(job):
+    from src.services.local_omni_provider import prepare_omni_shot
+    from src.services.shot_complexity_service import infer_shot_execution_contract
+    from src.services.video_director_service import VideoDirectorService
+
+    line = "现在还有时间。"
+    scene = SimpleNamespace(visual_description="她沉默片刻", image_prompt="", dialogue=line,
+                            shot_spec=infer_shot_execution_contract("她沉默片刻", line, ["Alice", "Bob"]))
+    director = VideoDirectorService(provider="local_omni")
+    plan = director.plan_scene(scene)
+    assert line in plan.director_prompt
+    request = replace(job, request_mode="first_frame", reference_image="opening.png", shot_plan=plan.as_dict())
+    with pytest.raises(GenerationProviderError, match="multi-character"):
+        prepare_omni_shot(request)
+    plan = director.plan_scene(scene, visible_characters=[{"name": "Alice"}, {"name": "Bob"}])
+    assert prepare_omni_shot(replace(request, shot_plan=plan.as_dict())).fps == 24
