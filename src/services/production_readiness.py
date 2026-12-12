@@ -30,7 +30,8 @@ from src.services.generation_quality_scorecard import (
     build_generation_quality_scorecard,
     production_score_meets_candidate_threshold,
 )
-from src.services.generation_review import invalidate_quality_reports_without_current_media
+from src.services.generation_review import file_hash, invalidate_quality_reports_without_current_media
+from src.services.local_omni_provider import SHORT_EDGES, omni_configuration_fingerprint
 from src.services.production_workflow_profile import ProductionWorkflowProfileService, REQUIRED_IMAGE_PIPELINE_STAGES
 from src.services.quality_loop import build_quality_loop_plan
 from src.services.story_room_quality import StoryRoomQualityService
@@ -230,7 +231,9 @@ class ProductionReadinessService:
             "project_generation_quality": self._project_generation_quality_check(project, warnings),
         }
         sample_warning_start = len(warnings)
-        checks["sample_validation"] = self._sample_validation_check(warnings)
+        checks["sample_validation"] = self._sample_validation_check(
+            warnings, provider, resolution_override, request_mode_override,
+        )
         if len(warnings) > sample_warning_start:
             blockers.append(ReadinessIssue(
                 "sample_validation_not_production_ready",
@@ -249,6 +252,13 @@ class ProductionReadinessService:
 
         action_items = [issue.message for issue in blockers + warnings]
         repair_actions = self._readiness_repair_actions([*blockers, *warnings])
+        if provider == "local_omni":
+            for action in repair_actions:
+                if action["action"] == "run_real_gpu_sample_validation":
+                    action["instructions"] = (
+                        "按 docs/local-omni.md 完成分镜图验收，使用 render-omni-sample 生成样片，"
+                        "再对同一文件执行 compare-baseline、人工复核、summarize 和 acceptance-package。"
+                    )
         status = "blocked" if blockers else ("needs_review" if warnings else "ready")
         return {
             "project_id": project_id,
@@ -1229,8 +1239,16 @@ class ProductionReadinessService:
             "models": models[:20],
         }
 
-    def _sample_validation_check(self, warnings: list[ReadinessIssue]) -> dict:
+    def _sample_validation_check(
+        self, warnings: list[ReadinessIssue], provider=None, resolution=None, request_mode=None,
+    ) -> dict:
+        omni = provider == "local_omni"
+        resolution = resolution or "480p"
         path = storage_manager.base_path / "validation" / "validation_summary.json"
+        if omni and resolution in SHORT_EDGES:
+            dedicated = storage_manager.base_path / "validation-omni" / resolution / path.name
+            if dedicated.is_file():
+                path = dedicated
         if not path.is_file():
             warnings.append(ReadinessIssue(
                 "missing_sample_validation",
@@ -1247,6 +1265,8 @@ class ProductionReadinessService:
             }
         try:
             summary = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(summary, dict):
+                raise ValueError("Expected a validation report object")
         except (OSError, ValueError) as exc:
             warnings.append(ReadinessIssue(
                 "invalid_sample_validation",
@@ -1267,13 +1287,34 @@ class ProductionReadinessService:
         configured_video_registry = str(
             getattr(settings, "COMFYUI_VIDEO_ENGINE_REGISTRY_PATH", "") or ""
         ).strip()
-        local_video_configured = bool(configured_video_workflow or configured_video_registry)
-        current_model = local_video_configuration_fingerprint() if local_video_configured else {}
+        local_video_configured = bool(
+            configured_video_workflow or configured_video_registry or omni or sample_model.get("provider") == "local_omni"
+        )
+        if omni:
+            current_model = omni_configuration_fingerprint(resolution, request_mode=request_mode or "first_frame")
+            coverage = checks.get("local_engine_sample_coverage")
+            candidate = path.parent / "omni-shot" / "clip.mp4"
+            if not (
+                checks.get("video_workflow_ready") is True
+                and checks.get("local_engine_sample_coverage_passed") is True
+                and isinstance(coverage, dict) and coverage.get("passed") is True
+                and coverage.get("passed_engines") == ["local_omni"]
+                and candidate.is_file() and coverage.get("candidate_sha256") == file_hash(candidate)
+            ):
+                warnings.append(ReadinessIssue(
+                    "sample_validation_omni_clip_missing",
+                    "Validate the LTX clip from render-omni-sample against the baseline and human review.",
+                    severity="warning",
+                ))
+        else:
+            current_model = local_video_configuration_fingerprint() if local_video_configured else {}
         model_binding_present = bool(sample_model.get("fingerprint"))
         model_binding_matches = (
             model_binding_present
             and bool(current_model.get("fingerprint"))
             and sample_model.get("fingerprint") == current_model.get("fingerprint")
+            and (not omni or (sample_model == current_model and bool(current_model.get("endpoint_sha256"))))
+            and (omni or sample_model.get("provider") != "local_omni")
         )
         if local_video_configured and not model_binding_present:
             warnings.append(ReadinessIssue(
@@ -1490,10 +1531,11 @@ class ProductionReadinessService:
                 "sample": sample_model,
                 "current": current_model,
                 "binding_present": model_binding_present,
-                "binding_matches": model_binding_matches if configured_video_workflow else None,
+                "binding_matches": model_binding_matches if local_video_configured else None,
             },
             "checks": {
                 "render_profile": checks.get("render_profile"),
+                "local_engine_sample_coverage": checks.get("local_engine_sample_coverage"),
                 "render_profile_passed": checks.get("render_profile_passed"),
                 "render_workflow_parameters_passed": checks.get("render_workflow_parameters_passed"),
                 "sample_coverage": checks.get("sample_coverage"),

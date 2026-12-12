@@ -2538,7 +2538,7 @@ def _video_selection_components(candidate: dict) -> dict[str, float]:
 def _review_final_video_after_postprocess(
     video_path: str,
     scene: Scene,
-    project_id: int,
+    project_id: int | None,
     db,
     *,
     quality_report: dict,
@@ -2556,11 +2556,11 @@ def _review_final_video_after_postprocess(
         video_path, scene.image_path,
     )
     provider_metadata = quality_report.get("selected_provider_metadata")
-    end_frame_reference = _scene_end_frame_path(project_id, scene.id)
     first_frame_only = (
         isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
     )
-    if not first_frame_only and Path(end_frame_reference).is_file():
+    end_frame_reference = None if first_frame_only else _scene_end_frame_path(project_id, scene.id)
+    if end_frame_reference and Path(end_frame_reference).is_file():
         technical_metrics["end_frame_reference"] = video_end_frame_reference_metrics(
             video_path, end_frame_reference,
         )
@@ -3278,7 +3278,7 @@ def _local_engine_diversity_summary(svd_service, candidates: list[dict]) -> dict
 def _generate_quality_video_candidates(
     svd_service,
     scene: Scene,
-    project_id: int,
+    project_id: int | None,
     output_path: str,
     db,
     *,
@@ -3288,13 +3288,14 @@ def _generate_quality_video_candidates(
     noise_aug_strength: float,
     shot_plan: VideoShotPlan | None = None,
     repair_action: str | None = None,
+    sample_reference: str | None = None,
 ) -> tuple[str, dict]:
     shot_plan_payload = shot_plan.as_dict() if shot_plan else None
     budget = video_quality_budget(repair_action, shot_plan_payload)
     max_refinement_passes = max(0, min(budget.refinement_passes, 4))
     strongest_budget = budget
     reviewer = GenerationReviewService()
-    reference = _reference_for_scene(scene, project_id, db)
+    reference = sample_reference if project_id is None else _reference_for_scene(scene, project_id, db)
     scene_payload = _scene_review_payload(scene, project_id, db)
     base_quality_pipeline = video_quality_pipeline(shot_plan_payload, repair_action)
     candidate_scene = {

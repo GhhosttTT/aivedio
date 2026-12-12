@@ -524,3 +524,77 @@ def test_ltx_grid_rounds_up_temporal_coverage_and_preserves_orientation():
     assert ltx_frames(3.6, 24) == 89
     assert ltx_canvas(1920, 1080, "1080p") == (1920, 1088)
     assert ltx_canvas(768, 1344, "720p") == (736, 1280)
+
+
+def test_standalone_omni_validation_uses_production_pipeline_and_same_clip(
+    server, tmp_path, monkeypatch,
+):
+    from scripts import validate_local_generation as validator
+    from src.config import settings
+    from src.services import generation_review as review
+    from src.services.production_readiness import ProductionReadinessService, storage_manager
+
+    requests, responses = server
+    monkeypatch.setattr(settings, "GENERATION_WIDTH", 768)
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 1344)
+    monkeypatch.setattr(settings, "GENERATION_MIN_QUALITY_PASSES", 1)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_CANDIDATES", 1)
+    monkeypatch.setattr(settings, "GENERATION_MAX_VIDEO_CANDIDATES", 1)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_REFINEMENT_PASSES", 0)
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path)
+    output = tmp_path / "validation-omni" / "480p"
+    video = tmp_path / "worker.mp4"
+    media = clip(video, size="480x832")
+    first = tmp_path / "first.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-frames:v", "1", str(first)], check=True)
+    responses.extend([
+        httpx.Response(200, json={"data": [{"id": LTX_MODEL}]}),
+        httpx.Response(200, json=JOB), httpx.Response(200, json=JOB), result(media),
+    ])
+
+    def mock_review(self, path, scene, report_path, reference):
+        assert reference == str(first.resolve())
+        def scores(features):
+            return {name: {"score": 5, "evidence": "visible throughout the sample"} for name in features}
+        scores_by_gate = scores(["facial_identity", "identity_consistency", "temporal_consistency",
+                                 "story_match", "composition", "aesthetic_quality", "visual_integrity"])
+        scores_by_gate.update(
+            video_aesthetic_scores=scores(review.VIDEO_AESTHETIC_FEATURES),
+            platform_reference_scores=scores(review.PLATFORM_REFERENCE_FEATURES),
+            video_performance_scores=scores(review.VIDEO_PERFORMANCE_FEATURES),
+        )
+        report = {
+            "status": "passed", "average": 5, "video_sha256": review.file_hash(Path(path)),
+            "batches": [{"platform_score": 5, "review": scores_by_gate}],
+        }
+        review.write_report(report_path, report)
+        return report
+
+    monkeypatch.setattr(review.GenerationReviewService, "review_video", mock_review)
+    result_report = validator.render_omni_sample(output, first, "She slowly turns.", "480p", 2)
+    assert len(requests) == 4
+    assert result_report["status"] == "passed"
+    clip_path = Path(result_report["video"])
+    digest = validator._sha256(clip_path)
+    assert digest == result_report["video_sha256"]
+    summary = validator.summarize_validation(output)
+    assert summary["checks"]["video_workflow_ready"]
+    assert not summary["checks"]["temporal_keyframes_required"]
+    assert not summary["checks"]["local_engine_sample_coverage_passed"]
+    review.write_report(output / "manual_review.json", {"clip": {"candidate_video": "omni-shot/clip.mp4"}})
+    review.write_report(output / "seed_dance_baseline_comparison.json", {"candidate_sha256": digest})
+    summary = validator.summarize_validation(output)
+    assert summary["checks"]["local_engine_sample_coverage_passed"]
+    assert summary["status"] != "ready_for_seed_dance_candidate"
+    review.write_report(output / "validation_summary.json", summary)
+    check = ProductionReadinessService(None)._sample_validation_check
+    warnings = []
+    assert check(warnings, "local_omni")["local_video_model"]["binding_matches"]
+    assert not any(w.code == "sample_validation_omni_clip_missing" for w in warnings)
+    clip_path.write_bytes(b"replacement")
+    assert not validator.summarize_validation(output)["checks"]["local_engine_sample_coverage_passed"]
+    check(warnings, "local_omni")
+    assert any(w.code == "sample_validation_omni_clip_missing" for w in warnings)
+    monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "https://changed.invalid/v1/videos")
+    assert not check([], "local_omni")["local_video_model"]["binding_matches"]

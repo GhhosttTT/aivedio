@@ -787,6 +787,70 @@ def test_compare_baseline_cli_writes_contact_sheet_to_output(tmp_path, monkeypat
     assert report["contact_sheet_path"].endswith("seed_dance_contact_sheet.png")
 
 
+def test_omni_summary_requires_matching_worker_output_and_reviews(tmp_path, monkeypatch):
+    from src.services.local_omni_provider import LTX_MODEL, omni_configuration_fingerprint
+
+    monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "http://worker.test/v1/videos")
+    monkeypatch.setattr(validator.settings, "GENERATION_VIDEO_MID_KEYFRAME_ENABLED", True)
+    model = omni_configuration_fingerprint("480p")
+    write_json(tmp_path / "preflight.json", {"status": "ready_for_live_test"})
+    write_json(tmp_path / "render.json", rendered_cases(*PRODUCTION_CASE_IDS))
+    write_json(tmp_path / "image_review.json", passed_image_review(*PRODUCTION_CASE_IDS))
+    baseline = passed_seed_dance_baseline(tmp_path)
+    digest = baseline["candidate_sha256"]
+    clip = tmp_path / "omni-shot" / "clip.mp4"
+    clip.parent.mkdir()
+    validator.Path(baseline["candidate_video_path"]).rename(clip)
+    baseline["candidate_video_path"] = str(clip)
+    write_json(tmp_path / "seed_dance_baseline_comparison.json", baseline)
+    manual = passed_manual_review(*PRODUCTION_CASE_IDS)
+    manual["clip"]["candidate_video"] = "omni-shot/clip.mp4"
+    write_json(tmp_path / "manual_review.json", manual)
+    write_json(tmp_path / "video_review.json", {**passed_video_review(), "video_sha256": digest})
+    engine = {
+        "status": "ready_for_production_video_test",
+        "provider": {
+            "provider": "local_omni", "status": "configured", "checks": {"model_served": True},
+            "configuration": {"resolution": "480p", "local_video_model": model},
+        },
+    }
+    write_json(tmp_path / "production_video_engine_preflight.json", engine)
+    summary = validator.summarize_validation(tmp_path)
+    assert not summary["checks"]["local_engine_sample_coverage_passed"]
+    assert summary["status"] != "ready_for_seed_dance_candidate"
+    metadata = {
+        "provider_name": "local_omni", "provider_status": "completed", "provider_model": LTX_MODEL,
+        "requested_num_frames": 49, "local_video_model": model, "output_validation_status": "passed",
+        "request_contract": {
+            "model": LTX_MODEL, "width": 480, "height": 832, "duration_seconds": 2, "fps": 24,
+            "request_mode": "first_frame", "resolution": "480p", "output_format": "mp4", "has_reference_image": True,
+        },
+    }
+    quality = {
+        "status": "passed", "video_sha256": digest, "selected_provider_metadata": metadata,
+        "final_video_review": {
+            **passed_final_video_review(None), "video_sha256": digest,
+            "provider_metadata": metadata, "gate_evidence_complete": True,
+            "request_contract_audit": {"status": "passed"},
+            "technical_metrics": {
+                "status": "available", "fps": 24, "width": 480, "height": 832, "video_frame_count": 49,
+            },
+        },
+    }
+    write_json(clip.with_suffix(".quality.json"), quality)
+    assert validator.summarize_validation(tmp_path)["status"] == "ready_for_seed_dance_candidate"
+    metadata["local_video_model"] = omni_configuration_fingerprint("720p")
+    write_json(clip.with_suffix(".quality.json"), quality)
+    assert not validator.summarize_validation(tmp_path)["checks"]["local_engine_sample_coverage_passed"]
+    metadata["local_video_model"] = model
+    write_json(clip.with_suffix(".quality.json"), quality)
+    write_json(tmp_path / "video_review.json", {**passed_video_review(), "video_sha256": "other"})
+    assert not validator.summarize_validation(tmp_path)["checks"]["local_engine_sample_coverage_passed"]
+    (tmp_path / "production_video_engine_preflight.json").unlink()
+    write_json(tmp_path / "video_workflow_preflight.json", {"status": "ready_for_live_test"})
+    assert not validator.summarize_validation(tmp_path)["checks"]["video_workflow_ready"]
+
+
 def test_validation_summary_accepts_seed_dance_candidate(tmp_path):
     write_json(tmp_path / "preflight.json", {"status": "ready_for_live_test"})
     write_json(tmp_path / "video_workflow_preflight.json", {"status": "ready_for_live_test"})

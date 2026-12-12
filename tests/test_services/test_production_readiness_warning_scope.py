@@ -21,7 +21,7 @@ def test_non_sample_warnings_do_not_create_sample_validation_blocker(monkeypatch
         "_reviewer_check", "_project_generation_quality_check",
     ):
         monkeypatch.setattr(service, method, lambda *args, **kwargs: {"status": "passed"})
-    monkeypatch.setattr(service, "_sample_validation_check", lambda warnings: {"status": "passed"})
+    monkeypatch.setattr(service, "_sample_validation_check", lambda warnings, *_: {"status": "passed"})
 
     report = service.build_report(1, include_engine_preflight=False)
 

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 
@@ -22,6 +23,10 @@ from src.config import settings
 from src.services.generation_provider import ImageGenerationRequest, LocalComfyUIProvider, _extract_workflow_image_metadata
 from src.services.comfyui_service import ComfyUIService
 from src.services.image_quality_service import ImageQualitySelector
+from src.services.local_omni_provider import (
+    LTX_FPS, LTX_MAX_SECONDS, LTX_MODEL, SHORT_EDGES, LocalOmniProvider, ltx_frames,
+    omni_configuration_fingerprint,
+)
 from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
@@ -696,6 +701,60 @@ def _video_performance_gates_passed(video_review_report: dict | None) -> bool:
     return True
 
 
+def render_omni_sample(output: Path, first_frame: Path, description: str, resolution: str, duration: float):
+    """Exercise the production candidate pipeline without requiring an approved episode."""
+    from src.services.video_director_service import VideoDirectorService
+    from src.tasks.video_tasks import (
+        _ComfyVideoGenerator, _generate_quality_video_candidates, _native_audio_enabled,
+        _review_final_video_after_postprocess,
+    )
+
+    if not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
+        raise ValueError("Enable GENERATION_REQUIRE_VIDEO_REVIEW to validate production samples")
+    if not first_frame.is_file() or not description.strip():
+        raise ValueError("Provide a first frame and a shot description")
+    sample = output / "omni-shot"
+    if sample.exists():
+        raise FileExistsError(f"Archive the existing sample directory or use a new --output: {sample}")
+    scene = SimpleNamespace(
+        id=1, scene_number=1, project_id=None, image_path=str(first_frame.resolve()),
+        visual_description=description, image_prompt=description, dialogue="", audio_path=None,
+    )
+    director = VideoDirectorService(provider="local_omni", duration_override=duration)
+    plan = director.plan_scene(scene)
+    if plan.shot_role == "establishing":
+        raise ValueError("Describe a character action or reaction so the sample can be scored for performance")
+    preflight_report = preflight_production_video_engine(
+        provider_override="local_omni", resolution_override=resolution, duration_override=duration,
+    )
+    if preflight_report["status"] != "ready_for_production_video_test":
+        return preflight_report
+    # Keep a new run from mixing partial evidence with an earlier approval.
+    sample.mkdir(parents=True, exist_ok=False)
+    write_report(output / "production_video_engine_preflight.json", preflight_report)
+    worker = LocalOmniProvider()
+    generator = _ComfyVideoGenerator(
+        scene, worker, shot_plan=plan, provider_options={"RESOLUTION": resolution},
+    )
+    source, quality = _generate_quality_video_candidates(
+        generator, scene, None, str(sample / "source.mp4"), None,
+        num_frames=plan.num_frames, fps=plan.fps, motion_bucket_id=plan.motion_bucket_id,
+        noise_aug_strength=plan.noise_aug_strength, shot_plan=plan, sample_reference=scene.image_path,
+    )
+    clip = director.normalize_clip(
+        source, str(sample / "clip.mp4"), plan.target_duration_seconds,
+        preserve_audio=_native_audio_enabled("local_omni"), preserve_provider_quality=True,
+    )
+    if Path(clip) != sample / "clip.mp4":
+        raise ValueError("Sample normalization did not produce the expected output")
+    reviewed = _review_final_video_after_postprocess(
+        clip, scene, None, None, quality_report=quality, reference=scene.image_path, shot_plan=plan,
+    )
+    final = reviewed["final_video_review"]
+    write_report(output / "video_review.json", _read_json(Path(final["review_path"])))
+    return {"status": final["status"], "video": clip, "video_sha256": final["video_sha256"]}
+
+
 def _quality_reports(output: Path) -> dict[str, dict]:
     reports = {}
     for path in sorted(output.rglob("*.quality.json")):
@@ -727,6 +786,68 @@ def _final_video_reviews(quality_reports: dict[str, dict]) -> list[dict]:
         if isinstance(review, dict):
             reviews.append({"source_report": source, **review})
     return reviews
+
+
+def _omni_clip_matches(report, model, digest):
+    """A model probe alone cannot certify a generated clip."""
+    final = report.get("final_video_review")
+    if not isinstance(final, dict) or report.get("status") != "passed" or final.get("error"):
+        return False
+    metadata = final.get("provider_metadata")
+    metrics = final.get("technical_metrics")
+    audit = final.get("request_contract_audit")
+    if not all(isinstance(item, dict) for item in (metadata, metrics, audit)):
+        return False
+    contract = metadata.get("request_contract")
+    if not isinstance(contract, dict):
+        return False
+    duration = contract.get("duration_seconds")
+    if not isinstance(duration, (int, float)) or not 1 <= duration <= LTX_MAX_SECONDS:
+        return False
+    width, height = contract.get("width"), contract.get("height")
+    if not all(isinstance(v, int) and v > 0 and v % 32 == 0 for v in (width, height)):
+        return False
+    return (
+        report.get("video_sha256") == final.get("video_sha256") == digest
+        and report.get("selected_provider_metadata") == metadata
+        and metadata.get("provider_name") == "local_omni"
+        and metadata.get("local_video_model") == model
+        and metadata.get("provider_model") == contract.get("model") == LTX_MODEL
+        and metadata.get("provider_status") == "completed"
+        and metadata.get("output_validation_status") == "passed"
+        and contract.get("has_reference_image") is True
+        and contract.get("request_mode") == "first_frame"
+        and contract.get("resolution") == model.get("resolution")
+        and contract.get("output_format") == "mp4"
+        and metrics.get("status") == "available"
+        and metrics.get("width") == width and metrics.get("height") == height
+        and min(width, height) == model.get("short_edge")
+        and metrics.get("fps") == contract.get("fps") == LTX_FPS
+        and metrics.get("video_frame_count") == metadata.get("requested_num_frames") == ltx_frames(duration, LTX_FPS)
+        and audit.get("status") == "passed"
+        and final.get("gate_evidence_complete") is True
+        and final.get("status") == "passed"
+    )
+
+
+def _omni_sample_coverage(model, quality_reports, video_review, comparison, manual_review, output):
+    """Tie the worker, VLM review, baseline and human approval to the same bytes."""
+    digest = comparison.get("candidate_sha256") if isinstance(comparison, dict) else None
+    human_clip = _manual_clip_review(manual_review).get("candidate_video")
+    path = output / "omni-shot" / "clip.mp4"
+    matched = bool(
+        isinstance(digest, str) and len(digest) == 64
+        and isinstance(video_review, dict) and video_review.get("video_sha256") == digest
+        and isinstance(human_clip, str) and (output / human_clip).resolve() == path.resolve()
+        and path.is_file() and _sha256(path) == digest
+        and _omni_clip_matches(quality_reports.get("omni-shot/clip.quality.json", {}), model, digest)
+    )
+    return {
+        "applicable": True, "required": ["local_omni"], "passed": matched,
+        "passed_engines": ["local_omni"] if matched else [],
+        "missing": [] if matched else ["local_omni"], "failed": [], "uncovered_capabilities": {},
+        "candidate_sha256": digest if matched else None,
+    }
 
 
 def _local_engine_id_from_metadata(metadata: dict | None) -> str:
@@ -1306,13 +1427,19 @@ def summarize_validation(output: Path):
         "action_items": [],
         "calibration_recommendations": [],
     }
-    provider = (
-        production_video_engine_report.get("provider", {}).get("provider")
-        if isinstance(production_video_engine_report, dict)
-        and isinstance(production_video_engine_report.get("provider"), dict)
-        else ""
-    )
-    if str(provider).strip().lower() == "local_comfyui":
+    if not isinstance(production_video_engine_report, dict):
+        production_video_engine_report = {}
+    provider_report = production_video_engine_report.get("provider")
+    provider_report = provider_report if isinstance(provider_report, dict) else {}
+    provider = str(provider_report.get("provider") or "").strip().lower()
+    omni = provider == "local_omni" or (output / "omni-shot").is_dir()
+    if omni:
+        configuration = provider_report.get("configuration")
+        configuration = configuration if isinstance(configuration, dict) else {}
+        resolution = configuration.get("resolution")
+        model = omni_configuration_fingerprint(resolution) if isinstance(resolution, str) and resolution in SHORT_EDGES else {}
+        report["local_video_model"] = model
+    elif provider == "local_comfyui":
         workflow_report = production_video_engine_report.get("workflow", {})
         report["local_video_model"] = local_video_configuration_fingerprint(
             workflow_report.get("workflow_path")
@@ -1320,7 +1447,7 @@ def summarize_validation(output: Path):
             else None
         )
     checks = report["checks"]
-    temporal_keyframes_required = bool(settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED)
+    temporal_keyframes_required = not omni and bool(settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED)
     local_model_report = (
         production_video_engine_report.get("local_model")
         if isinstance(production_video_engine_report, dict)
@@ -1357,6 +1484,15 @@ def summarize_validation(output: Path):
         video_workflow_report
         and video_workflow_report.get("status") in {"ready_for_live_test", "skipped"}
     )
+    if omni:
+        worker_checks = provider_report.get("checks")
+        checks["video_workflow_ready"] = bool(
+            provider_report.get("provider") == "local_omni"
+            and production_video_engine_report.get("status") == "ready_for_production_video_test"
+            and provider_report.get("status") == "configured"
+            and isinstance(worker_checks, dict) and worker_checks.get("model_served") is True
+            and configuration.get("local_video_model") == model and model.get("endpoint_sha256")
+        )
     checks["images_rendered"] = bool(render_report and render_report.get("status") == "rendered_pending_human_review")
     rendered_cases = render_report.get("cases", []) if isinstance(render_report, dict) else []
     rendered_case_ids = _case_ids(rendered_cases)
@@ -1406,9 +1542,14 @@ def summarize_validation(output: Path):
     checks["video_performance_gate_passed"] = _video_performance_gates_passed(video_review_report)
     checks["final_normalized_video_review_count"] = len(final_video_reviews)
     checks["final_normalized_video_review_passed"] = _final_video_reviews_passed(final_video_reviews)
-    checks["local_engine_sample_coverage"] = _local_engine_sample_coverage(
-        report.get("local_video_model"), quality_reports
-    )
+    if omni:
+        checks["local_engine_sample_coverage"] = _omni_sample_coverage(
+            model, quality_reports, video_review_report, baseline_comparison_report, manual_review, output,
+        )
+    else:
+        checks["local_engine_sample_coverage"] = _local_engine_sample_coverage(
+            report.get("local_video_model"), quality_reports
+        )
     checks["local_engine_sample_coverage_passed"] = checks["local_engine_sample_coverage"]["passed"]
     checks["composition_review_count"] = len(composition_reviews)
     checks["composition_review_passed"] = _composition_reviews_passed(composition_reviews)
@@ -1493,7 +1634,9 @@ def summarize_validation(output: Path):
 
     if not checks["environment_ready"]:
         report["action_items"].append("Run preflight and fix ffmpeg/ffprobe/model/ComfyUI/llama.cpp readiness before judging quality.")
-    if not checks["video_workflow_ready"]:
+    if omni and not checks["video_workflow_ready"]:
+        report["action_items"].append("Run preflight-production-video --provider local_omni with the selected resolution.")
+    elif not checks["video_workflow_ready"]:
         report["action_items"].append("Run preflight-video-workflow and fix workflow placeholders, nodes, models, or output nodes.")
     if not checks["temporal_keyframe_model_capability_passed"]:
         report["action_items"].append(
@@ -1537,7 +1680,11 @@ def summarize_validation(output: Path):
             "Improve rendered keyframes until image platform-reference review passes Seed Dance gap, premium casting, "
             "mobile frame value, production design, and scroll-stop appeal."
         )
-    if not checks["video_review_passed"]:
+    if omni and not checks["video_review_passed"]:
+        report["action_items"].append(
+            "Inspect the normalized LTX clip review and resolve failed technical, identity, motion or acting checks."
+        )
+    elif not checks["video_review_passed"]:
         report["action_items"].append(
             "Run review-video on a generated clip and pass identity/temporal/platform/aesthetic/platform-reference/"
             "character-distinctiveness/performance gates; fix identity drift, same-face characters, flicker, temporal breaks, "
@@ -1547,7 +1694,11 @@ def summarize_validation(output: Path):
         report["action_items"].append(
             "Fix final normalized video review failures from production .quality.json reports before accepting sample quality."
         )
-    if not checks["local_engine_sample_coverage_passed"]:
+    if omni and not checks["local_engine_sample_coverage_passed"]:
+        report["action_items"].append(
+            "Run render-omni-sample and use its reviewed clip for both compare-baseline and manual review."
+        )
+    elif not checks["local_engine_sample_coverage_passed"]:
         coverage = checks["local_engine_sample_coverage"]
         unresolved = coverage["missing"] + coverage["failed"]
         report["action_items"].append(
@@ -1817,7 +1968,7 @@ def build_manual_review_template(output: Path) -> dict:
             "watched_full_clip": False,
             "watched_seed_dance_contact_sheet": False,
             "seed_dance_contact_sheet": contact_sheet,
-            "candidate_video": None,
+            "candidate_video": "omni-shot/clip.mp4" if (output / "omni-shot" / "clip.mp4").is_file() else None,
             "issue_tags": [],
             "blocking_issues": [],
             "note": "",
@@ -1957,6 +2108,7 @@ def _build_acceptance_markdown(package: dict) -> str:
     for key in (
         "environment_ready",
         "video_workflow_ready",
+        "local_engine_sample_coverage_passed",
         "images_rendered",
         "render_profile_passed",
         "render_workflow_parameters_passed",
@@ -2328,7 +2480,11 @@ def build_quality_loop_package(output: Path, max_actions: int = 5) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["preflight", "preflight-video-workflow", "preflight-production-video", "render-images", "review-images", "review-video", "compare-baseline", "summarize", "manual-review-template", "quality-loop", "acceptance-package"], nargs="?", default="preflight")
+    parser.add_argument("mode", choices=["preflight", "preflight-video-workflow", "preflight-production-video", "render-omni-sample", "render-images", "review-images", "review-video", "compare-baseline", "summarize", "manual-review-template", "quality-loop", "acceptance-package"], nargs="?", default="preflight")
+    parser.add_argument("--provider", choices=["local_omni", "local_comfyui"], help="Video preflight override")
+    parser.add_argument("--resolution", choices=list(SHORT_EDGES), help="Video preflight or sample resolution")
+    parser.add_argument("--duration", type=float, help="Sample duration in seconds")
+    parser.add_argument("--first-frame", type=Path, help="Approved local scene image for the LTX sample")
     parser.add_argument("--base-url", help="ComfyUI address on the GPU machine")
     parser.add_argument("--cases", default="examples/local_generation_cases.json")
     parser.add_argument("--output", type=Path, default=Path("storage/validation"))
@@ -2346,6 +2502,7 @@ def main():
     parser.add_argument("--production-search", action="store_true", help="Use production candidate selection, refinement, postprocess and review for render-images")
     parser.add_argument("--max-actions", type=int, default=5, help="Maximum automatic repairs to select for quality-loop")
     args = parser.parse_args()
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.mode == "preflight":
         report = preflight(args.base_url)
@@ -2354,8 +2511,18 @@ def main():
         report = preflight_video_workflow(args.base_url, args.video_workflow)
         write_report(args.output / "video_workflow_preflight.json", report)
     elif args.mode == "preflight-production-video":
-        report = preflight_production_video_engine(args.base_url, args.video_workflow)
+        report = preflight_production_video_engine(
+            args.base_url, args.video_workflow, provider_override=args.provider,
+            resolution_override=args.resolution, duration_override=args.duration,
+        )
         write_report(args.output / "production_video_engine_preflight.json", report)
+    elif args.mode == "render-omni-sample":
+        if not args.description or not args.first_frame or args.provider not in (None, "local_omni"):
+            parser.error("render-omni-sample needs --first-frame and --description and uses local_omni")
+        report = render_omni_sample(
+            args.output, args.first_frame, args.description,
+            args.resolution or "480p", 3.0 if args.duration is None else args.duration,
+        )
     elif args.mode == "render-images":
         report = render_images(
             json.loads(Path(args.cases).read_text(encoding="utf-8")),
@@ -2397,7 +2564,7 @@ def main():
         report = build_acceptance_package(args.output)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["status"] in {
-        "ready_for_live_test", "rendered_pending_human_review", "passed",
+        "ready_for_live_test", "ready_for_production_video_test", "rendered_pending_human_review", "passed",
         "ready_for_seed_dance_candidate", "can_auto_repair", "setup_required",
         "manual_review_required", "ready", "template",
     } else 1
