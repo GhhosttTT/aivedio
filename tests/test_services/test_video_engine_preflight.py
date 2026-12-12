@@ -599,7 +599,8 @@ def test_local_video_model_fingerprint_changes_when_native_sampling_changes(monk
     assert baseline["fingerprint"] != changed["fingerprint"]
 
 
-def test_local_video_registry_fingerprint_binds_all_routable_workflows(monkeypatch, tmp_path):
+@pytest.mark.parametrize("explicit", [True, False])
+def test_local_video_registry_fingerprint_binds_all_routable_workflows(monkeypatch, tmp_path, explicit):
     import json
     from src.services import video_engine_preflight as module
 
@@ -618,7 +619,7 @@ def test_local_video_registry_fingerprint_binds_all_routable_workflows(monkeypat
         "id": "ltx",
         "model_profile": "ltx_2_keyframes",
         "workflow_path": "ltx.json",
-        "bindings_path": "ltx.bindings.json",
+        **({"bindings_path": "ltx.bindings.json"} if explicit else {}),
         "capabilities": {"temporal_keyframes": True},
     }]}), encoding="utf-8")
     monkeypatch.setattr(module.settings, "GENERATION_VIDEO_MODEL_FPS", 24)
@@ -626,6 +627,8 @@ def test_local_video_registry_fingerprint_binds_all_routable_workflows(monkeypat
     monkeypatch.setattr(module.settings, "GENERATION_VIDEO_MID_KEYFRAME_ENABLED", True)
     monkeypatch.setattr(module.settings, "COMFYUI_VIDEO_ENGINE_REGISTRY_PATH", str(registry))
 
+    monkeypatch.setattr(module.settings, "COMFYUI_VIDEO_BINDINGS_PATH", "")
+    assert module.load_local_video_engine_registry(registry)[0]["bindings_path"] == str(bindings.resolve())
     baseline = module.local_video_configuration_fingerprint()
     bindings.write_text('{"version":3}', encoding="utf-8")
     changed = module.local_video_configuration_fingerprint()

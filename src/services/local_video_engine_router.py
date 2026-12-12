@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from src.config import settings
+from src.services.video_workflow_binding import resolve_video_binding_path
+
 
 LOCAL_VIDEO_ENGINE_CAPABILITIES = frozenset({
     "identity_reference",
@@ -205,16 +208,19 @@ def load_local_video_engine_registry(path: str | Path) -> list[dict[str, Any]]:
             "cpu_offload": bool(runtime.get("cpu_offload", False)),
             "sequential_only": bool(runtime.get("sequential_only", False)),
         }
+        workflow = _resolved_file(
+            item.get("workflow_path"), base_dir=registry_path.parent, label=f"{engine_id} workflow_path",
+        )
+        binding = (
+            _resolved_file(bindings_path, base_dir=registry_path.parent, label=f"{engine_id} bindings_path")
+            if str(bindings_path or "").strip()
+            else resolve_video_binding_path(workflow, settings.COMFYUI_VIDEO_BINDINGS_PATH)
+        )
         normalized.append({
             "id": engine_id,
             "model_profile": model_profile,
-            "workflow_path": _resolved_file(
-                item.get("workflow_path"), base_dir=registry_path.parent, label=f"{engine_id} workflow_path",
-            ),
-            "bindings_path": (
-                _resolved_file(bindings_path, base_dir=registry_path.parent, label=f"{engine_id} bindings_path")
-                if str(bindings_path or "").strip() else None
-            ),
+            "workflow_path": workflow,
+            "bindings_path": str(binding) if binding else None,
             "capabilities": {str(key): value for key, value in capabilities.items()},
             "priority": int(item.get("priority") or 0),
             "runtime": normalized_runtime,
