@@ -2567,6 +2567,7 @@ def test_motion_edits_retain_opening_frame_and_reject_stale_updates(setup):
     scene.audio_path = "voice.wav"
     scene.audio_duration = 1.1
     scene.image_prompt = "sealed letter"
+    Image.new("RGB", (64, 64), "blue").save(scene.image_path)
     db.query(Project).one().final_video_path = "final.mp4"
     db.commit()
     url = "/api/projects/1/scenes/1"
@@ -2580,6 +2581,18 @@ def test_motion_edits_retain_opening_frame_and_reject_stale_updates(setup):
     assert scene.audio_path == "voice.wav" and scene.audio_duration == 1.1
     assert not scene.video_path and not scene.project.final_video_path
     assert scene.shot_spec["motion_tracks"] == tracks
+    assert client.put(url, json={**payload, "previous_motion_tracks": tracks,
+                                 "visual_description": "cloud"}).status_code == 409
+    assert client.put(url, json={**payload, "previous_motion_tracks": tracks,
+                                 "shot_spec": {"motion_tracks": tracks, "duration_seconds": 2}}).status_code == 200
+    db.expire_all()
+    assert scene.image_path == "old.png" and scene.audio_path == "voice.wav"
+    from src.services.motion_tracks import require_scene_opening
+    require_scene_opening(scene)
+    Image.new("RGB", (64, 64), "green").save(scene.image_path)
+    with pytest.raises(ValueError, match="首帧已改变"):
+        require_scene_opening(scene)
+    assert client.put(url, json={**payload, "previous_motion_tracks": tracks}).status_code == 409
     assert client.put(url, json=payload).status_code == 409
     payload.pop("previous_motion_tracks")
     for proposal in [None, {}, {"motion_tracks": []}]:

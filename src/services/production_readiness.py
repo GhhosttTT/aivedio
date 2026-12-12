@@ -658,6 +658,7 @@ class ProductionReadinessService:
             try:
                 if provider != "local_comfyui" or scene is None:
                     raise ValueError("运动轨迹需要 local_comfyui 和已保存的镜头")
+                motion_tracks.require_scene_opening(scene)
                 names = self._visible_character_names(scene, item)
                 plan = director.plan_scene(scene, visible_characters=[{"name": name} for name in names])
                 if not motion_tracks.plan_tracks(plan.as_dict()):

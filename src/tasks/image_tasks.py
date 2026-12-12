@@ -12,6 +12,7 @@ from typing import Optional
 from src.database.database import get_db
 from src.database.models import Character, Project, ProjectStatus, Scene, Task as TaskModel
 from src.models.shot_specification import ShotSpecification
+from src.services.motion_tracks import scene_tracks
 from src.config import settings
 from src.services.character_identity_service import CharacterIdentityService, load_identity_spec
 from src.services.character_turnaround_album import CharacterTurnaroundAlbumService
@@ -481,6 +482,8 @@ def prepare_generation_task(self, project_id: int, task_id: int, compile_images:
             if reviewed.get("status") != "passed":
                 from src.services.script_generator import ScriptGenerator
 
+                if any(scene_tracks(scene) for scene in scenes):
+                    raise ValueError("剧本含运动轨迹，请保留首帧并手动处理剧本审核意见")
                 parsed_script = {
                     "script": json.loads(project.script).get("script", "") if project.script else "",
                     "characters": [
@@ -520,6 +523,8 @@ def prepare_generation_task(self, project_id: int, task_id: int, compile_images:
         require_passed(reviewed)
         if compile_images:
             for scene in scenes:
+                if scene_tracks(scene):
+                    continue
                 _prepare_prompt(scene, project_id, scene.image_prompt or scene.visual_description, db, compiler)
         return {"prepared": len(scenes), "complexity": complexity}
     finally:
@@ -1402,6 +1407,8 @@ def generate_image_task(
             raise ValueError(f"鍒嗛暅涓嶅瓨鍦? {scene_id}")
 
         try:
+            if scene_tracks(scene):
+                raise ValueError("请先移除运动轨迹，再重新生成首帧")
             try:
                 compiled, character = _prepare_prompt(scene, project_id, prompt, db)
             except Exception as exc:

@@ -350,3 +350,20 @@ class TestTaskSignatures:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_trajectory_production_keeps_approved_images_in_mixed_and_all_tracked_batches():
+    orchestrator = TaskOrchestrator(Mock(spec=Session))
+    scenes = [Mock(spec=Scene, id=i, image_prompt="a shot", shot_spec=None) for i in range(1, 4)]
+    tracked = {"motion_tracks": [{"points": [{"x": 0, "y": 0.5, "t": 0}, {"x": 0.6, "y": 0.5, "t": 1}]}]}
+    scenes[1].shot_spec = tracked
+    from src.tasks.image_tasks import generate_image_task
+    with patch.object(generate_image_task, "si", wraps=generate_image_task.si) as enqueue:
+        orchestrator._build_task_chain(1, 1, scenes, True, True, False, False, False, None)
+        assert [call.args[0] for call in enqueue.call_args_list] == [1, 3]
+        assert orchestrator._calculate_total_steps(3, True, True, False, False, protected_frames=1) == 8
+        enqueue.reset_mock()
+        for scene in scenes:
+            scene.shot_spec = tracked
+        orchestrator._build_task_chain(1, 1, scenes, True, True, False, False, False, None)
+        enqueue.assert_not_called()

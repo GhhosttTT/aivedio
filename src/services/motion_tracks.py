@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 
 from src.models.shot_specification import MotionTrack
 
@@ -19,6 +20,25 @@ def plan_tracks(plan: dict | None) -> list:
 
 def scene_tracks(scene) -> list:
     return plan_tracks({"shot_spec": getattr(scene, "shot_spec", None)})
+
+
+def require_scene_opening(scene):
+    """Verify the exact image that was present when the artist saved the path."""
+    if not scene_tracks(scene):
+        return
+    path = getattr(scene, "image_path", None)
+    if not path or not Path(path).is_file():
+        raise ValueError("运动轨迹缺少首帧，请重新生成首帧并确认轨迹")
+    script = getattr(getattr(scene, "project", None), "script", None)
+    if not isinstance(script, str):
+        return
+    item = next((item for item in json.loads(script).get("scenes", [])
+                 if isinstance(item, dict) and item.get("scene_number") == scene.scene_number), {})
+    expected = item.get("motion_track_opening_sha256")
+    if expected:
+        from src.services.generation_review import file_hash
+        if file_hash(Path(path)) != expected:
+            raise ValueError("运动轨迹的首帧已改变，请核对新图并重新绘制轨迹")
 
 
 def require_track_canvas(width: int, height: int):

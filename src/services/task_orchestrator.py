@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from src.config import settings
 from src.database.models import Project, Scene, Task as TaskModel, TaskStatus, ProjectStatus
 from src.services.script_generator import MIN_PRODUCTION_SCENES
-from src.services.motion_tracks import scene_tracks
+from src.services.motion_tracks import require_scene_opening, scene_tracks
 from src.services.production_readiness import ProductionReadinessService
 from src.services.production_workflow_profile import ProductionWorkflowProfileService
 from src.services.generation_review import write_report
@@ -179,6 +179,12 @@ class TaskOrchestrator:
             raise ValueError("运动轨迹镜头不支持合并生成")
         if multi_shot is True and normalized_mode in {"", "reference", "reference_to_video"}:
             effective_request_mode = "multi_shot"
+        protected_frames = 0
+        if generate_images or generate_videos:
+            for scene in scenes:
+                if scene_tracks(scene):
+                    require_scene_opening(scene)
+                    protected_frames += 1
         # SVD fallback is an explicit draft-only escape hatch. It must never
         # bypass the production readiness and engine contracts for final video.
         fallback_draft = bool(
@@ -277,6 +283,7 @@ class TaskOrchestrator:
                 generate_audios, generate_subtitles,
                 sequence_level_multi_shot=bool(sequence_level_multi_shot),
                 draft_only=bool(draft and generate_videos and not draft_task_id and not draft_task_ids),
+                protected_frames=protected_frames,
             ),
         )
         self.db.add(task_model)
@@ -462,6 +469,10 @@ class TaskOrchestrator:
             if (scene_number, stage) in scene_stages:
                 raise ValueError("同一分镜每轮仅支持一个画面返工和一个音频返工")
             scene_stages.add((scene_number, stage))
+            if action in image_actions and scene_tracks(scene):
+                raise ValueError("请先移除运动轨迹，再重新生成首帧")
+            if action in video_actions:
+                require_scene_opening(scene)
             if action in video_actions and not scene.image_path:
                 raise ValueError("视频返工需要先有已通过的关键帧，请先重做关键帧。")
             if action in audio_actions and not scene.dialogue:
@@ -592,6 +603,7 @@ class TaskOrchestrator:
         generate_subtitles: bool,
         sequence_level_multi_shot: bool = False,
         draft_only: bool = False,
+        protected_frames: int = 0,
     ) -> int:
         """
         计算总步骤数
@@ -608,7 +620,7 @@ class TaskOrchestrator:
         """
         steps = 0
         if generate_images:
-            steps += scene_count
+            steps += scene_count - protected_frames
         if generate_videos:
             steps += 1 if sequence_level_multi_shot and scene_count > 1 else scene_count
         if generate_audios:
@@ -672,7 +684,8 @@ class TaskOrchestrator:
         Returns:
             chain: Celery 任务链
         """
-        tasks = [prepare_generation_task.si(project_id, task_id, generate_images)]
+        image_scenes = [scene for scene in scenes if not scene_tracks(scene)] if generate_images else []
+        tasks = [prepare_generation_task.si(project_id, task_id, bool(image_scenes))]
         video_options = {
             key: value for key, value in {
                 "provider": provider,
@@ -696,7 +709,7 @@ class TaskOrchestrator:
         }
         
         # 1. 图像生成任务（并行）
-        if generate_images:
+        if image_scenes:
             image_tasks = chain(*[
                 generate_image_task.si(
                     scene.id,
@@ -704,7 +717,7 @@ class TaskOrchestrator:
                     project_id,
                     task_id
                 )
-                for scene in scenes
+                for scene in image_scenes
             ])
             tasks.append(image_tasks)
         

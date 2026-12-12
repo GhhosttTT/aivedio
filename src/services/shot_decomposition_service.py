@@ -79,9 +79,17 @@ class ShotDecompositionService:
             .order_by(Scene.scene_number.desc())
             .all()
         )
+        tracked_numbers = {
+            item.get("scene_number") for item in script_items if isinstance(item, dict) and plan_tracks(item)
+        }
         for later in later_scenes:
+            keep_opening = later.scene_number in tracked_numbers
             later.scene_number += delta
-            self._clear_media(later)
+            if keep_opening:
+                later.video_path = None
+                later.subtitle_path = None
+            else:
+                self._clear_media(later)
 
         rebuilt_script = []
         source_script_item = None

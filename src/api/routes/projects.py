@@ -2712,22 +2712,34 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             if any(state.get("character_name") not in visible_characters for state in states):
                 raise HTTPException(422, "可见角色已改变，请同时更新或清空镜头规格")
 
-    tracks_only = (
-        new_spec.motion_tracks != stored.motion_tracks
-        and stored.model_dump(exclude={"motion_tracks"}) == new_spec.model_dump(exclude={"motion_tracks"})
-        and scene.visual_description.strip() == request.visual_description.strip()
-        and (scene.dialogue or "").strip() == (request.dialogue or "").strip()
+    same_scene = (
+        scene.visual_description.strip() == request.visual_description.strip()
         and (scene.character_name or None) == speaker
         and existing_visible == visible_characters
     )
+    same_dialogue = (scene.dialogue or "").strip() == (request.dialogue or "").strip()
+    keep_opening = bool(stored.motion_tracks or new_spec.motion_tracks) and same_scene and (
+        stored.keyframe_contract() == new_spec.keyframe_contract()
+    )
+    opening_hash = None
+    if new_spec.motion_tracks:
+        if not keep_opening:
+            raise HTTPException(409, "首帧内容已修改，请先移除运动轨迹，生成新首帧后再绘制")
+        if not scene.image_path or not Path(scene.image_path).is_file():
+            raise HTTPException(409, "请先生成首帧，再绘制运动轨迹")
+        opening_hash = file_hash(Path(scene.image_path))
+        expected = (script_item or {}).get("motion_track_opening_sha256")
+        if expected and expected != opening_hash and stored.motion_tracks == new_spec.motion_tracks:
+            raise HTTPException(409, "运动轨迹的首帧已改变，请先核对新图并重新绘制轨迹")
     scene.visual_description = request.visual_description.strip()
     scene.dialogue = request.dialogue.strip() if request.dialogue else None
     scene.character_name = speaker
     # A track is drawn on the approved opening frame and only affects the video.
     scene.video_path = None
-    if not tracks_only:
+    if not keep_opening:
         scene.image_prompt = None
         scene.image_path = None
+    if not keep_opening or not same_dialogue:
         scene.audio_path = scene.subtitle_path = None
         scene.audio_duration = None
     project.final_video_path = None
@@ -2750,6 +2762,10 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
                 script_item.pop("shot_spec", None)
             else:
                 script_item["shot_spec"] = request.shot_spec.model_dump()
+        if opening_hash:
+            script_item["motion_track_opening_sha256"] = opening_hash
+        else:
+            script_item.pop("motion_track_opening_sha256", None)
         # Compare the whole script atomically so two concurrent edits to different
         # shots cannot overwrite one another after the per-track check above.
         with db_session.no_autoflush:

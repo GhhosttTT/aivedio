@@ -3710,6 +3710,7 @@ def generate_video_task(
         if not scene.image_path or not Path(scene.image_path).is_file():
             raise ValueError(f"Scene image file is missing: {scene_id}: {scene.image_path or '<empty>'}")
 
+        motion_tracks.require_scene_opening(scene)
         video_path = str(kwargs.get("output_path") or get_scene_video_path(project_id, scene_id))
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "svd_generation"})
 
