@@ -171,7 +171,9 @@ def test_audio_alignment_mirrors_crossfade_overlap(monkeypatch, tmp_path):
     assert result.endswith("track.wav")
     assert len(calls) == 3
     final_filter = calls[-1][calls[-1].index("-filter_complex") + 1]
-    assert "acrossfade=d=0.120000" in final_filter
+    assert "afade=t=out:ss=90240:ns=5760" in final_filter
+    assert "afade=t=in:ss=0:ns=5760,adelay=90240S:all=1" in final_filter
+    assert "amix=inputs=2:normalize=0" in final_filter
 
 
 def test_alignment_failure_cleans_temporary_tracks(monkeypatch, tmp_path):

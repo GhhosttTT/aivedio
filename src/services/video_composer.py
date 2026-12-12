@@ -842,7 +842,6 @@ class VideoComposer:
         runs = []
         run_start = 0.0
         current_video = video_labels[0]
-        current_audio = audio_labels[0] if preserve_audio else None
         elapsed = durations[0]
         for index in range(1, len(video_files)):
             timing = timeline[index]
@@ -859,13 +858,6 @@ class VideoComposer:
                 runs.append(current_video)
                 run_start = timing.video_start
                 current_video = video_labels[index]
-            if preserve_audio:
-                next_audio = f"txa{index}"
-                filters.append(
-                    f"[{current_audio}][{audio_labels[index]}]{self._audio_join(timing.audio_overlap)},"
-                    f"apad,atrim=duration={timing.end:.6f},asetpts=PTS-STARTPTS[{next_audio}]"
-                )
-                current_audio = next_audio
             elapsed = timing.end
 
         if runs:
@@ -876,7 +868,9 @@ class VideoComposer:
                 + f"concat=n={len(runs)}:v=1:a=0,settb=1/{fps},setpts=N[{current_video}]"
             )
 
-        if preserve_audio and current_audio:
+        current_audio = None
+        if preserve_audio:
+            current_audio = self._mix_timed_audio(filters, audio_labels, timeline)
             normalized_audio = "ta_normalized"
             filters.append(
                 f"[{current_audio}]apad,atrim=duration={elapsed:.6f},"
@@ -889,6 +883,9 @@ class VideoComposer:
             "ffmpeg", *inputs,
             "-filter_complex", ";".join(filters),
             "-map", f"[{current_video}]",
+            # Older concat filters advertise no output frame rate. A time
+            # base alone still lets the encoder choose 25 fps for a 24 fps edit.
+            "-r:v", str(fps),
             *self._production_video_encode_args(preserve_audio, preserve_provider_quality, target_geometry),
             "-y", output_path,
         ]
@@ -1067,16 +1064,10 @@ class VideoComposer:
                 except subprocess.CalledProcessError as exc:
                     raise VideoComposerError(f"Scene audio alignment failed: {exc.stderr}") from exc
                 aligned_paths.append(aligned)
-            transition_durations = None
-            if editing_plan:
-                if len(editing_plan) != len(aligned_paths):
-                    raise ValueError("Editing plan must contain one entry per audio segment")
-                transition_durations = [timing.audio_overlap for timing in timeline[1:]]
+            if editing_plan and len(editing_plan) != len(aligned_paths):
+                raise ValueError("Editing plan must contain one entry per audio segment")
             return self._concat_audio(
-                aligned_paths,
-                str(output),
-                transition_durations=transition_durations,
-                transition_end_seconds=[timing.end for timing in timeline[1:]] if editing_plan else None,
+                aligned_paths, str(output), timeline=timeline if editing_plan else None,
             )
 
     @staticmethod
@@ -1084,12 +1075,35 @@ class VideoComposer:
         return transition_audio_overlap(plan)
 
     @staticmethod
-    def _audio_join(duration: float) -> str:
-        if not math.isfinite(duration) or not 0 <= duration <= 0.12:
-            raise ValueError("Audio transition duration must be finite and within 0-0.12 seconds")
-        if duration == 0:
-            return "concat=n=2:v=0:a=1"
-        return f"acrossfade=d={duration:.6f}:c1=tri:c2=tri"
+    def _mix_timed_audio(filters: list[str], labels: list[str], timeline: List[SceneTiming]) -> str:
+        """Place each voice on the absolute 48 kHz clock with complementary linear fades."""
+        if not labels or len(labels) != len(timeline):
+            raise ValueError("Audio timeline must contain one entry per segment")
+        sources = []
+        for index, (label, timing) in enumerate(zip(labels, timeline)):
+            if not 0 <= timing.audio_overlap <= 0.12 or not 0 <= timing.audio_start < timing.end:
+                raise ValueError("Invalid audio transition or start time")
+            delay = round(timing.audio_start * 48000)
+            length = round(timing.duration * 48000)
+            fade_in = round(timing.audio_overlap * 48000)
+            chain = [f"atrim=end_sample={length}", "asetpts=N/SR/TB"]
+            if fade_in:
+                chain.append(f"afade=t=in:ss=0:ns={fade_in}")
+            if index + 1 < len(timeline):
+                # Only fade where the next voice actually overlaps this one.
+                fade_out = min(length, delay + length - round(timeline[index + 1].audio_start * 48000))
+                if fade_out > 0 and timeline[index + 1].audio_overlap > 0:
+                    chain.append(f"afade=t=out:ss={length - fade_out}:ns={fade_out}")
+            if delay:
+                chain.append(f"adelay={delay}S:all=1")
+            filters.append(f"[{label}]" + ",".join(chain) + f"[voice{index}]")
+            sources.append(f"[voice{index}]")
+        total = round(timeline[-1].end * 48000)
+        filters.append(
+            "".join(sources) + f"amix=inputs={len(labels)}:normalize=0:duration=longest,"
+            f"apad=whole_len={total},atrim=end_sample={total},asetpts=N/SR/TB[dialogue]"
+        )
+        return "dialogue"
 
     @staticmethod
     def _audio_concat_codec_args(output_path: str) -> list[str]:
@@ -1106,8 +1120,7 @@ class VideoComposer:
         self,
         audio_files: List[str],
         output_path: str,
-        transition_durations: Optional[List[float]] = None,
-        transition_end_seconds: Optional[List[float]] = None,
+        timeline: Optional[List[SceneTiming]] = None,
     ) -> str:
         """
         拼接多个音频文件
@@ -1131,31 +1144,10 @@ class VideoComposer:
                     abs_path = Path(audio_file).resolve().as_posix().replace("'", "'\\''")
                     f.write(f"file '{abs_path}'\n")
             
-            if transition_durations:
-                if len(transition_durations) != len(audio_files) - 1:
-                    raise ValueError("Transition durations must cover each audio boundary")
-                if transition_end_seconds is not None and (
-                    len(transition_end_seconds) != len(transition_durations)
-                    or any(not math.isfinite(end) or end <= 0 for end in transition_end_seconds)
-                ):
-                    raise ValueError("Transition ends must cover each boundary with a finite positive time")
+            if timeline:
                 inputs = [argument for audio_file in audio_files for argument in ("-i", audio_file)]
                 filters = []
-                current = "0:a"
-                for index, duration in enumerate(transition_durations, start=1):
-                    output_label = f"af{index}"
-                    # Re-anchor every cut to the video clock. Padding only the
-                    # final track lets each dialogue pre-lap shorten all later
-                    # shots again, accumulating an audible sync error.
-                    alignment = (
-                        f",apad,atrim=duration={transition_end_seconds[index - 1]:.6f},asetpts=PTS-STARTPTS"
-                        if transition_end_seconds is not None else ""
-                    )
-                    filters.append(
-                        f"[{current}][{index}:a]{self._audio_join(float(duration))}"
-                        f"{alignment}[{output_label}]"
-                    )
-                    current = output_label
+                current = self._mix_timed_audio(filters, [f"{i}:a" for i in range(len(audio_files))], timeline)
                 cmd = [
                     "ffmpeg", *inputs, "-filter_complex", ";".join(filters),
                     "-map", f"[{current}]",

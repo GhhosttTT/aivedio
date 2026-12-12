@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 from types import SimpleNamespace
 
+from src.config import settings
 from src.services.video_composer import (
     VideoComposer,
     VideoComposerError,
@@ -238,7 +239,9 @@ class TestVideoComposer:
         filter_graph = command[command.index("-filter_complex") + 1]
         assert "xfade=" not in filter_graph
         assert "concat=n=2:v=1:a=0" in filter_graph
-        assert "acrossfade=d=0.080000" in filter_graph
+        assert "afade=t=out:ss=92160:ns=3840" in filter_graph
+        assert "afade=t=in:ss=0:ns=3840,adelay=92160S:all=1" in filter_graph
+        assert command[command.index("-r:v") + 1] == str(settings.GENERATION_VIDEO_OUTPUT_FPS)
         assert "apad,atrim=duration=4.000000" in filter_graph
 
     def test_concat_videos_preserves_high_bit_depth_when_requested(self, service, tmp_path):

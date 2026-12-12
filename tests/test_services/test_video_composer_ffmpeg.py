@@ -274,7 +274,7 @@ def test_mixed_edits_keep_every_shot_dialogue_and_subtitle_on_the_frame_grid(
     from types import SimpleNamespace
     from src.config import settings
     from src.services.subtitle_quality_service import assess_subtitle_timeline
-    from src.tasks.composition_tasks import _merge_subtitles
+    from src.services.subtitle_timeline import merge_subtitles
 
     monkeypatch.setattr(settings, "GENERATION_WIDTH", 160)
     monkeypatch.setattr(settings, "GENERATION_HEIGHT", 96)
@@ -337,7 +337,7 @@ def test_mixed_edits_keep_every_shot_dialogue_and_subtitle_on_the_frame_grid(
     cue.write_text("1\n00:00:00,800 --> 00:00:00,870\n水声\n", encoding="utf-8")
     scenes = [SimpleNamespace(video_path=p, subtitle_path=cue) for p in clips]
     merged = tmp_path / "merged.srt"
-    _merge_subtitles([], str(merged), scenes, composer, editing_plan=plan, timeline=timeline)
+    merge_subtitles([], str(merged), scenes, composer, editing_plan=plan, timeline=timeline)
     entries = assess_subtitle_timeline(merged.read_text(encoding="utf-8"))["entries"]
     assert [cue["start"] for cue in entries] == pytest.approx(expected, abs=0.001)
     with pytest.raises(VideoComposerError, match="does not match the edit"):
