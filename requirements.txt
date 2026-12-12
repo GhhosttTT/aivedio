@@ -22,6 +22,7 @@ llama-cpp-python>=0.3.16,<0.4
 Pillow==12.3.0
 opencv-python==4.8.1.78
 rapidocr-onnxruntime==1.2.3
+onnxruntime>=1.17,<2
 # OpenCV/RapidOCR wheels currently require the NumPy 1.x ABI.
 numpy<2
 

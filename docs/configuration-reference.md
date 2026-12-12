@@ -7,7 +7,7 @@
 
 另有少量由脚本或适配器直接读取、不属于 `Settings` 的变量（如 `DEFAULT_ADMIN_*`、`ENCRYPTION_KEY`），见 `.env.example`。
 
-共 315 项，按变量前缀分组。
+共 316 项，按变量前缀分组。
 
 ## 目录
 
@@ -45,7 +45,7 @@
 - [GENERATION_STEP](#generation_step)（1 项）
 - [GENERATION_STEPS](#generation_steps)（1 项）
 - [GENERATION_TURNAROUND](#generation_turnaround)（1 项）
-- [GENERATION_VIDEO](#generation_video)（64 项）
+- [GENERATION_VIDEO](#generation_video)（65 项）
 - [GENERATION_WIDTH](#generation_width)（1 项）
 - [GPU](#gpu)（1 项）
 - [HAILUO](#hailuo)（2 项）
@@ -429,6 +429,7 @@
 | `GENERATION_VIDEO_OUTPUT_FPS` | `int` | `24` |
 | `GENERATION_VIDEO_PERFORMANCE_MIN_SCORE` | `float` | `4.0` |
 | `GENERATION_VIDEO_PLATFORM_MIN_SCORE` | `float` | `4.1` |
+| `GENERATION_VIDEO_POSE_MODEL_PATH` | `str` | `models/pose/rtmo-s.onnx` |
 | `GENERATION_VIDEO_POSTPROCESS` | `bool` | `True` |
 | `GENERATION_VIDEO_REFINEMENT_PASSES` | `int` | `2` |
 | `GENERATION_VIDEO_START_FRAME_REFERENCE_MIN_SCORE` | `float` | `2.5` |

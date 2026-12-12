@@ -171,6 +171,7 @@ class Settings(BaseSettings):
     # Minimum temporal motion-trajectory adherence for driven animation models.
     GENERATION_VIDEO_DRIVING_MOTION_MIN_SCORE: float = 2.8
     GENERATION_VIDEO_DRIVING_MOTION_MIN_DIRECTION_SIMILARITY: float = 0.15
+    GENERATION_VIDEO_POSE_MODEL_PATH: str = "models/pose/rtmo-s.onnx"
     # Ignore small baseline score movement as measurement noise; larger drops block delivery.
     GENERATION_SEED_DANCE_BASELINE_REGRESSION_TOLERANCE: float = 0.05
     GENERATION_VIDEO_AESTHETIC_FEATURE_MIN_SCORE: float = 4.0

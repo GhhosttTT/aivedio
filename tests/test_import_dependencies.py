@@ -26,6 +26,7 @@ IMPORTS = {
     "llama_cpp": ("llama-cpp-python", "required"),
     "loguru": ("loguru", "required"),
     "numpy": ("numpy", "required"),
+    "onnxruntime": ("onnxruntime", "required"),
     "openai": ("openai", "optional"),
     "prometheus_client": ("prometheus-client", "required"),
     "psutil": ("psutil", "required"),
