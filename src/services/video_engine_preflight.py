@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.config import settings
+from src.services import motion_tracks
 from src.services.comfyui_service import ComfyUIService, COMFYUI_MODEL_ASSET_INPUTS
 from src.services.local_video_engine_router import (
     evaluate_local_video_engine_fleet,
@@ -48,6 +49,7 @@ from src.services.local_omni_provider import (
 
 
 VIDEO_WORKFLOW_PLACEHOLDERS = {
+    motion_tracks.CONTROL,
     "prompt", "positive_prompt", "negative_prompt", "reference_image", "image",
     "start_image", "first_frame", "end_image", "last_frame",
     "width", "height", "duration_seconds", "fps", "seed", "output_prefix",
@@ -139,6 +141,15 @@ LOCAL_VIDEO_MODEL_PROFILES = {
         "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY["hunyuanvideo_1_5_keyframes"]),
         "reason": "Keyframe-aware HunyuanVideo 1.5 candidate; the workflow must expose real frame-indexed conditioning.",
     },
+    motion_tracks.PROFILE: {
+        "label": "LTX-2.5 Motion Track IC-LoRA",
+        "production_ready": True,
+        "minimum_model_fps": 24,
+        "quality_tier": "high_quality_candidate",
+        "supports_temporal_keyframes": False,
+        "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY[motion_tracks.PROFILE]),
+        "reason": "Specialist for an approved opening frame and explicit sparse tracks. Validate samples on the target GPU.",
+    },
     "ltx_2_keyframes": {
         "label": "LTX-2 Keyframes",
         "production_ready": True,
@@ -226,7 +237,9 @@ def inspect_local_video_model(
     raw = json.dumps(workflow, ensure_ascii=False).lower()
     detected = "unknown"
     wan_marker = "wan2.2" in raw or "wan_2_2" in raw or "wan2_2" in raw
-    if any(marker in raw for marker in ("wan2.2-animate", "wan2_2_animate", "wan_2_2_animate", "wan-animate", "wan_animate", "wananimate")):
+    if motion_tracks.has_track_graph(workflow):
+        detected = motion_tracks.PROFILE
+    elif any(marker in raw for marker in ("wan2.2-animate", "wan2_2_animate", "wan_2_2_animate", "wan-animate", "wan_animate", "wananimate")):
         detected = "wan_2_2_animate"
     elif any(marker in raw for marker in ("hunyuanvideo-avatar", "hunyuanvideo_avatar", "hunyuanvideoavatar")):
         detected = "hunyuanvideo_avatar"
@@ -306,6 +319,7 @@ def inspect_local_video_model(
         return report
     if (
         settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED
+        and requested != motion_tracks.PROFILE
         and not report["supports_temporal_keyframes"]
     ):
         report["action_items"].append(
@@ -321,6 +335,15 @@ def inspect_local_video_model(
         )
         return report
     required_frames = math.ceil(report["target_duration_seconds"] * report["model_fps"])
+    if requested == motion_tracks.PROFILE:
+        try:
+            motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
+            required_frames = motion_tracks.track_frame_count(
+                report["target_duration_seconds"], report["model_fps"], 10000,
+            )
+        except ValueError as exc:
+            report["action_items"].append(str(exc))
+            return report
     report["required_target_frames"] = required_frames
     if report["max_frames"] < required_frames:
         report["action_items"].append(
@@ -576,6 +599,11 @@ def preflight_video_workflow(
         def has_control(names: set[str]) -> bool:
             return bool(names & placeholder_set) or binding_has_control(binding_manifest, names)
 
+        tracked = motion_tracks.has_track_graph(workflow)
+        if tracked:
+            checks["has_motion_track_control"] = motion_tracks.direct_track_binding(workflow, binding_manifest)
+            if not checks["has_motion_track_control"]:
+                report["action_items"].append("Bind motion_tracks_json directly to LTXVDrawTracks.tracks")
         outputs = likely_video_outputs(workflow)
         report["placeholders"] = placeholders
         report["recognized_placeholders"] = sorted(VIDEO_WORKFLOW_PLACEHOLDERS)
@@ -638,10 +666,13 @@ def preflight_video_workflow(
             "has_output_prefix_control", "quality_controls_effective",
             "spatial_prompt_fallback_effective", "has_likely_video_output",
         ]
-        if settings.GENERATION_VIDEO_END_FRAME_ENABLED:
-            contract_required.append("has_end_frame_placeholder")
-        if settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED:
-            contract_required.append("has_temporal_keyframe_control")
+        if tracked:
+            contract_required.append("has_motion_track_control")
+        else:
+            if settings.GENERATION_VIDEO_END_FRAME_ENABLED:
+                contract_required.append("has_end_frame_placeholder")
+            if settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED:
+                contract_required.append("has_temporal_keyframe_control")
         report["required_checks"] = list(contract_required)
         if not all(checks.get(key) for key in contract_required):
             checks["comfyui_preflight"] = False
@@ -655,7 +686,19 @@ def preflight_video_workflow(
                 "prompt_directive": "premium short-drama video quality validation",
                 "negative_directive": "cheap filter, low-budget lighting, unstable face",
             }
-            resolved = service._replace_workflow_placeholders(workflow, {
+            fps = settings.GENERATION_VIDEO_MODEL_FPS
+            frames = math.ceil(settings.GENERATION_VIDEO_TARGET_SECONDS * fps)
+            payload = ""
+            if tracked:
+                frames = motion_tracks.track_frame_count(
+                    settings.GENERATION_VIDEO_TARGET_SECONDS, fps, settings.GENERATION_VIDEO_MAX_FRAMES,
+                )
+                payload = motion_tracks.track_payload(
+                    [{"points": [{"t": 0, "x": 0.25, "y": 0.5}, {"t": 1, "x": 0.75, "y": 0.5}]}],
+                    frames, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT,
+                )
+            values = {
+                motion_tracks.CONTROL: payload,
                 "prompt": "validation cinematic short-drama shot",
                 "positive_prompt": "validation cinematic short-drama shot",
                 "negative_prompt": "flicker, warped face, bad motion",
@@ -674,16 +717,12 @@ def preflight_video_workflow(
                 "reference_video_count": 0,
                 "reference_audio_count": 0,
                 "keyframe_images": ["validation_mid.png"],
-                "keyframe_indices": [max(1, math.ceil(
-                    settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                ) // 2)],
+                "keyframe_indices": [max(1, frames // 2)],
                 "keyframe_strengths": [0.85],
                 "keyframe_roles": ["performance_peak"],
                 "keyframe_images_json": json.dumps([{
                     "path": "validation_mid.png",
-                    "frame_index": max(1, math.ceil(
-                        settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                    ) // 2),
+                    "frame_index": max(1, frames // 2),
                     "strength": 0.85,
                     "role": "performance_peak",
                 }]),
@@ -691,9 +730,9 @@ def preflight_video_workflow(
                 "width": settings.GENERATION_WIDTH,
                 "height": settings.GENERATION_HEIGHT,
                 "duration_seconds": settings.GENERATION_VIDEO_TARGET_SECONDS,
-                "num_frames": math.ceil(settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS),
-                "video_frames": math.ceil(settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS),
-                "frame_count": math.ceil(settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS),
+                "num_frames": frames,
+                "video_frames": frames,
+                "frame_count": frames,
                 "fps": settings.GENERATION_VIDEO_MODEL_FPS,
                 "seed": 31001,
                 "output_prefix": "validation_video",
@@ -718,54 +757,15 @@ def preflight_video_workflow(
                 "continuity_image": "validation_previous_last_frame.png",
                 "previous_last_frame": "validation_previous_last_frame.png",
                 "continuity_reference_fallback": "",
-            })
+            }
+            resolved = service._replace_workflow_placeholders(workflow, values)
             if binding_manifest.get("status") == "configured":
-                resolved = apply_video_workflow_bindings(resolved, binding_manifest, {
-                    "prompt": "validation cinematic short-drama shot",
-                    "positive_prompt": "validation cinematic short-drama shot",
-                    "negative_prompt": "flicker, warped face, bad motion",
-                    "reference_image": "validation_reference.png",
-                    "image": "validation_reference.png",
-                    "start_image": "validation_reference.png",
-                    "first_frame": "validation_reference.png",
-                    "end_image": "validation_end.png",
-                    "last_frame": "validation_end.png",
-                    "continuity_reference_image": "validation_previous_last_frame.png",
-                    "continuity_image": "validation_previous_last_frame.png",
-                    "previous_last_frame": "validation_previous_last_frame.png",
-                    "reference_images_json": json.dumps(["validation_reference.png"]),
-                    "driving_video": "validation_driving.mp4",
-                    "performance_audio": "validation_performance.wav",
-                    "keyframe_images": ["validation_mid.png"],
-                    "keyframe_indices": [max(1, math.ceil(
-                        settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                    ) // 2)],
-                    "keyframe_strengths": [0.85],
-                    "keyframe_roles": ["performance_peak"],
-                    "keyframe_images_json": json.dumps([{
-                        "path": "validation_mid.png",
-                        "frame_index": max(1, math.ceil(
-                            settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                        ) // 2),
-                        "strength": 0.85,
-                        "role": "performance_peak",
-                    }]),
-                    "keyframe_count": 1,
-                    "width": settings.GENERATION_WIDTH,
-                    "height": settings.GENERATION_HEIGHT,
-                    "num_frames": math.ceil(
-                        settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                    ),
-                    "video_frames": math.ceil(
-                        settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                    ),
-                    "frame_count": math.ceil(
-                        settings.GENERATION_VIDEO_TARGET_SECONDS * settings.GENERATION_VIDEO_MODEL_FPS
-                    ),
-                    "fps": settings.GENERATION_VIDEO_MODEL_FPS,
-                    "seed": 31001,
-                    "output_prefix": "validation_video",
-                })
+                resolved = apply_video_workflow_bindings(resolved, binding_manifest, values)
+            if tracked:
+                report["motion_track_output"] = motion_tracks.verify_resolved_tracks(
+                    resolved, payload, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT, frames, fps,
+                    settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(),
+                )
             report["comfyui_contract"] = service.preflight(resolved)
             checks["comfyui_preflight"] = True
             stats = service.client.get(service.base_url + "/system_stats")
@@ -931,6 +931,10 @@ def preflight_local_video_engine_registry(
             )
         workflow_checks = workflow_report.get("checks", {})
         profile = str(model_report.get("profile") or engine.get("model_profile") or "").strip().lower()
+        if declared.get("motion_tracks") and (
+            profile != motion_tracks.PROFILE or not workflow_report.get("motion_track_output")
+        ):
+            capability_issues.append("motion_tracks needs a connected LTX-2.5 motion track workflow")
         if (
             profile == "hunyuanvideo_avatar"
             and declared.get("performance_control")

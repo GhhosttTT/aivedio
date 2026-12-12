@@ -1,0 +1,182 @@
+"""Time-indexed first-frame tracks for LTX-2.5 Motion Track IC-LoRA."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+
+from src.models.shot_specification import MotionTrack
+
+PROFILE = "ltx_2_5_motion_tracks"
+CONTROL = "motion_tracks_json"
+
+
+def plan_tracks(plan: dict | None) -> list:
+    spec = (plan or {}).get("shot_spec")
+    return (spec.get("motion_tracks") or []) if isinstance(spec, dict) else []
+
+
+def track_frame_count(duration: float, fps: int, limit: int) -> int:
+    if fps < 24 or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("LTX motion tracks require at least 24 native fps and a positive duration")
+    frames = max(9, 8 * math.ceil((duration * fps - 1) / 8) + 1)
+    if frames > min(10000, limit):
+        raise ValueError(f"LTX motion track requires {frames} frames, above the configured native frame budget")
+    return frames
+
+
+def sample_tracks(tracks: list, frames: int, width: int, height: int) -> list[list[dict]]:
+    """Piecewise linear timing avoids spline overshoot and preserves intentional holds."""
+    if not 1 <= len(tracks) <= 8 or not 2 <= frames <= 10000 or min(width, height) < 2:
+        raise ValueError("Invalid motion track count, frame count or dimensions")
+    result = []
+    for track in tracks:
+        points = MotionTrack.model_validate(track).points
+        path = []
+        segment = 0
+        for index in range(frames):
+            t = index / (frames - 1)
+            while points[segment + 1].t < t:
+                segment += 1
+            a, b = points[segment:segment + 2]
+            alpha = (t - a.t) / (b.t - a.t)
+            path.append({
+                "x": round((a.x + (b.x - a.x) * alpha) * (width - 1), 3),
+                "y": round((a.y + (b.y - a.y) * alpha) * (height - 1), 3),
+            })
+        if len({(p["x"], p["y"]) for p in path}) == 1:
+            raise ValueError("Motion track has no movement at the rendered frame rate")
+        result.append(path)
+    return result
+
+
+def track_payload(tracks, frames, width, height):
+    return json.dumps(sample_tracks(tracks, frames, width, height), separators=(",", ":"))
+
+
+def track_signature(tracks, frames, width, height):
+    raw = track_payload(tracks, frames, width, height)
+    return {"sha256": hashlib.sha256(raw.encode()).hexdigest(), "frame_count": frames,
+            "width": width, "height": height, "track_count": len(tracks)}
+
+
+def has_track_graph(graph: dict) -> bool:
+    return isinstance(graph, dict) and any(isinstance(n, dict) and n.get("class_type") == "LTXVDrawTracks" for n in graph.values())
+
+
+def tracked_output(graph: dict, requested_output: str = "") -> str:
+    """Find a saved sampler result driven by the tracks. Exclude the tracks preview."""
+    def kind(node_id):
+        return graph.get(node_id, {}).get("class_type")
+
+    def inputs(node_id):
+        return graph[node_id].get("inputs") or {}
+
+    def upstream(node_id, ports):
+        for name in ports:
+            link = inputs(node_id).get(name)
+            if isinstance(link, list) and len(link) == 2 and isinstance(link[1], int) and str(link[0]) in graph:
+                yield str(link[0])
+
+    def path(node_id, ports, connections):
+        seen = set()
+        pending = list(upstream(node_id, ports))
+        while pending:
+            parent = pending.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            pending.extend(upstream(parent, connections.get(kind(parent), ())))
+        return seen
+
+    def enabled(node_id, name):
+        value = inputs(node_id).get(name, 1)
+        if isinstance(value, list):
+            value = next((inputs(i).get("value") for i in upstream(node_id, [name])), None)
+        return isinstance(value, (int, float)) and value > 0
+
+    def filename(node_id, name):
+        value = inputs(node_id).get(name)
+        if isinstance(value, list):
+            value = next((inputs(i).get("value") for i in upstream(node_id, [name])), None)
+        return str(value or "").lower().replace("_", "-")
+
+    draws = [i for i in graph if kind(i) == "LTXVDrawTracks"]
+    if len(draws) != 1:
+        raise ValueError("Expected exactly one LTXVDrawTracks node")
+    starts = {i for i in graph if kind(i) == "LTXVImgToVideoInplace"
+              and enabled(i, "strength") and inputs(i).get("bypass") is not True
+              and any(kind(j) == "EmptyLTXVLatentVideo" for j in upstream(i, ["latent"]))
+              and any(kind(j) == "LoadImage" for j in path(i, ["image"], {
+                  "ResizeImageMaskNode": ["input"], "ImageScale": ["image"], "ImageScaleBy": ["image"],
+                  "LTXVPreprocess": ["image"], "Reroute": ["input"],
+              }))}
+    guides = {i for i in graph if kind(i) == "LTXAddVideoICLoRAGuide"
+              and draws[0] in upstream(i, ["image"]) and enabled(i, "strength")
+              and starts.intersection(upstream(i, ["latent"]))}
+    loaders = set()
+    for i in graph:
+        if kind(i) not in {"LTXICLoRALoaderModelOnly", "LoraLoaderModelOnly", "LoraLoader"}:
+            continue
+        if "motion-track" not in filename(i, "lora_name") or not enabled(i, "strength_model"):
+            continue
+        if any("ltx-2.5" in (filename(j, "unet_name") or filename(j, "ckpt_name"))
+               for j in upstream(i, ["model"]) if kind(j) in {"UNETLoader", "CheckpointLoaderSimple"}):
+            loaders.add(i)
+    samplers = set()
+    for i in graph:
+        if kind(i) not in {"SamplerCustomAdvanced", "SamplerCustom", "KSampler", "KSamplerAdvanced"}:
+            continue
+        model = path(i, ["model", "guider"], {"CFGGuider": ["model"], "BasicGuider": ["model"]})
+        conditioning = path(i, ["positive", "guider"], {
+            "CFGGuider": ["positive"], "BasicGuider": ["conditioning"], "LTXVConditioning": ["positive"],
+        })
+        latent = path(i, ["latent_image"], {"LTXVConcatAVLatent": ["video_latent"]})
+        if model & loaders and conditioning & guides & latent:
+            samplers.add(i)
+    outputs = [i for i in graph if kind(i) in {"SaveVideo", "VHS_VideoCombine"}
+               and path(i, ["video", "images"], {
+                   "CreateVideo": ["images"], "VAEDecodeTiled": ["samples"], "VAEDecode": ["samples"],
+                   "LTXVCropGuides": ["latent"], "LTXVSeparateAVLatent": ["av_latent"],
+               }) & samplers]
+    if requested_output and requested_output in outputs:
+        return requested_output
+    if requested_output or len(outputs) != 1:
+        raise ValueError("Select a single sampled video output connected to LTXVDrawTracks, IC-LoRA guide, opening frame and LTX-2.5 motion-track weights")
+    return outputs[0]
+
+
+def verify_resolved_tracks(graph: dict, payload: str, width: int, height: int, frames: int,
+                           fps: int, requested_output: str = "") -> str:
+    """Check actual values after resolving both sidecar bindings and placeholders."""
+    if width % 32 or height % 32:
+        raise ValueError("LTX motion track canvas dimensions must be multiples of 32")
+    output = tracked_output(graph, requested_output)
+    expected = {
+        "LTXVDrawTracks": {"tracks": payload, "width": width, "height": height},
+        "EmptyLTXVLatentVideo": {"length": frames, "width": width, "height": height},
+        "LTXVEmptyLatentAudio": {"frames_number": frames, "frame_rate": fps},
+        "LTXVConditioning": {"frame_rate": fps},
+        "CreateVideo": {"fps": fps},
+        "VHS_VideoCombine": {"frame_rate": fps},
+    }
+    for node in graph.values():
+        kind = node.get("class_type")
+        for name, value in expected.get(kind, {}).items():
+            if (node.get("inputs") or {}).get(name) != value:
+                raise ValueError(f"Bind {kind}.{name} directly to the shot's motion track controls")
+    return output
+
+
+def direct_track_binding(graph: dict, manifest: dict) -> bool:
+    targets = (manifest.get("bindings") or {}).get(CONTROL, [])
+    if isinstance(targets, dict):
+        targets = [targets]
+    for node_id, node in graph.items():
+        if node.get("class_type") != "LTXVDrawTracks":
+            continue
+        if (node.get("inputs") or {}).get("tracks") == "{" + CONTROL + "}":
+            return True
+        return any(str(t.get("node_id")) == node_id and t.get("input") == "tracks" for t in targets)
+    return False

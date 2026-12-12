@@ -15,6 +15,7 @@
 | `wan_2_2_i2v_14b` | 可进入真实 GPU 样片验证 | 高显存单首帧质量候选路线 |
 | `wan_2_2` | 阻断 | 变体不明确，不能证明实际模型容量 |
 | `hunyuanvideo_i2v` | 可进入真实 GPU 样片验证 | 单首帧本地短镜头备选路线 |
+| [`ltx_2_5_motion_tracks`](local-video-workflow-binding.md#ltx-25-motion-track) | 可进入真实 GPU 轨迹验证 | 首帧加显式运动轨迹的专用引擎 |
 | `ltx_2_keyframes` | 可进入真实 GPU 多关键帧验证 | 多阶段动作、道具交互和表演锚点主路线 |
 | `hunyuanvideo_1_5_keyframes` | 可进入真实 GPU 多关键帧验证 | 多关键帧高质量备选路线 |
 | `hunyuan_custom` | 可进入真实 GPU 驱动验证 | 音频或动作参考驱动的表演/动作镜头 |

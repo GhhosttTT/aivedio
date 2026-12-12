@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from src.services import motion_tracks
+
 
 class VideoWorkflowBindingError(ValueError):
     pass
@@ -170,10 +172,15 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
                 })
         return found
 
+    tracked = motion_tracks.has_track_graph(workflow)
     text_nodes = candidates(
         lambda node: "textencode" in str(node.get("class_type") or "").lower(),
         ("text",),
     )
+    if tracked:
+        text_nodes += candidates(
+            lambda n: n.get("class_type") in {"PrimitiveStringMultiline", "PrimitiveString"}, ("value",),
+        )
     positive = [item for item in text_nodes if any(word in item["title"] for word in ("positive", "正向"))]
     negative = [item for item in text_nodes if any(word in item["title"] for word in ("negative", "负向", "反向"))]
     if len(positive) == 1:
@@ -315,7 +322,29 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
         evidence[control] = found
 
     raw_workflow = json.dumps(workflow, ensure_ascii=False).lower()
-    if any(marker in raw_workflow for marker in ("wan2.2-animate", "wan2_2_animate", "wan_2_2_animate", "wan-animate", "wan_animate", "wananimate")):
+    if tracked:
+        model_profile = motion_tracks.PROFILE
+        for control, kinds, names in [
+            (motion_tracks.CONTROL, {"LTXVDrawTracks"}, ("tracks",)),
+            ("width", {"LTXVDrawTracks", "EmptyLTXVLatentVideo"}, ("width",)),
+            ("height", {"LTXVDrawTracks", "EmptyLTXVLatentVideo"}, ("height",)),
+            ("num_frames", {"EmptyLTXVLatentVideo", "LTXVEmptyLatentAudio"}, ("length", "frames_number")),
+            ("fps", {"LTXVConditioning", "LTXVEmptyLatentAudio", "CreateVideo", "VHS_VideoCombine"}, ("fps", "frame_rate")),
+            ("seed", {"RandomNoise", "KSampler", "KSamplerAdvanced", "SamplerCustom"}, ("noise_seed", "seed")),
+        ]:
+            found = candidates(lambda n: n.get("class_type") in kinds, names)
+            evidence[control] = found
+            if found:
+                bindings[control] = [{k: item[k] for k in ("node_id", "input")} for item in found]
+        bindings.pop("output_prefix", None)
+        try:
+            saved = motion_tracks.tracked_output(workflow)
+        except ValueError:
+            saved = None
+        for item in evidence["output_prefix"]:
+            if item["node_id"] == saved:
+                bindings["output_prefix"] = {k: item[k] for k in ("node_id", "input")}
+    elif any(marker in raw_workflow for marker in ("wan2.2-animate", "wan2_2_animate", "wan_2_2_animate", "wan-animate", "wan_animate", "wananimate")):
         model_profile = "wan_2_2_animate"
     elif any(marker in raw_workflow for marker in ("hunyuanvideo-avatar", "hunyuanvideo_avatar", "hunyuanvideoavatar")):
         model_profile = "hunyuanvideo_avatar"
@@ -342,7 +371,9 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
     has_temporal_keyframes = bool(
         "keyframe_images" in bindings and "keyframe_indices" in bindings
     )
-    if not has_temporal_keyframes:
+    if tracked:
+        required.add(motion_tracks.CONTROL)
+    elif not has_temporal_keyframes:
         required.add("end_image")
     unresolved = sorted(required - set(bindings))
     return {
@@ -351,11 +382,13 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
             "model_profile": model_profile,
             "capabilities": {
                 "temporal_keyframes": has_temporal_keyframes,
+                **({"motion_tracks": True, "motion_control": True, "identity_reference": True} if tracked else {}),
             },
             "bindings": bindings,
             "derived_controls": [
                 "quality_mode", "repair_action", "quality_pipeline",
                 "spatial_plan_json",
+                *(["spatial_control_references_json", "spatial_asset_pack_json"] if tracked else []),
             ],
         },
         "unresolved": unresolved,

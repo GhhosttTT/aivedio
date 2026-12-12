@@ -20,6 +20,7 @@ import httpx
 
 from src.utils.logger import logger
 from src.config import settings
+from src.services import motion_tracks
 from src.services.workflow_manager import WorkflowManager
 from src.models.workflow_config import WorkflowType
 from src.services.image_workflow_graph import ImageWorkflowGraph, ImageWorkflowGraphError, stage_seed
@@ -1144,6 +1145,21 @@ class ComfyUIService:
         route = local_engine_route if isinstance(local_engine_route, dict) else {}
         route_profile = str(route.get("model_profile") or "").strip().lower()
         route_requirements = set(route.get("requested_capabilities") or [])
+        tracks = motion_tracks.plan_tracks(plan)
+        payload = ""
+        if tracks or route_profile == motion_tracks.PROFILE or motion_tracks.has_track_graph(workflow):
+            if not tracks or route_profile != motion_tracks.PROFILE or not motion_tracks.direct_track_binding(
+                workflow, binding_manifest,
+            ):
+                raise ComfyUIError("LTX 轨迹镜头需要专用引擎及直接绑定到 LTXVDrawTracks.tracks 的 motion_tracks_json")
+            if normalized_keyframes or end_image or reference_videos or reference_audios:
+                raise ComfyUIError("LTX 轨迹镜头只支持首帧和运动轨迹")
+            try:
+                motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
+                num_frames = motion_tracks.track_frame_count(duration_seconds, fps, settings.GENERATION_VIDEO_MAX_FRAMES)
+                payload = motion_tracks.track_payload(tracks, num_frames, width, height)
+            except ValueError as exc:
+                raise ComfyUIError(str(exc)) from exc
         if (
             route_profile == "hunyuanvideo_avatar"
             and "performance_control" in route_requirements
@@ -1216,6 +1232,7 @@ class ComfyUIService:
             "positive_prompt": prompt,
             "negative_prompt": negative_prompt or "",
             "reference_image": uploaded_reference,
+            motion_tracks.CONTROL: payload,
             "reference_images_json": json.dumps(uploaded_references, ensure_ascii=False),
             "reference_image_count": len(uploaded_references),
             "reference_videos_json": json.dumps(uploaded_reference_videos, ensure_ascii=False),
@@ -1280,6 +1297,13 @@ class ComfyUIService:
             except VideoWorkflowBindingError as exc:
                 raise ComfyUIError(f"ComfyUI 视频绑定应用失败: {exc}") from exc
         output_node = settings.COMFYUI_VIDEO_OUTPUT_NODE.strip() or None
+        if tracks:
+            try:
+                output_node = motion_tracks.verify_resolved_tracks(
+                    workflow, payload, width, height, num_frames, fps, output_node or "",
+                )
+            except ValueError as exc:
+                raise ComfyUIError(str(exc)) from exc
         if output_node and output_node not in workflow:
             raise ComfyUIError(f"Configured video output node does not exist: {output_node}")
         if output_node is None:

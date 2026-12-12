@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from src.config import settings
+from src.services import motion_tracks
 from src.services.video_workflow_binding import resolve_video_binding_path
 
 
@@ -16,6 +17,7 @@ LOCAL_VIDEO_ENGINE_CAPABILITIES = frozenset({
     "performance_control",
     "multi_character",
     "motion_control",
+    "motion_tracks",
     "temporal_keyframes",
 })
 
@@ -33,6 +35,7 @@ LOCAL_VIDEO_MODEL_CAPABILITY_POLICY = {
     "hunyuanvideo_1_5_keyframes": (
         "identity_reference", "motion_control", "temporal_keyframes",
     ),
+    motion_tracks.PROFILE: ("identity_reference", "motion_control", "motion_tracks"),
     "ltx_2_keyframes": (
         "identity_reference", "motion_control", "temporal_keyframes",
     ),
@@ -173,6 +176,10 @@ def load_local_video_engine_registry(path: str | Path) -> list[dict[str, Any]]:
                 f"Local video engine {engine_id} profile {model_profile} cannot declare: "
                 + ", ".join(unsupported_claims)
             )
+        if model_profile == motion_tracks.PROFILE and not (
+            capabilities.get("motion_tracks") and capabilities.get("motion_control")
+        ):
+            raise LocalVideoEngineRoutingError(f"{engine_id} requires both motion_control and motion_tracks")
         bindings_path = item.get("bindings_path")
         runtime = item.get("runtime") or {}
         if not isinstance(runtime, dict):
@@ -254,6 +261,9 @@ def _shot_preferences(shot_plan: dict | None) -> tuple[str, ...]:
         if capability not in preferences:
             preferences.append(capability)
 
+    if motion_tracks.plan_tracks(plan):
+        require("motion_tracks")
+        require("motion_control")
     if visible_count > 0:
         require("identity_reference")
     if role in {"action", "prop_interaction"} or intensity == "high":
@@ -282,6 +292,8 @@ def _engine_missing_conditioning_inputs(
         or str(plan.get("motion_reference_video") or "").strip()
     )
     missing = []
+    if profile == motion_tracks.PROFILE and not motion_tracks.plan_tracks(plan):
+        missing.append("motion_tracks")
     if profile == "hunyuanvideo_avatar" and "performance_control" in required and not has_audio:
         missing.append("performance_audio")
     if (
@@ -336,7 +348,8 @@ def evaluate_local_video_engine_fleet(
         matching = sorted(
             str(engine.get("id") or "")
             for engine in engines
-            if all(bool((engine.get("capabilities") or {}).get(name)) for name in required)
+            if engine.get("model_profile") != motion_tracks.PROFILE
+            and all(bool((engine.get("capabilities") or {}).get(name)) for name in required)
         )
         results.append({
             "profile": profile["profile"],
@@ -389,7 +402,8 @@ def rank_local_video_engine_routes(
         required.insert(0, "temporal_keyframes")
     capability_eligible = [
         item for item in engines
-        if all(bool((item.get("capabilities") or {}).get(name)) for name in required)
+        if ("motion_tracks" not in required or item.get("model_profile") == motion_tracks.PROFILE)
+        and all(bool((item.get("capabilities") or {}).get(name)) for name in required)
         and not _engine_missing_conditioning_inputs(item, required, shot_plan)
         and not _engine_role_mismatch(item, shot_plan)
     ]

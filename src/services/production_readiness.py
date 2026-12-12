@@ -38,6 +38,8 @@ from src.services.story_room_quality import StoryRoomQualityService
 from src.services.topic_brief import TopicBriefService
 from src.services.rhythm_audit import RhythmAuditService
 from src.services.video_director_service import VideoDirectorService
+from src.services.local_video_engine_router import resolve_local_video_engine_route
+from src.services import motion_tracks
 from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
@@ -230,6 +232,11 @@ class ProductionReadinessService:
             "reviewer": self._reviewer_check(blockers, probe_live=include_engine_preflight),
             "project_generation_quality": self._project_generation_quality_check(project, warnings),
         }
+        tracked = [item for item in self._script_scene_map(project).values() if motion_tracks.plan_tracks(item)]
+        if tracked:
+            checks["motion_tracks"] = self._motion_track_check(
+                tracked, scenes, provider, duration_override, blockers,
+            )
         sample_warning_start = len(warnings)
         checks["sample_validation"] = self._sample_validation_check(
             warnings, provider, resolution_override, request_mode_override,
@@ -637,6 +644,33 @@ class ProductionReadinessService:
                     "Story or scene decisions changed after story-room approval; review and approve again.",
                 ))
         return report
+
+    def _motion_track_check(self, items, scenes, provider, duration_override, blockers):
+        director = VideoDirectorService(provider=provider, duration_override=duration_override)
+        by_number = {scene.scene_number: scene for scene in scenes}
+        routes = {}
+        for item in items:
+            number = item["scene_number"]
+            scene = by_number.get(number)
+            try:
+                if provider != "local_comfyui" or scene is None:
+                    raise ValueError("运动轨迹需要 local_comfyui 和已保存的镜头")
+                names = self._visible_character_names(scene, item)
+                plan = director.plan_scene(scene, visible_characters=[{"name": name} for name in names])
+                if not motion_tracks.plan_tracks(plan.as_dict()):
+                    raise ValueError("镜头计划缺少剧本中指定的运动轨迹")
+                route = resolve_local_video_engine_route(
+                    settings.COMFYUI_VIDEO_ENGINE_REGISTRY_PATH, shot_plan=plan.as_dict(),
+                    has_temporal_keyframes=False, available_vram_gb=float(settings.LOCAL_VIDEO_VRAM_BUDGET_GB),
+                )
+                if not route:
+                    raise ValueError("请在 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH 注册 LTX-2.5 Motion Track 引擎")
+                if settings.GENERATION_WIDTH % 32 or settings.GENERATION_HEIGHT % 32:
+                    raise ValueError("运动轨迹画布宽高必须为 32 的倍数")
+                routes[number] = route.engine_id
+            except ValueError as exc:
+                blockers.append(ReadinessIssue("motion_track_unavailable", f"镜头 {number} 运动轨迹不可用，{exc}"))
+        return {"status": "ready" if len(routes) == len(items) else "blocked", "routes": routes}
 
     def _episode_rhythm_check(
         self,

@@ -250,3 +250,64 @@ compiled-prompt cache key and story-review fingerprint; changing the plan
 requires recompilation and renewed story approval even if the visual sentence
 has not changed. This binds the input contract, while real image inspection is
 still required to establish that visible constraints were followed.
+
+## LTX-2.5 Motion Track
+
+Use the [Lightricks Motion Track workflow](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/LTX-2.5_ICLoRA_Motion_Track_Distilled.json)
+with a local LTX-2.5 transformer and the motion-track IC-LoRA listed in the
+[model instructions](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/README.md).
+Keep image conditioning enabled. Export the expanded API graph from ComfyUI.
+Use local text encoders and check the prompt inputs and image scaling on this
+export. Set the resize node to the same short edge as the generation canvas.
+
+```sh
+python -m scripts.scaffold_video_workflow_bindings configs/ltx_tracks.json
+```
+
+Review the generated sidecar. In particular, bind `motion_tracks_json` directly
+to `LTXVDrawTracks.tracks`. Binding to the interactive editor can leave saved
+editor points in control. The [draw node](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/sparse_tracks.py)
+expects one pixel coordinate per frame per track, encoded as a JSON string.
+The service expands normalized coordinates and times with linear interpolation.
+Repeating a position at two different times produces a hold. The first point
+is at time 0 and the last at 1. Each shot accepts 1–8 tracks of 2–32 points.
+
+Add this entry to the existing `engines` array in the registry named by
+`COMFYUI_VIDEO_ENGINE_REGISTRY_PATH`. Paths are relative to the registry.
+
+```json
+{
+  "id": "ltx-tracks",
+  "model_profile": "ltx_2_5_motion_tracks",
+  "workflow_path": "ltx_tracks.json",
+  "bindings_path": "ltx_tracks.bindings.json",
+  "capabilities": {"identity_reference": true, "motion_control": true, "motion_tracks": true}
+}
+```
+
+An example `shot_spec` for a stationary first half followed by a rightward move
+
+```json
+{
+  "shot_role": "action",
+  "duration_seconds": 2,
+  "motion_tracks": [{"points": [
+    {"t": 0, "x": 0.2, "y": 0.5},
+    {"t": 0.5, "x": 0.2, "y": 0.5},
+    {"t": 1, "x": 0.7, "y": 0.5}
+  ]}]
+}
+```
+
+Select `local_comfyui`, use a multiple of 32 on each axis and set
+`GENERATION_VIDEO_MODEL_FPS` to at least 24. Set `GENERATION_VIDEO_MAX_FRAMES`
+to cover the target duration rounded up to the nearest 8k + 1 frame grid.
+At 24 fps, 2 seconds needs 49 frames and 5 seconds needs 121 frames.
+Leave `COMFYUI_VIDEO_OUTPUT_NODE` empty for automatic selection when a single
+sampled result and a tracks preview are saved.
+
+This specialist needs the approved opening frame. Use separate shots for
+driving video, performance audio, multi-character acting or temporal anchors.
+Keep general-purpose engines registered for untracked shots. A successful
+preflight checks wiring only. Run a real clip and review the result before
+approving the worker.

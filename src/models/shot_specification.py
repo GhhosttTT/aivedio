@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 
 Intensity = Literal["low", "medium", "high"]
@@ -45,6 +45,32 @@ class ShotContinuityAsset(BaseModel):
     transition_note: str = Field(default="", max_length=500)
 
 
+UnitCoordinate = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
+
+
+class MotionPoint(BaseModel):
+    """Position on the opening frame and time as fractions of the full shot."""
+
+    model_config = ConfigDict(extra="forbid")
+    t: UnitCoordinate
+    x: UnitCoordinate
+    y: UnitCoordinate
+
+
+class MotionTrack(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    points: list[MotionPoint] = Field(min_length=2, max_length=32)
+
+    @field_validator("points")
+    @classmethod
+    def validate_points(cls, points):
+        if points[0].t != 0 or points[-1].t != 1 or any(a.t >= b.t for a, b in zip(points, points[1:])):
+            raise ValueError("Motion track times must increase strictly from 0 to 1")
+        if len({(p.x, p.y) for p in points}) == 1:
+            raise ValueError("Motion track needs at least two different positions")
+        return points
+
+
 class ShotSpecification(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -58,10 +84,18 @@ class ShotSpecification(BaseModel):
     action_intensity: Intensity | None = None
     performance_intensity: int | None = Field(default=None, ge=1, le=5, strict=True)
     motion_reference_video: str = Field(default="", max_length=1000)
+    motion_tracks: list[MotionTrack] = Field(default_factory=list, max_length=8)
     performance_reference_audio: str = Field(default="", max_length=1000)
     continuity_constraints: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]] = Field(default_factory=list, max_length=30)
     character_states: list[ShotCharacterState] = Field(default_factory=list, max_length=10)
     continuity_assets: list[ShotContinuityAsset] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def compatible_motion_inputs(self):
+        if self.motion_tracks and (self.motion_reference_video or self.performance_reference_audio
+                                   or "temporal_keyframes" in self.required_engine_capabilities):
+            raise ValueError("Sparse motion tracks cannot be combined with driving media or temporal keyframes")
+        return self
 
     @field_validator("duration_seconds", mode="before")
     @classmethod

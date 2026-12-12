@@ -19,6 +19,7 @@ from typing import Iterable
 
 from src.config import settings
 from src.models.shot_specification import ShotSpecification
+from src.services.motion_tracks import track_frame_count
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -111,6 +112,9 @@ class VideoDirectorService:
     def _timing(self, scene, dialogue, shot_role, specification) -> tuple[float, int, int]:
         provider = self.provider or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER
         omni = not self.planning_only and provider.strip().lower() == "local_omni"
+        tracked = bool(specification and specification.motion_tracks and not self.planning_only)
+        if tracked and provider.strip().lower() != "local_comfyui":
+            raise ValueError("运动轨迹镜头需要 local_comfyui 和 LTX-2.5 Motion Track 引擎")
         if self.planning_only:
             # Storyboard and spatial checks can run before a renderer is selected.
             fps, capacity = 24, 120.0
@@ -135,7 +139,7 @@ class VideoDirectorService:
         duration = min(self._target_duration(dialogue, shot_role), capacity)
         if specification and specification.duration_seconds is not None:
             duration = specification.duration_seconds
-        fixed = omni and self.duration_override is not None
+        fixed = (omni or tracked) and self.duration_override is not None
         if fixed:
             duration = float(self.duration_override)
         if not math.isfinite(duration) or duration > capacity or (omni and duration < 1):
@@ -156,6 +160,8 @@ class VideoDirectorService:
                         "Please split the dialogue into atomic shots or configure a longer video workflow"
                     )
                 duration = max(duration, required)
+        if tracked:
+            return duration, fps, track_frame_count(duration, fps, settings.GENERATION_VIDEO_MAX_FRAMES)
         if omni:
             return duration, fps, ltx_frames(duration, fps)
         return duration, fps, max(8, math.ceil(duration * fps))
@@ -281,7 +287,7 @@ class VideoDirectorService:
             shot_spec=specification.model_dump() if specification else None,
             visible_character_count=len(visible),
             mid_frame_prompt=mid_frame_prompt,
-            temporal_keyframes=temporal_keyframes,
+            temporal_keyframes=[] if specification and specification.motion_tracks else temporal_keyframes,
             motion_reference_video=(specification.motion_reference_video if specification else ""),
             performance_reference_audio=(specification.performance_reference_audio if specification else ""),
             required_engine_capabilities=(

@@ -55,6 +55,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
+from src.services import motion_tracks
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
@@ -355,6 +356,10 @@ def _video_request_contract(request: VideoGenerationRequest, *, request_mode: st
         "local_engine_route": dict(request.local_engine_route or {}),
         "engine_assets": engine_assets,
     }
+    tracks = motion_tracks.plan_tracks(shot_plan)
+    if tracks:
+        frames = motion_tracks.track_frame_count(request.duration_seconds, request.fps, settings.GENERATION_VIDEO_MAX_FRAMES)
+        contract["motion_tracks"] = motion_tracks.track_signature(tracks, frames, request.width, request.height)
     encoded = json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     contract["contract_hash"] = hashlib.sha256(encoded).hexdigest()
     return contract
@@ -939,7 +944,10 @@ class _ComfyVideoGenerator:
             if self.shot_plan
             else max(1.0, num_frames / max(fps, 1))
         )
-        duration_override = self._provider_setting("DURATION_SECONDS", "")
+        tracked = self.shot_plan and motion_tracks.plan_tracks(self.shot_plan.as_dict())
+        if tracked and (not active_route or active_route.get("model_profile") != motion_tracks.PROFILE):
+            raise GenerationProviderError("运动轨迹需要已注册的 LTX-2.5 Motion Track 引擎")
+        duration_override = "" if tracked else self._provider_setting("DURATION_SECONDS", "")
         has_duration_override = bool(str(duration_override).strip())
         try:
             if has_duration_override:
@@ -947,6 +955,9 @@ class _ComfyVideoGenerator:
         except (TypeError, ValueError):
             raise GenerationProviderError("DURATION_SECONDS must be a number between 1 and 30")
         request_mode = str(self._provider_setting("REQUEST_MODE", "reference_to_video")).strip().lower()
+        if tracked:
+            request_mode = "first_frame"
+            fps = self.shot_plan.fps
         # A per-run value must override the provider default. This distinction
         # matters when the environment enables Seedance 2.5 multi-shot but a
         # caller explicitly selects ordinary reference-to-video for one shot.
@@ -961,6 +972,8 @@ class _ComfyVideoGenerator:
         # silently ignore it just because the mode selector still says
         # ``reference``; normalize only reference-like modes and preserve the
         # meaning of edit/extend requests.
+        if tracked and multi_shot:
+            raise GenerationProviderError("运动轨迹镜头不支持合并生成")
         if multi_shot and request_mode not in {"edit", "extend", "auto"}:
             request_mode = "multi_shot"
         if multi_shot and not has_duration_override:
@@ -1343,7 +1356,9 @@ def _multimodal_references_for_scene(
     as a motion/continuity reference when available; local providers simply
     ignore the extra fields.
     """
-    if provider_name == "local_omni":
+    if provider_name == "local_omni" or (
+        provider_name == "local_comfyui" and motion_tracks.plan_tracks({"shot_spec": getattr(scene, "shot_spec", None)})
+    ):
         # The approved first frame is already passed as reference_image.
         return {"images": [], "videos": [], "audios": [], "continuity_image": None}
     scene_payload = _scene_review_payload(scene, project_id, db)
@@ -1493,7 +1508,7 @@ def _resolve_shot_motion_reference(
     manifest_path: str | None,
 ) -> VideoShotPlan:
     """Attach an approved library clip only when an action contract requires it."""
-    if str(shot_plan.motion_reference_video or "").strip():
+    if motion_tracks.plan_tracks(shot_plan.as_dict()) or str(shot_plan.motion_reference_video or "").strip():
         return shot_plan
     if "motion_control" not in set(shot_plan.required_engine_capabilities or []):
         return shot_plan
@@ -3700,6 +3715,10 @@ def generate_video_task(
                 )
             num_frames = max(kwargs.get("num_frames", settings.SVD_NUM_FRAMES), shot_plan.num_frames)
             fps = kwargs.get("fps", shot_plan.fps)
+            if motion_tracks.plan_tracks(shot_plan.as_dict()):
+                if fps != shot_plan.fps or kwargs.get("num_frames", shot_plan.num_frames) != shot_plan.num_frames:
+                    raise ValueError("运动轨迹镜头的帧数和帧率必须与镜头计划一致")
+                num_frames = shot_plan.num_frames
             motion_bucket_id = kwargs.get("motion_bucket_id", shot_plan.motion_bucket_id)
             noise_aug_strength = kwargs.get("noise_aug_strength", shot_plan.noise_aug_strength)
             repair_action = kwargs.get("repair_action")
@@ -3737,6 +3756,8 @@ def generate_video_task(
                     available_vram_gb=float(settings.LOCAL_VIDEO_VRAM_BUDGET_GB),
                 )
                 local_route = local_routes[0] if local_routes else None
+                if motion_tracks.plan_tracks(route_plan) and not local_route:
+                    raise ValueError("运动轨迹镜头需要配置 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH")
             local_conditioning_frames_enabled = bool(
                 not local_routes
                 or any(route.capabilities.get("temporal_keyframes") for route in local_routes)
