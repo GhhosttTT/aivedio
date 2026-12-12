@@ -303,6 +303,7 @@ class VideoDirectorService:
         target_duration: float | None = None,
         preserve_audio: bool = False,
         preserve_provider_quality: bool = False,
+        trim_guide_padding: bool = False,
     ) -> str:
         """Convert generated clips to production preview settings when possible."""
         if not settings.GENERATION_VIDEO_POSTPROCESS:
@@ -368,6 +369,16 @@ class VideoDirectorService:
                     f"fps={int(settings.GENERATION_VIDEO_OUTPUT_FPS)}",
                 ]
         minimum = target_duration or settings.GENERATION_VIDEO_TARGET_SECONDS
+        if trim_guide_padding:
+            # Union Control duplicates the final guide frame to fit the 8k+1 latent.
+            # Trim at the delivery rate, after any fps conversion.
+            output_fps = (
+                source_geometry[2] if preserve_provider_quality and source_geometry
+                else settings.GENERATION_VIDEO_OUTPUT_FPS
+            )
+            if not output_fps or output_fps <= 0:
+                raise ValueError("Union Control requires a known output frame rate")
+            filters.append(f"trim=end_frame={max(1, round(minimum * output_fps))}")
         if duration < minimum:
             shortage = minimum - duration
             if shortage > max(0.0, settings.GENERATION_VIDEO_MAX_FREEZE_SECONDS):

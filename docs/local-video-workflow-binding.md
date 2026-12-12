@@ -392,7 +392,7 @@ python -m scripts.scaffold_video_workflow_bindings configs/ltx-pose.json
 
 ### 验证一条参考视频
 
-在单独的 GPU 验证环境使用以下示例。宽高都取 64 的倍数，原生帧率至少为 24。模型帧数须符合 8k + 1 的要求，2 秒、24 fps 的镜头会准备 49 帧，额外帧使用末帧补齐。
+在单独的 GPU 验证环境使用以下示例。宽高都取 64 的倍数，原生帧率至少为 24。模型帧数须符合 8k + 1 的要求，2 秒、24 fps 的镜头会准备 49 帧，额外帧使用末帧补齐。动作评分只比较分镜内的画面，成片按输出帧率裁到最接近目标时长的完整帧。例如，2.1 秒的镜头在 24 fps 下需要 57 个模型输入帧，交付 50 帧。若转为 30 fps 则交付 63 帧。
 
 ```dotenv
 GENERATION_PROVIDER=local_comfyui

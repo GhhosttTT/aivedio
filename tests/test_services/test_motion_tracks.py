@@ -366,6 +366,10 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
     root = tmp_path / "validation"
     result = validator.render_motion_sample(root, first, "她向右移动", spec_data)
     assert result["status"] == "passed" and result["engine_id"] == engine
+    from src.services.video_quality_metrics import video_candidate_metrics
+
+    delivered = video_candidate_metrics(result["video"])
+    assert delivered["video_frame_count"] == (49 if engine == "tracks" else 48)
     reports = validator._quality_reports(root)
     coverage = validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)
     assert coverage["passed"], coverage

@@ -89,13 +89,7 @@ def _compute_video_candidate_metrics(
         gray_frames = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
         frame_hashes = [_gray_frame_dhash(frame, cv2) for frame in gray_frames]
         histogram_jump_values = _frame_histogram_distances(frames, cv2)
-        motion_values = [
-            float(np.mean(cv2.absdiff(gray_frames[index], gray_frames[index - 1])))
-            for index in range(1, len(gray_frames))
-        ]
-        motion_direction_profile, motion_centroid_profile = _optical_flow_motion_profiles(
-            gray_frames, cv2, np,
-        )
+        motion_values, motion_direction_profile, motion_centroid_profile = _motion_profiles(gray_frames, cv2, np)
         static_transition_ratio = (
             sum(value < 0.5 for value in motion_values) / len(motion_values)
             if motion_values else 1.0
@@ -265,6 +259,28 @@ def video_perceptual_distance(
             abs(float(first.get("duration_seconds") or 0) - float(second.get("duration_seconds") or 0)), 3
         ),
         "compared_samples": sample_count,
+    }
+
+
+def _motion_profiles(gray_frames, cv2, np):
+    changes = [
+        float(np.mean(cv2.absdiff(current, previous)))
+        for previous, current in zip(gray_frames, gray_frames[1:])
+    ]
+    return changes, *_optical_flow_motion_profiles(gray_frames, cv2, np)
+
+
+def video_motion_prefix_metrics(path: str | Path, frames: int, fps: float) -> dict[str, Any]:
+    """Sample only the visible interval of an 8k+1 clip, without re-encoding it."""
+    cv2, np = _load_cv2_numpy()
+    images = _sample_frames(Path(path), None, cv2, np, duration_seconds=frames / fps, end_frame=frames)
+    gray = [cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in images]
+    changes, directions, centroids = _motion_profiles(gray, cv2, np)
+    return {
+        "status": "available", "duration_seconds": round(frames / fps, 3),
+        "motion_profile": [round(value, 4) for value in changes],
+        "motion_energy": round(float(np.mean(changes)), 3),
+        "motion_direction_profile": directions, "motion_centroid_profile": centroids,
     }
 
 
@@ -1140,12 +1156,17 @@ def _sample_frames(
     np,
     *,
     duration_seconds: float | None = None,
+    end_frame: int | None = None,
 ) -> list[Any]:
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise RuntimeError(f"Cannot open video: {path}")
     try:
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if end_frame is not None:
+            if not 2 <= end_frame <= frame_count:
+                raise ValueError("Video does not cover the requested motion interval")
+            frame_count = end_frame
         if frame_count <= 0:
             raise RuntimeError(f"Video has no readable frames: {path}")
         if max_samples is None:

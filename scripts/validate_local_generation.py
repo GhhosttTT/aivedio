@@ -810,6 +810,7 @@ def _render_reviewed_sample(sample, director, plan, scene, generator, *, preserv
     clip = director.normalize_clip(
         source, str(sample / "clip.mp4"), plan.target_duration_seconds,
         preserve_audio=preserve_audio, preserve_provider_quality=True,
+        trim_guide_padding=bool(ltx_union.mode(plan.as_dict())),
     )
     if Path(clip) != sample / "clip.mp4":
         raise ValueError("Sample normalization did not produce the expected output")
@@ -967,7 +968,7 @@ def _controlled_sample_passes(report, engine):
         and bool(engine.get("workflow_sha256"))
         and assets.get("workflow") == engine.get("workflow_sha256")
         and assets.get("workflow_bindings", "") == engine.get("binding_sha256", "")
-        and (union_reference.matches(metrics, contract, digest) if union else (
+        and (union_reference.matches(metrics, contract, digest, final=True) if union else (
             engine.get("model_profile") == motion_tracks.PROFILE
             and motion_track_review.matches(metrics.get("motion_track_adherence"), contract.get("motion_tracks"), digest)
         ))

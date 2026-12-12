@@ -2312,7 +2312,7 @@ def _track_contract(metadata) -> dict:
     return contract if isinstance(contract, dict) else {}
 
 
-def _motion_track_error(review: dict) -> str | None:
+def _motion_track_error(review: dict, *, final=False) -> str | None:
     contract = _track_contract(review.get("provider_metadata"))
     union_mode = ltx_union.mode(review.get("shot_plan"))
     route = contract.get("local_engine_route") or {}
@@ -2324,7 +2324,7 @@ def _motion_track_error(review: dict) -> str | None:
         except (OSError, KeyError, TypeError, ValueError):
             return "无法验证 Union Control 视频文件"
         if (union_mode and route.get("model_profile") != ltx_union.PROFILES.get(union_mode)) or not (
-            union_reference.matches(review.get("technical_metrics") or {}, contract, digest)
+            union_reference.matches(review.get("technical_metrics") or {}, contract, digest, final=final)
         ):
             return "Union Control 缺少匹配的驱动视频，或成片动作时序和方向未通过校验"
         return None
@@ -2647,7 +2647,9 @@ def _review_final_video_after_postprocess(
     contract = _track_contract(provider_metadata)
     union_mode = ltx_union.mode(shot_plan_payload)
     if union_mode or "union_control" in contract:
-        technical_metrics["driving_motion_reference"] = union_reference.motion_review(video_path, technical_metrics, contract)
+        technical_metrics["driving_motion_reference"] = union_reference.motion_review(
+            video_path, technical_metrics, contract, final=True,
+        )
     first_frame_only = bool(tracks or union_mode) or (
         isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
     )
@@ -2759,7 +2761,7 @@ def _review_final_video_after_postprocess(
         final_review.get("technical_score"),
         enforce_technical_evidence=True,
     )
-    if acceptance_error and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or _motion_track_error(final_review)):
+    if acceptance_error and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or _motion_track_error(final_review, final=True)):
         final_review["error"] = acceptance_error
         quality_report["status"] = "needs_review"
         quality_report["error"] = acceptance_error
@@ -2809,13 +2811,14 @@ def _final_video_acceptance_error(
     technical_score=None,
     *,
     enforce_technical_evidence: bool = False,
+    final: bool = True,
 ) -> str | None:
     technical_metrics = (
         final_review.get("technical_metrics")
         if isinstance(final_review.get("technical_metrics"), dict)
         else {}
     )
-    track_error = _motion_track_error(final_review)
+    track_error = _motion_track_error(final_review, final=final)
     if track_error:
         return track_error
     temporal_error = temporal_sample_evidence_error(technical_metrics, context="Final normalized video")
@@ -3159,6 +3162,7 @@ def _video_candidate_passes(candidate: dict) -> bool:
         candidate.get("platform_score"),
         candidate.get("technical_score"),
         enforce_technical_evidence=settings.GENERATION_REQUIRE_VIDEO_REVIEW,
+        final=False,
     ) is None and _driving_motion_gate_passes(candidate)
 
 
@@ -4076,6 +4080,7 @@ def generate_video_task(
                     multimodal_refs,
                 ),
                 preserve_provider_quality=provider_name in {"seedance_api", "local_omni"},
+                trim_guide_padding=bool(ltx_union.mode(shot_plan.as_dict())),
             )
             quality_report = _review_final_video_after_postprocess(
                 normalized,

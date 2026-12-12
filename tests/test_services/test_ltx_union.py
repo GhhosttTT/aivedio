@@ -252,7 +252,7 @@ def test_prepare_real_guide_strips_audio_and_checks_motion(tmp_path):
     union_reference.verify_clip(normalized, 320, 192, 49, 24)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(normalized), "-vf", "reverse",
                     "-c:v", "libx264", str(reversed_clip)], check=True)
-    contract = {"union_control": record, "local_engine_route": {
+    contract = {"union_control": record, "duration_seconds": 2, "fps": 24, "local_engine_route": {
         "model_profile": union.PROFILES["depth"], "requested_capabilities": ["motion_control"]}}
 
     def review(path):
@@ -262,9 +262,52 @@ def test_prepare_real_guide_strips_audio_and_checks_motion(tmp_path):
 
     original = review(normalized)
     assert union_reference.matches(original, contract, file_hash(normalized))
+    assert not union_reference.matches(original, contract, file_hash(normalized), final=True)
+    assert not union_reference.current({k: v for k, v in record.items() if k != "visible_frames"})
     wrong = review(reversed_clip)
     assert wrong["driving_motion_reference"]["direction_similarity"] < 0
     assert not union_reference.matches(wrong, contract, file_hash(reversed_clip))
     assert not union_reference.matches(original, contract, file_hash(reversed_clip))
     driver.write_bytes(b"changed")
     assert not union_reference.matches(original, contract, file_hash(normalized))
+
+
+@pytest.mark.parametrize("output_fps,expected", [(24, 50), (30, 63)])
+def test_union_delivery_excludes_model_padding_from_clip_and_motion(tmp_path, monkeypatch, output_fps, expected):
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from src.services import motion_tracks, union_reference
+    from src.services.video_director_service import VideoDirectorService
+    from src.services.video_quality_metrics import video_candidate_metrics
+
+    pytest.importorskip("cv2")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    for key, value in dict(GENERATION_WIDTH=320, GENERATION_HEIGHT=192, GENERATION_VIDEO_POSTPROCESS=True,
+                           GENERATION_VIDEO_OUTPUT_FPS=output_fps).items():
+        monkeypatch.setattr(settings, key, value)
+    driver = tmp_path / "driver.mp4"
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x192:r=30:d=3",
+        "-c:v", "libx264", str(driver),
+    ], check=True)
+    frames = motion_tracks.track_frame_count(2.1, 24, 145)
+    assert frames == 57
+    guide = union_reference.prepare(driver, tmp_path, 320, 192, frames, 24, 2.1)
+    contract = {"union_control": {**guide, "mode": "pose"}, "duration_seconds": 2.1, "fps": 24}
+    raw = video_candidate_metrics(guide["path"])
+    native = union_reference.motion_review(guide["path"], raw, contract)
+    assert native["visible_guide_frames"] == 50 and native["duration_score"] == 5
+    assert union_reference.motion_review(guide["path"], raw, contract, final=True)["status"] == "unavailable"
+
+    dest = tmp_path / "clip.mp4"
+    clip = VideoDirectorService().normalize_clip(guide["path"], str(dest), 2.1, trim_guide_padding=True)
+    assert Path(clip) == dest
+    delivered = video_candidate_metrics(clip)
+    assert delivered["video_frame_count"] == expected and delivered["fps"] == output_fps
+    assert abs(delivered["video_duration_seconds"] - 2.1) <= 0.5 / output_fps
+    final = union_reference.motion_review(clip, delivered, contract, final=True)
+    assert final["status"] == "available" and final["visible_guide_frames"] == 50
+    assert final["duration_score"] > 4.95
+    assert union_reference.motion_review(clip, delivered, contract)["status"] == "unavailable"

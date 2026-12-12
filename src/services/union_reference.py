@@ -12,7 +12,7 @@ from pathlib import Path
 from src.config import settings
 from src.services import ltx_union
 from src.services.generation_review import file_hash
-from src.services.video_quality_metrics import _probe, video_candidate_metrics, video_motion_reference_metrics
+from src.services.video_quality_metrics import _probe, video_motion_prefix_metrics, video_motion_reference_metrics
 
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
@@ -121,30 +121,45 @@ def prepare(source, directory, width, height, frames, fps, duration):
         result = directory / f"union-{hashed}.mp4"
         temp.replace(result)
     return {"source": str(source), "source_sha256": digest, "path": str(result.resolve()),
-            "sha256": hashed, "frames": frames}
+            "sha256": hashed, "frames": frames, "visible_frames": visible}
 
 
-def motion_review(path, metrics, contract):
+def motion_review(path, metrics, contract, *, final=False):
     record = contract.get("union_control") or {}
     try:
         if not current(record):
             raise ValueError("Union Control 参考视频已改变或丢失")
-        adherence = video_motion_reference_metrics(metrics, video_candidate_metrics(record["path"]))
-        return {**adherence, "mode": record["mode"], "reference_sha256": record["sha256"],
+        duration, fps = contract["duration_seconds"], contract["fps"]
+        visible = max(1, round(duration * fps))
+        if visible != record["visible_frames"]:
+            raise ValueError("Union Control 参考视频的有效帧数与分镜时长不符")
+        if final:
+            if metrics.get("video_frame_count") != max(1, round(duration * metrics["fps"])):
+                raise ValueError("Union Control 成片帧数与分镜时长不符")
+        elif metrics.get("fps") != fps or metrics.get("video_frame_count") != record["frames"]:
+            raise ValueError("Union Control 候选片与模型原生帧数或帧率不符")
+        elif visible < record["frames"]:
+            metrics = video_motion_prefix_metrics(path, visible, fps)
+        guide = video_motion_prefix_metrics(record["path"], visible, fps)
+        adherence = video_motion_reference_metrics(metrics, guide)
+        return {**adherence, "mode": record["mode"], "visible_guide_frames": visible, "final": final,
+                "reference_sha256": record["sha256"],
                 "video_sha256": file_hash(Path(path))}
-    except (OSError, TypeError, KeyError, ValueError) as exc:
+    except (OSError, RuntimeError, TypeError, KeyError, ValueError, ArithmeticError) as exc:
         return {"status": "unavailable", "error": str(exc)}
 
 
 def current(record):
     try:
-        return (file_hash(Path(record["source"])) == record["source_sha256"]
+        return (type(record["visible_frames"]) is int and type(record["frames"]) is int
+                and 0 < record["visible_frames"] <= record["frames"]
+                and file_hash(Path(record["source"])) == record["source_sha256"]
                 and file_hash(Path(record["path"])) == record["sha256"])
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
 
-def matches(metrics, contract, digest):
+def matches(metrics, contract, digest, *, final=False):
     record = contract.get("union_control") or {}
     route = contract.get("local_engine_route") or {}
     evidence = metrics.get("driving_motion_reference") or {}
@@ -157,6 +172,8 @@ def matches(metrics, contract, digest):
         and route.get("model_profile") == ltx_union.PROFILES[record["mode"]]
         and "motion_control" in (route.get("requested_capabilities") or [])
         and current(record)
+        and evidence.get("final") is final
+        and evidence.get("visible_guide_frames") == record["visible_frames"]
         and evidence.get("mode") == record["mode"]
         and evidence.get("reference_sha256") == record["sha256"]
         and evidence.get("video_sha256") == digest
