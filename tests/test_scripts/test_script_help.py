@@ -15,6 +15,7 @@ SCRIPTS = [
     "ocr_subtitles.py",
     "recover_stale_tasks.py",
     "serve_ui_validation.py",
+    "setup_ltx_preview.py",
 ]
 
 
