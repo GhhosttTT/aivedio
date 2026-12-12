@@ -390,6 +390,25 @@ python -m scripts.scaffold_video_workflow_bindings configs/ltx-pose.json
 }
 ```
 
+### 单人姿态审核
+
+姿态模式在提交 GPU 渲染前先检测引导视频。每台运行工作流预检和视频任务的机器需要安装项目依赖及 [OpenMMLab RTMO-S](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmo)。首次运行下面的安装命令会从 OpenMMLab 下载归档并校验归档与模型的 SHA-256。可以用 `--archive /path/to/rtmo.zip` 指定提前下载的[同一版本](https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-s_8xb32-600e_body7-640x640-dac2bf74_20231211.zip)。默认安装到 `models/pose/rtmo-s.onnx`，可在环境变量 `GENERATION_VIDEO_POSE_MODEL_PATH` 设置其他路径。
+
+```sh
+python -m scripts.setup_pose_review
+python -m scripts.setup_pose_review --check
+```
+
+审核使用本地 CPU。可先用两段等长、恒定帧率的 MP4 离线检查。命令返回码 0 表示姿态通过，1 表示动作不匹配，2 表示输入或模型不可用。
+
+```sh
+python -m scripts.setup_pose_review --compare walk.mp4 candidate.mp4
+```
+
+分析器按时间对齐最多 32 个采样点，在每帧以髋部为中心、躯干长度为单位比较肘、腕、膝和踝。人物大小和画面平移对结果影响较小。它保留动作方向与时间，要求有效采样覆盖至少 75%，动作相似度至少 0.55，关节位置平均误差不超过 0.35 个躯干长度，90 分位误差不超过 0.70。这些是项目启发式阈值。只移动镜头、静态站姿、多人表演和遮挡严重的画面不适合该模式。空镜请使用深度或轮廓。
+
+生成后的候选和交付视频分别检查。通过光流检查的姿态镜头仍需通过关节审核。在最终报告的 `final_video_review.technical_metrics.driving_motion_reference.pose` 查看结果。旧版只记录光流的姿态样片需重新验证。深度、轮廓及手绘轨迹无需姿态模型。
+
 ### 验证一条参考视频
 
 在单独的 GPU 验证环境使用以下示例。宽高都取 64 的倍数，原生帧率至少为 24。模型帧数须符合 8k + 1 的要求，2 秒、24 fps 的镜头会准备 49 帧，额外帧使用末帧补齐。动作评分只比较分镜内的画面，成片按输出帧率裁到最接近目标时长的完整帧。例如，2.1 秒的镜头在 24 fps 下需要 57 个模型输入帧，交付 50 帧。若转为 30 fps 则交付 63 帧。

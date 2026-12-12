@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from src.config import settings
-from src.services import ltx_union
+from src.services import ltx_union, pose_review
 from src.services.generation_review import file_hash
 from src.services.video_quality_metrics import _probe, video_motion_prefix_metrics, video_motion_reference_metrics
 
@@ -142,6 +142,10 @@ def motion_review(path, metrics, contract, *, final=False):
             metrics = video_motion_prefix_metrics(path, visible, fps)
         guide = video_motion_prefix_metrics(record["path"], visible, fps)
         adherence = video_motion_reference_metrics(metrics, guide)
+        if record["mode"] == "pose":
+            adherence["pose"] = pose_review.review(
+                record["path"], visible, fps, path, metrics["video_frame_count"] if final else visible,
+            )
         return {**adherence, "mode": record["mode"], "visible_guide_frames": visible, "final": final,
                 "reference_sha256": record["sha256"],
                 "video_sha256": file_hash(Path(path))}
@@ -175,6 +179,7 @@ def matches(metrics, contract, digest, *, final=False):
         and evidence.get("final") is final
         and evidence.get("visible_guide_frames") == record["visible_frames"]
         and evidence.get("mode") == record["mode"]
+        and (record["mode"] != "pose" or pose_review.matches(evidence.get("pose")))
         and evidence.get("reference_sha256") == record["sha256"]
         and evidence.get("video_sha256") == digest
         and evidence.get("status") == evidence.get("spatial_evidence_status") == "available"

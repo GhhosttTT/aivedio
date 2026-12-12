@@ -330,6 +330,16 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
     service.preflight = MagicMock()
     service.free_memory = MagicMock()
 
+    generated_paths = []
+    if engine == "pose":
+        # The first camera move looks almost identical, but the actor does the wrong action.
+        # Technical dHash dedup must not discard the next take before pose review.
+        monkeypatch.setattr(settings, "GENERATION_VIDEO_CANDIDATES", 2)
+        monkeypatch.setattr(settings, "GENERATION_MAX_VIDEO_CANDIDATES", 2)
+        monkeypatch.setattr(settings, "GENERATION_VIDEO_DEDUP_ENABLED", True)
+        monkeypatch.setattr("src.tasks.video_tasks.video_metrics_are_near_duplicate",
+                            MagicMock(side_effect=AssertionError("must assess each distinct performance")))
+
     def generate_clip(graph, output_path, kind, output, callback):
         assert output == "save" and kind == "video"
         if engine == "tracks":
@@ -339,7 +349,13 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
             assert graph["latent"]["inputs"]["length"] == 49
             assert graph["guide_size"]["inputs"]["input"] == [engine, 0]
             assert graph["noise"]["inputs"]["noise_seed"] == graph["second_noise"]["inputs"]["noise_seed"]
-        return shutil.copyfile(media, output_path)
+        generated_paths.append(str(output_path))
+        copied = shutil.copyfile(media, output_path)
+        if engine == "pose" and len(generated_paths) == 1:
+            # Change only container metadata, keeping the decoded motion identical.
+            with Path(copied).open("ab") as handle:
+                handle.write(b"\0\0\0\x08free")
+        return copied
 
     service._run_submitted_job = generate_clip
     monkeypatch.setattr(validator, "ComfyUIService", lambda **kw: service)
@@ -363,6 +379,11 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
         return report
 
     monkeypatch.setattr(generation_review.GenerationReviewService, "review_video", mock_review)
+    if engine == "pose":
+        from tests.test_services.test_pose_review import dance
+        def sample(path, *args):
+            return dance()[::-1] if generated_paths and path == generated_paths[0] else dance()
+        monkeypatch.setattr("src.services.pose_review._sample", sample)
     root = tmp_path / "validation"
     result = validator.render_motion_sample(root, first, "她向右移动", spec_data)
     assert result["status"] == "passed" and result["engine_id"] == engine
@@ -380,6 +401,16 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
         assert evidence["sha256"] == result["video_sha256"]
         assert evidence["union_control"]["source"] == str(media.resolve())
         assert Path(evidence["union_control"]["path"]).name == Path(service._upload_input_media.call_args.args[0]).name
+        if engine == "pose":
+            report = next(item for item in reports.values() if item.get("final_video_review"))
+            assert len(generated_paths) == 2
+            assert report["selected_path"] == generated_paths[1]
+            metrics = report["final_video_review"]["technical_metrics"]
+            pose = metrics["driving_motion_reference"].pop("pose")
+            assert pose["similarity"] == 1.0
+            assert not validator._local_engine_sample_coverage(
+                preflight.local_video_configuration_fingerprint(), reports)["passed"]
+            metrics["driving_motion_reference"]["pose"] = pose
         Path(evidence["union_control"]["path"]).write_bytes(b"replaced")
         assert not validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)["passed"]
     with pytest.raises(FileExistsError):

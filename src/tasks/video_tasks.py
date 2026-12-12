@@ -55,7 +55,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
-from src.services import ltx_union, motion_tracks, motion_track_review, union_reference
+from src.services import ltx_union, motion_tracks, motion_track_review, pose_review, union_reference
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
@@ -1035,6 +1035,8 @@ class _ComfyVideoGenerator:
                 self.shot_plan.motion_reference_video, Path(output_path).parent, settings.GENERATION_WIDTH,
                 settings.GENERATION_HEIGHT, self.shot_plan.num_frames, fps, duration,
             )
+            if union_mode == "pose":
+                pose_review.validate_guide(guide["path"], guide["visible_frames"], fps)
             shot_plan_payload["union_reference"] = {**guide, "mode": union_mode}
             conditioned_references["videos"] = [guide["path"]]
         spatial_contract = self.provider_options.get("SPATIAL_ASSET_PACK")
@@ -2326,6 +2328,11 @@ def _motion_track_error(review: dict, *, final=False) -> str | None:
         if (union_mode and route.get("model_profile") != ltx_union.PROFILES.get(union_mode)) or not (
             union_reference.matches(review.get("technical_metrics") or {}, contract, digest, final=final)
         ):
+            motion = (review.get("technical_metrics") or {}).get("driving_motion_reference") or {}
+            if isinstance(motion, dict) and motion.get("error"):
+                return f"Union Control 动作检查失败 {motion['error']}"
+            if union_mode == "pose" and isinstance(motion, dict) and not pose_review.matches(motion.get("pose")):
+                return "Union Control 人物关节动作与参考视频不匹配，请检查遮挡、动作幅度和左右方向"
             return "Union Control 缺少匹配的驱动视频，或成片动作时序和方向未通过校验"
         return None
     signature = contract.get("motion_tracks")
@@ -3199,6 +3206,9 @@ def _driving_motion_gate_passes(candidate: dict) -> bool:
 
 
 def _video_candidate_rank(candidate: dict) -> tuple:
+    metrics = candidate.get("technical_metrics")
+    motion = metrics.get("driving_motion_reference") if isinstance(metrics, dict) else None
+    pose = motion.get("pose") if isinstance(motion, dict) else None
     return (
         _video_candidate_passes(candidate),
         not _motion_track_error(candidate),
@@ -3209,6 +3219,7 @@ def _video_candidate_rank(candidate: dict) -> tuple:
         _video_character_distinctiveness_gate_passes(candidate),
         _video_performance_gate_passes(candidate),
         _video_critical_floor_score(candidate) or 0,
+        pose["similarity"] if pose_review.matches(pose) else 0,
         _video_continuity_reference_score(candidate),
         _video_audio_visual_score(candidate),
         _video_selection_score(candidate),
@@ -3449,6 +3460,7 @@ def _generate_quality_video_candidates(
     while pass_index <= max_refinement_passes:
         generated = []
         pass_fingerprints: list[tuple[int, dict]] = []
+        controlled_digests = {}
         current_repair_action = repair_action or (
             _video_repair_action_from_candidates(candidates) if pass_index else None
         )
@@ -3581,7 +3593,14 @@ def _generate_quality_video_candidates(
                 candidate_metrics = video_candidate_metrics(generated_path)
                 duplicate_of = None
                 duplicate_distance = None
-                if settings.GENERATION_VIDEO_DEDUP_ENABLED and candidate_metrics.get("status") == "available":
+                if settings.GENERATION_VIDEO_DEDUP_ENABLED and ltx_union.independent_shot(shot_plan_payload):
+                    # Different limb directions can share a coarse perceptual hash and motion energy.
+                    digest = file_hash(Path(generated_path))
+                    duplicate_of = controlled_digests.get(digest)
+                    controlled_digests.setdefault(digest, index)
+                    if duplicate_of is not None:
+                        duplicate_distance = 0.0
+                elif settings.GENERATION_VIDEO_DEDUP_ENABLED and candidate_metrics.get("status") == "available":
                     for prior_index, prior_metrics in pass_fingerprints:
                         is_duplicate, distance = video_metrics_are_near_duplicate(
                             candidate_metrics,

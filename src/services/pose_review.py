@@ -167,6 +167,10 @@ def compare(reference, rendered):
     return result
 
 
+def matches(item):
+    return _passes(item) and item.get("status") == "passed"
+
+
 def _passes(item):
     return (
         isinstance(item, dict) and item.get("method") == METHOD and item.get("model_sha256") == MODEL_SHA256

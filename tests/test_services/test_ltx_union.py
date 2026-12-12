@@ -79,6 +79,7 @@ def registry(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("mode", union.PROFILES)
 def test_active_branch_preflight(registry, mode, monkeypatch):
+    monkeypatch.setattr(preflight.pose_review, "session", MagicMock())
     path = str(registry.with_name(mode + ".json"))
     service = MagicMock()
     service._replace_workflow_placeholders.side_effect = object.__new__(ComfyUIService)._replace_workflow_placeholders
@@ -92,6 +93,13 @@ def test_active_branch_preflight(registry, mode, monkeypatch):
     report = preflight.preflight_video_workflow(workflow_path=path)
     assert report["status"] == "ready_for_live_test", report
     assert report["union_control"] == {"mode": mode, "output": "save", "loader": "driver"}
+    if mode == "pose":
+        preflight.pose_review.session.assert_called_once()
+        preflight.pose_review.session.side_effect = ValueError("missing pose model")
+        blocked = preflight.preflight_video_workflow(workflow_path=path)
+        assert blocked["status"] == "blocked" and "pose model" in blocked["error"]
+    else:
+        preflight.pose_review.session.assert_not_called()
     assert union.inspect_graph(graph_for(mode, refine=False)) == report["union_control"]
     with pytest.raises(ValueError):
         union.inspect_graph(graph_for(mode), expected_mode=wrong)
@@ -295,7 +303,7 @@ def test_union_delivery_excludes_model_padding_from_clip_and_motion(tmp_path, mo
     frames = motion_tracks.track_frame_count(2.1, 24, 145)
     assert frames == 57
     guide = union_reference.prepare(driver, tmp_path, 320, 192, frames, 24, 2.1)
-    contract = {"union_control": {**guide, "mode": "pose"}, "duration_seconds": 2.1, "fps": 24}
+    contract = {"union_control": {**guide, "mode": "canny"}, "duration_seconds": 2.1, "fps": 24}
     raw = video_candidate_metrics(guide["path"])
     native = union_reference.motion_review(guide["path"], raw, contract)
     assert native["visible_guide_frames"] == 50 and native["duration_score"] == 5

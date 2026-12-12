@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.config import settings
-from src.services import ltx_union, motion_tracks
+from src.services import ltx_union, motion_tracks, pose_review
 from src.services.comfyui_service import ComfyUIService, COMFYUI_MODEL_ASSET_INPUTS
 from src.services.local_video_engine_router import (
     evaluate_local_video_engine_fleet,
@@ -453,6 +453,8 @@ def local_video_engine_registry_fingerprint(registry_path: str | None = None) ->
             "engine_id": engine["id"],
             "model_profile": engine.get("model_profile"),
             "detected_profile": inspection.get("detected_profile", "unknown"),
+            **({"pose_method": pose_review.METHOD, "pose_model_sha256": pose_review.MODEL_SHA256}
+               if engine.get("model_profile") == ltx_union.PROFILES["pose"] else {}),
             "workflow_sha256": hashlib.sha256(workflow.read_bytes()).hexdigest(),
             "binding_sha256": (
                 hashlib.sha256(bindings.read_bytes()).hexdigest()
@@ -798,6 +800,9 @@ def preflight_video_workflow(
                     settings.GENERATION_HEIGHT, frames, fps, opening="validation_reference.png",
                     driving="validation_driving.mp4", controls=values,
                 )
+                if report["union_control"]["mode"] == "pose":
+                    pose_review.session()
+                    report["pose_model_sha256"] = pose_review.MODEL_SHA256
             report["comfyui_contract"] = service.preflight(resolved)
             checks["comfyui_preflight"] = True
             stats = service.client.get(service.base_url + "/system_stats")
