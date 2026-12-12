@@ -21,7 +21,18 @@ export interface ShotContinuityAsset {
     transition_note?: string;
 }
 
+export interface MotionPoint {
+    t: number;
+    x: number;
+    y: number;
+}
+
+export interface MotionTrack {
+    points: MotionPoint[];
+}
+
 export interface ShotSpecification {
+    motion_tracks?: MotionTrack[];
     purpose?: string;
     emotion?: string;
     shot_role?: ShotRole | null;

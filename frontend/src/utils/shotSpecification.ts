@@ -21,6 +21,29 @@ export function prepareShotSpecification(value: ShotSpecification | null | undef
     if (motionReference.length > 1000 || performanceAudio.length > 1000) {
         throw new Error('驱动素材路径不能超过 1000 字符');
     }
+    const tracks = value.motion_tracks || [];
+    if (tracks.length > 8) throw new Error('每个镜头最多支持 8 条运动轨迹');
+    if (tracks.length && (motionReference || performanceAudio || requiredCapabilities.includes('temporal_keyframes'))) {
+        throw new Error('使用运动轨迹时，请先移除驱动素材和时序关键帧');
+    }
+    if (tracks.length && (visible.length > 1 || requiredCapabilities.includes('multi_character')
+        || requiredCapabilities.includes('performance_control') || value.shot_role === 'dialogue_reaction'
+        || value.shot_role === 'emotion_reaction')) {
+        throw new Error('运动轨迹仅支持单人或空镜，请检查多角色和表演控制要求');
+    }
+    tracks.forEach(({points}, i) => {
+        const name = `轨迹 ${i + 1}`;
+        if (points.length < 2 || points.length > 32) throw new Error(`${name} 需要 2–32 个点`);
+        if (points.some(({t, x, y}) => [t, x, y].some(n => !Number.isFinite(n) || n < 0 || n > 1))) {
+            throw new Error(`${name} 的时间或坐标超出画面范围`);
+        }
+        if (points[0].t !== 0 || points[points.length - 1].t !== 1 || points.some((p, j) => j > 0 && p.t <= points[j - 1].t)) {
+            throw new Error(`${name} 的时间必须从 0% 递增到 100%`);
+        }
+        if (points.every(p => p.x === points[0].x && p.y === points[0].y)) {
+            throw new Error(`${name} 没有移动，请拖动终点`);
+        }
+    });
     const constraints = (value.continuity_constraints || []).map(text => text.trim()).filter(Boolean);
     if (constraints.length > 30 || constraints.some(text => text.length > 1000)) {
         throw new Error('连续性约束最多 30 条，每条不超过 1000 字');

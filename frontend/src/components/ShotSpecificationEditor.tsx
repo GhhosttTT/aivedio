@@ -1,3 +1,4 @@
+import { MotionTrackEditor } from './MotionTrackEditor';
 import { Plus, RotateCcw, Trash2 } from 'lucide-react';
 import type { ContinuityAssetKind, EngineCapability, ShotCharacterState, ShotContinuityAsset, ShotIntensity, ShotRole, ShotSpecification } from '../types/shotSpecification';
 
@@ -18,7 +19,9 @@ const parseState = (value: string): Record<string, string> => value.split('\n').
 }, {});
 const formatState = (value?: Record<string, string>) => Object.entries(value || {}).map(([key, item]) => `${key}=${item}`).join('\n');
 
-export function ShotSpecificationEditor({value, characterNames, disabled, onChange}: {
+export function ShotSpecificationEditor({value, characterNames, disabled, onChange, projectId, imagePath}: {
+    projectId?: number;
+    imagePath?: string | null;
     value?: ShotSpecification | null;
     characterNames: string[];
     disabled: boolean;
@@ -59,6 +62,8 @@ export function ShotSpecificationEditor({value, characterNames, disabled, onChan
             <fieldset className="wb-shot-capabilities"><legend>必需模型能力</legend>{capabilityOptions.map(option => <label className="wb-check" key={option.value}><input type="checkbox" checked={(spec.required_engine_capabilities || []).includes(option.value)} onChange={event => patch({required_engine_capabilities: event.target.checked ? [...(spec.required_engine_capabilities || []), option.value] : (spec.required_engine_capabilities || []).filter(value => value !== option.value)})}/>{option.label}</label>)}</fieldset>
             <label>连续性约束<textarea maxLength={30000} value={(spec.continuity_constraints || []).join('\n')} onChange={event => patch({continuity_constraints: event.target.value.split('\n')})}/></label>
         </div>
+        {projectId !== undefined && <MotionTrackEditor projectId={projectId} path={imagePath}
+            disabled={disabled} tracks={spec.motion_tracks || []} onChange={motion_tracks => patch({motion_tracks})}/>}
         {characterNames.map(name => {
             const state = spec.character_states?.find(item => item.character_name === name) || {character_name: name};
             return <div className="wb-shot-character" key={name}>
@@ -101,6 +106,7 @@ export function ShotSpecificationSummary({value}: {value?: ShotSpecification | n
         <p>运镜：{value.camera_movement || '自动规划'}{value.camera_intensity ? ` · ${intensity[value.camera_intensity]}` : ''}</p>
         {value.action_intensity && <p>人物运动：{intensity[value.action_intensity]}</p>}
         {value.performance_intensity && <p>表演强度：{value.performance_intensity}/5</p>}
+        {!!value.motion_tracks?.length && <p>运动轨迹 · {value.motion_tracks.length} 条 · LTX-2.5</p>}
         {value.motion_reference_video && <p>动作驱动：已绑定</p>}
         {value.performance_reference_audio && <p>表演音频：已绑定</p>}
         {!!value.continuity_constraints?.length && <ul>{value.continuity_constraints.map((text, index) => <li key={index}>{text}</li>)}</ul>}

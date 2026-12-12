@@ -87,3 +87,16 @@
 .wb-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .wb-table th, .wb-table td { padding: 12px 8px; border-bottom: 1px solid #3c3e40; text-align: left; overflow-wrap: anywhere; }
 @media(max-width: 650px) { .workbench { padding: 20px 16px 40px; } .wb-fields, .wb-grid, .wb-grid.compact { grid-template-columns: 1fr; } .wb-scene { grid-template-columns: 28px minmax(0, 1fr); } .wb-scene > :last-child { grid-column: 2; } .wb-nav { gap: 12px; } .wb-nav .username { display: none; } .wb-tabs button { padding: 10px 7px; gap: 5px; } }
+
+.wb-motion { margin-top: 14px; padding: 12px; border: 1px solid #3c4847; border-radius: 8px; background: #191e20; }
+.wb-motion summary { cursor: pointer; font-weight: 600; }
+.wb-motion summary span { float: right; font-weight: 400; color: #79d7be; font-variant-numeric: tabular-nums; }
+.wb-motion > * + * { margin-top: 12px; }
+.wb-motion .wb-row { gap: 8px; }
+.wb-motion label { flex: 1 1 105px; font-variant-numeric: tabular-nums; }
+.wb-motion .wb-button { padding: 7px 10px; font-size: 13px; }
+.wb-motion .wb-button[aria-pressed="true"] { border-color: currentColor; }
+.wb-motion input[type="range"] { accent-color: #61d7b8; cursor: pointer; }
+.wb-motion-canvas { position: relative; width: fit-content; max-width: 100%; margin-inline: auto; }
+.wb-motion-canvas img { display: block; width: auto; height: auto; max-width: 100%; max-height: 58vh; user-select: none; }
+.wb-motion-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; filter: drop-shadow(0 1px 2px #000b); }
