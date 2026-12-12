@@ -156,11 +156,13 @@ class TestVideoComposer:
 
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = _fake_ffmpeg_run
+            service._get_duration = Mock(return_value=1.0)
             service.concat_videos([str(video1), str(video2)], str(output_path), preserve_audio=True)
         cmd = mock_run.call_args.args[0]
         filter_complex = cmd[cmd.index("-filter_complex") + 1]
-        assert "concat=n=2:v=1:a=1[vout][aout_raw]" in filter_complex
-        assert "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true[aout]" in filter_complex
+        assert "[v0v][v0a][v1v][v1a]concat=n=2:v=1:a=1[vout][aout_raw]" in filter_complex
+        assert "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true," in filter_complex
+        assert "aresample=48000,apad,atrim=duration=2.000000[aout]" in filter_complex
         assert "-map" in cmd
         assert "[aout]" in cmd
         assert "-an" not in cmd
@@ -185,7 +187,8 @@ class TestVideoComposer:
         assert "anullsrc=channel_layout=stereo:sample_rate=48000" in filter_complex
         assert "atrim=duration=2.750000" in filter_complex
         assert "concat=n=2:v=1:a=1[vout][aout_raw]" in filter_complex
-        assert "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true[aout]" in filter_complex
+        assert "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true," in filter_complex
+        assert "aresample=48000,apad,atrim=duration=5.500000[aout]" in filter_complex
 
     def test_concat_videos_uses_reviewed_transition_plan(self, service, tmp_path):
         video1 = tmp_path / "video1.mp4"

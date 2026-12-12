@@ -174,6 +174,57 @@ def _beep_onsets(path: Path) -> list[float]:
     return (np.flatnonzero(active & ~np.r_[False, active[:-1]]) * window / 48000).tolist()
 
 
+@pytest.mark.parametrize("silent_index", [None, 0, 1, 2])
+def test_plain_concat_keeps_native_audio_in_shot_order(tmp_path, require_ffmpeg, monkeypatch, silent_index):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "GENERATION_WIDTH", 160)
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 96)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_OUTPUT_FPS", 24)
+    silent = _make_clip(tmp_path / "silent.mp4", with_audio=False)
+    paths, expected = [], []
+    for index, start in enumerate((0.1, 0.4, 0.7)):
+        if index == silent_index:
+            paths.append(str(silent))
+            continue
+        clip = tmp_path / f"native{index}.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-i", str(silent), "-f", "lavfi", "-i",
+            "sine=frequency=700:duration=0.1:sample_rate=48000",
+            "-af", f"adelay={int(start * 1000)}:all=1,apad=whole_dur=1",
+            "-c:v", "copy", "-c:a", "aac", str(clip),
+        ], check=True)
+        paths.append(str(clip))
+        expected.append(index + start)
+
+    composer = VideoComposer()
+    output = composer.compose_video(paths, output_path=str(tmp_path / "native.mp4"))
+    assert _beep_onsets(Path(output)) == pytest.approx(expected, abs=0.025)
+    assert composer._get_duration(output) == pytest.approx(3, abs=0.05)
+
+
+@pytest.mark.parametrize("rate,seconds,frames", [(25, "1.48", 36), (48, "1.395833", 34)])
+def test_plain_concat_preserves_last_beep_after_frame_rate_conversion(
+    tmp_path, require_ffmpeg, monkeypatch, rate, seconds, frames
+):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "GENERATION_WIDTH", 160)
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 96)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_OUTPUT_FPS", 24)
+    clip = tmp_path / "source.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+        f"testsrc=size=160x96:rate={rate}:duration={seconds}",
+        "-f", "lavfi", "-i", "sine=frequency=700:duration=0.06:sample_rate=48000",
+        "-af", f"adelay=1300:all=1,apad=whole_dur={seconds}",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(clip),
+    ], check=True)
+    output = VideoComposer().compose_video([str(clip)] * 10, output_path=str(tmp_path / "24fps.mp4"))
+    # 37 frames at 25fps become 36 frames. 67 at 48fps round up to 34.
+    assert _beep_onsets(Path(output)) == pytest.approx([1.3 + frames / 24 * i for i in range(10)], abs=0.025)
+
+
 @pytest.mark.parametrize("audio_source", ["separate-dialogue", "native-audio", "short-native-audio"])
 def test_dialogue_prelap_is_local_to_each_cut_not_accumulated(tmp_path, require_ffmpeg, monkeypatch, audio_source):
     from src.config import settings

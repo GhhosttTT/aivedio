@@ -10,6 +10,7 @@ import math
 import subprocess
 import tempfile
 from functools import lru_cache
+from fractions import Fraction
 from typing import List, Optional, Tuple
 from pathlib import Path
 from uuid import uuid4
@@ -24,19 +25,27 @@ class VideoComposerError(Exception):
     pass
 
 
-def _probe_duration(file_path: str) -> float:
+def _probe_duration(file_path: str, *, prefer_video: bool = False) -> float | Fraction:
     result = subprocess.run(
         [
             "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            *(["-select_streams", "v:0"] if prefer_video else []),
+            "-show_entries", "stream=duration_ts,time_base,duration:format=duration" if prefer_video else "format=duration",
+            "-of", "json" if prefer_video else "default=noprint_wrappers=1:nokey=1",
             file_path,
         ],
         capture_output=True,
         text=True,
         check=True,
     )
-    return float(result.stdout.strip())
+    if not prefer_video:
+        return float(result.stdout.strip())
+    probe = json.loads(result.stdout)
+    stream = probe["streams"][0]
+    # Decimal durations lose precision at half-frame boundaries (e.g. 67/48 s).
+    if stream.get("duration_ts") is not None and stream.get("time_base"):
+        return int(stream["duration_ts"]) * Fraction(stream["time_base"])
+    return Fraction(stream.get("duration") or probe["format"]["duration"])
 
 
 def _probe_has_audio(video_path: str) -> bool:
@@ -68,8 +77,8 @@ def _probe_pixel_format(video_path: str) -> str:
 
 
 @lru_cache(maxsize=256)
-def _cached_probe_duration(absolute_path: str, mtime_ns: int, size: int) -> float:
-    return _probe_duration(absolute_path)
+def _cached_probe_duration(absolute_path: str, mtime_ns: int, size: int, prefer_video: bool) -> float | Fraction:
+    return _probe_duration(absolute_path, prefer_video=prefer_video)
 
 
 @lru_cache(maxsize=256)
@@ -588,7 +597,7 @@ class VideoComposer:
                 except OSError as cleanup_error:
                     logger.warning("清理合成临时文件失败: %s (%s)", temporary_path, cleanup_error)
     
-    def _get_duration(self, file_path: str) -> float:
+    def _get_duration(self, file_path: str, *, prefer_video: bool = False) -> float | Fraction:
         """
         获取媒体文件时长
         
@@ -601,8 +610,8 @@ class VideoComposer:
         try:
             signature = self._file_signature(file_path)
             if signature is None:
-                return _probe_duration(file_path)
-            return _cached_probe_duration(os.path.abspath(file_path), *signature)
+                return _probe_duration(file_path, prefer_video=prefer_video)
+            return _cached_probe_duration(os.path.abspath(file_path), *signature, prefer_video)
         except Exception as e:
             logger.warning(f"获取文件时长失败: {e}")
             return 0.0
@@ -670,41 +679,50 @@ class VideoComposer:
         inputs: list[str] = []
         filter_parts: list[str] = []
         labels: list[str] = []
+        total_duration = 0.0
 
         for index, video_file in enumerate(video_files):
             inputs.extend(["-i", os.path.abspath(video_file)])
             label = f"v{index}"
-            labels.append(f"[{label}]")
             if preserve_audio:
+                # concat consumes one video/audio pair per input, in shot order.
+                labels.append(f"[{label}v][{label}a]")
                 video_filter = self._production_video_filter(preserve_provider_quality, target_geometry)
+                duration = self._get_duration(video_file, prefer_video=True)
+                if not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"Cannot align native audio for unreadable video: {video_file}")
+                # The fps filter rounds each clip independently to whole frames
+                # (nearest, ties up). Summing source seconds would cut off the
+                # final dialogue after a series of fractional-frame cuts.
+                fps = self._output_fps(preserve_provider_quality, target_geometry)
+                duration = max(1, math.floor(duration * fps + Fraction(1, 2))) / fps
+                total_duration += duration
                 if self.has_audio_stream(video_file):
                     audio_filter = (
                         f"[{index}:a]aresample=48000,aformat=sample_rates=48000:"
-                        f"channel_layouts=stereo,asetpts=PTS-STARTPTS[{label}a]"
+                        f"channel_layouts=stereo,asetpts=PTS-STARTPTS,"
+                        f"apad,atrim=duration={duration:.6f}[{label}a]"
                     )
                 else:
-                    duration = self._get_duration(video_file)
-                    if not math.isfinite(duration) or duration <= 0:
-                        raise ValueError(f"Cannot synthesize silent audio for unreadable video: {video_file}")
                     audio_filter = (
                         f"anullsrc=channel_layout=stereo:sample_rate=48000,"
                         f"atrim=duration={duration:.6f},asetpts=PTS-STARTPTS[{label}a]"
                     )
                 filter_parts.append(
-                    f"[{index}:v]{video_filter}[{label}v];{audio_filter}"
+                    f"[{index}:v]setpts=PTS-STARTPTS,{video_filter}[{label}v];{audio_filter}"
                 )
             else:
+                labels.append(f"[{label}]")
                 filter_parts.append(f"[{index}:v]{self._production_video_filter(preserve_provider_quality, target_geometry)}[{label}]")
 
         if preserve_audio:
-            video_labels = "".join(f"[{index}v]" for index in range(len(video_files)))
-            audio_labels = "".join(f"[{index}a]" for index in range(len(video_files)))
             filter_parts.append(
-                video_labels + audio_labels
+                "".join(labels)
                 + f"concat=n={len(video_files)}:v=1:a=1[vout][aout_raw]"
             )
             filter_parts.append(
-                "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true[aout]"
+                "[aout_raw]loudnorm=I=-16:TP=-1.5:LRA=11:linear=true,"
+                f"aresample=48000,apad,atrim=duration={total_duration:.6f}[aout]"
             )
         else:
             filter_parts.append("".join(labels) + f"concat=n={len(video_files)}:v=1:a=0[vout]")
@@ -809,18 +827,23 @@ class VideoComposer:
             command[command.index("-y"):command.index("-y")] = ["-map", f"[{current_audio}]"]
         return command
 
+    @staticmethod
+    def _output_fps(preserve_provider_quality, target_geometry) -> int:
+        if preserve_provider_quality and target_geometry:
+            return max(1, round(float(target_geometry[2])))
+        return int(settings.GENERATION_VIDEO_OUTPUT_FPS)
+
     def _production_video_filter(
         self,
         preserve_provider_quality: bool = False,
         target_geometry: tuple[int, int, float, str] | None = None,
     ) -> str:
+        fps = self._output_fps(preserve_provider_quality, target_geometry)
         if preserve_provider_quality and target_geometry:
-            width, height, source_fps, pixel_format = target_geometry
-            fps = max(1, round(float(source_fps)))
+            width, height, _, pixel_format = target_geometry
         else:
             width = int(settings.GENERATION_WIDTH)
             height = int(settings.GENERATION_HEIGHT)
-            fps = int(settings.GENERATION_VIDEO_OUTPUT_FPS)
             pixel_format = "yuv420p10le" if preserve_provider_quality else "yuv420p"
         high_bit_depth = preserve_provider_quality and (
             not target_geometry or _is_high_bit_depth_pixel_format(pixel_format)
