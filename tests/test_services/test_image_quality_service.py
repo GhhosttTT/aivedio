@@ -11,6 +11,7 @@ from src.services.image_quality_service import (
     PLATFORM_REFERENCE_FEATURES,
     ImageQualitySelector,
     candidate_output_path,
+    image_perceptual_fingerprint,
     image_selection_components,
     image_selection_score,
     platform_aesthetic_gate,
@@ -35,6 +36,14 @@ def passed_platform_reference_scores(score: int = 5) -> dict:
     return {
         feature: {"score": score, "evidence": "passes premium platform reference keyframe gate"}
         for feature in PLATFORM_REFERENCE_FEATURES
+    }
+
+
+def test_keyframe_fingerprint_preserves_row_order_and_ties(tmp_path):
+    path = tmp_path / "keyframe.png"
+    Image.frombytes("L", (3, 2), bytes([250, 10, 10, 1, 2, 1])).save(path)
+    assert image_perceptual_fingerprint(path, hash_size=2) == {
+        "algorithm": "dhash-4", "dhash": "9", "mean_rgb": [45.667] * 3,
     }
 
 

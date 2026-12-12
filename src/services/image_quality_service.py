@@ -54,7 +54,8 @@ def image_perceptual_fingerprint(path: str | Path, hash_size: int = 8) -> dict[s
         rgb = image.convert("RGB")
         mean_rgb = [round(value, 3) for value in ImageStat.Stat(rgb).mean]
         gray = rgb.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
-        pixels = list(gray.getdata())
+        # L mode stores one byte per pixel, in the same row order used by dHash.
+        pixels = gray.tobytes()
     bits = []
     row_width = hash_size + 1
     for row in range(hash_size):
