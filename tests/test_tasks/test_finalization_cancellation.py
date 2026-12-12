@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import json
+import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -43,6 +45,8 @@ def finalization_case(tmp_path, monkeypatch):
         return output
 
     composer = SimpleNamespace(concat_videos=Mock(side_effect=concat), has_provider_chroma_fidelity=lambda _path: False)
+    composer.plan_edit = Mock(return_value=(24, composition_tasks.build_composition_timeline([1.0], fps=24)))
+    composer.verify_edit = Mock(return_value={"video_frames": 24})
     for module in (composition_tasks, draft_tasks):
         monkeypatch.setattr(module, "get_db", lambda: iter([sessions()]))
     monkeypatch.setattr(composition_tasks, "get_project_final_video_path", lambda _id: str(final))
@@ -311,6 +315,51 @@ def test_workspace_cleanup_keeps_borrowed_scene_source(finalization_case):
     assert case.final.read_bytes() == b"generated scene"
 
 
+def test_wrong_render_length_cannot_replace_previous_master(finalization_case, monkeypatch):
+    case = finalization_case
+    monkeypatch.setattr(composition_tasks.settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    case.composer.verify_edit.side_effect = ValueError("incorrect frame count")
+    with pytest.raises(ValueError, match="incorrect frame count"):
+        composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
+    case.publish.assert_not_called()
+    assert case.final.read_bytes() == b"previous approved master"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+def test_finalizer_keeps_all_sixteen_approved_omni_shots(finalization_case, monkeypatch):
+    from src.services.video_composer import VideoComposer
+    from src.tasks.video_tasks import _write_provider_metadata
+
+    case = finalization_case
+    clip = case.root / "scene.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=1.08",
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", str(clip),
+    ], check=True)
+    _write_provider_metadata(clip, {"provider_name": "local_omni", "native_audio_requested": True})
+    with case.sessions() as db:
+        db.add_all([
+            Scene(project_id=case.project_id, scene_number=i, visual_description="A quiet room", video_path=str(clip))
+            for i in range(2, 17)
+        ])
+        db.commit()
+    composer = VideoComposer()
+    monkeypatch.setattr(composition_tasks, "get_video_composer", lambda: composer)
+    monkeypatch.setattr(composition_tasks.settings, "GENERATION_VIDEO_OUTPUT_FPS", 30)
+    monkeypatch.setattr(composition_tasks, "_require_editing_plan", lambda *_: [
+        {"transition": {"video": "hard_cut"}} for _ in range(16)
+    ])
+    review = Mock(return_value=None)
+    monkeypatch.setattr(composition_tasks, "_review_final_composed_video", review)
+    composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
+    evidence = review.call_args.kwargs["rendered_edit"]
+    assert evidence["video_frames"] == 384 and evidence["fps"] == 24
+    assert [shot["start_frame"] for shot in evidence["shots"]] == list(range(0, 384, 24))
+    assert composer._probe_provider_geometry(str(case.final))[:3] == (160, 96, 24)
+    assert composer._get_duration(str(case.final)) == pytest.approx(16.0, abs=0.025)
+
+
 @pytest.mark.parametrize("visibility", ["passed", "invisible", "unavailable"])
 def test_composition_really_gates_rendered_subtitles_before_publication(finalization_case, monkeypatch, visibility):
     case = finalization_case
@@ -361,6 +410,7 @@ def test_composition_really_gates_rendered_subtitles_before_publication(finaliza
     if visibility == "passed":
         composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
         report = json.loads(case.final.with_suffix(".composition_review.json").read_text(encoding="utf-8"))
+        assert report["rendered_edit"] == {"video_frames": 24}
         assert case.final.read_bytes() == b"subtitled candidate"
     else:
         message = "not visibly integrated" if visibility == "invisible" else "visibility evidence is unavailable"

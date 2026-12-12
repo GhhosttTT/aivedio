@@ -16,7 +16,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from src.config import settings
-from src.services.composition_timeline import build_composition_timeline, transition_audio_overlap
+from src.services.composition_timeline import (
+    SceneTiming, build_composition_timeline, output_frame_count, transition_audio_overlap,
+)
 from src.utils.logger import logger
 
 
@@ -145,6 +147,7 @@ class VideoComposer:
         preserve_audio: bool = False,
         preserve_provider_quality: bool = False,
         editing_plan: Optional[List[dict]] = None,
+        timeline: Optional[List[SceneTiming]] = None,
     ) -> str:
         """
         拼接多个视频
@@ -193,12 +196,12 @@ class VideoComposer:
             if len(video_files) == 1:
                 cmd = self._build_single_video_normalize_cmd(
                     video_files[0], str(temporary_path), preserve_audio, preserve_provider_quality,
-                    provider_geometry,
+                    provider_geometry, timeline[0].duration if timeline else None,
                 )
             else:
                 cmd = self._build_video_concat_cmd(
                     video_files, str(temporary_path), preserve_audio, preserve_provider_quality,
-                    provider_geometry, editing_plan,
+                    provider_geometry, editing_plan, timeline,
                 )
             
             logger.debug(f"FFmpeg 命令: {' '.join(cmd)}")
@@ -272,7 +275,7 @@ class VideoComposer:
             )
             
             # 获取视频和音频时长
-            video_duration = self._get_duration(video_path)
+            video_duration = float(self._get_duration(video_path, prefer_video=True))
             audio_duration = self._get_duration(audio_path)
             
             logger.debug(
@@ -374,7 +377,7 @@ class VideoComposer:
                 f".{target_path.stem}.{uuid4().hex}.part{target_path.suffix}"
             )
 
-            video_duration = self._get_duration(video_path)
+            video_duration = float(self._get_duration(video_path, prefer_video=True))
             if not math.isfinite(video_duration) or video_duration <= 0:
                 raise ValueError("Cannot add background music to a video with unreadable duration")
 
@@ -641,20 +644,24 @@ class VideoComposer:
         preserve_audio: bool = False,
         preserve_provider_quality: bool = False,
         target_geometry: tuple[int, int, float, str] | None = None,
+        duration: float | None = None,
     ) -> list[str]:
         command = [
             "ffmpeg",
             "-i", os.path.abspath(video_path),
-            "-vf", self._production_video_filter(preserve_provider_quality, target_geometry),
+            "-vf", "setpts=PTS-STARTPTS," + self._production_video_filter(preserve_provider_quality, target_geometry),
             "-map", "0:v:0",
             *self._production_video_encode_args(preserve_audio, preserve_provider_quality, target_geometry),
             "-y",
             output_path,
         ]
         if preserve_audio:
+            audio_filter = "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"
+            if duration is not None:
+                audio_filter += f",aresample=48000,apad,atrim=duration={duration:.6f}"
             command[command.index("-y"):command.index("-y")] = [
                 "-map", "0:a:0",
-                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true",
+                "-af", audio_filter,
             ]
         return command
 
@@ -666,6 +673,7 @@ class VideoComposer:
         preserve_provider_quality: bool = False,
         target_geometry: tuple[int, int, float, str] | None = None,
         editing_plan: Optional[List[dict]] = None,
+        timeline: Optional[List[SceneTiming]] = None,
     ) -> list[str]:
         if editing_plan:
             return self._build_video_transition_cmd(
@@ -675,6 +683,7 @@ class VideoComposer:
                 preserve_provider_quality,
                 target_geometry,
                 editing_plan,
+                timeline,
             )
         inputs: list[str] = []
         filter_parts: list[str] = []
@@ -695,7 +704,7 @@ class VideoComposer:
                 # (nearest, ties up). Summing source seconds would cut off the
                 # final dialogue after a series of fractional-frame cuts.
                 fps = self._output_fps(preserve_provider_quality, target_geometry)
-                duration = max(1, math.floor(duration * fps + Fraction(1, 2))) / fps
+                duration = output_frame_count(duration, fps) / fps
                 total_duration += duration
                 if self.has_audio_stream(video_file):
                     audio_filter = (
@@ -740,6 +749,46 @@ class VideoComposer:
             command[command.index("-y"):command.index("-y")] = ["-map", "[aout]"]
         return command
 
+    def plan_edit(self, video_files, editing_plan, *, preserve_provider_quality=False):
+        """Resolve frame counts once for the picture, dialogue and SRT renderers."""
+        geometry = self._probe_provider_geometry(video_files[0]) if preserve_provider_quality else None
+        fps = self._output_fps(preserve_provider_quality, geometry)
+        return fps, self._edit_timing(video_files, editing_plan, fps)
+
+    def _edit_timing(self, video_files, editing_plan, fps):
+        durations = [self._get_duration(path, prefer_video=True) for path in video_files]
+        return build_composition_timeline(durations, editing_plan, fps=fps)
+
+    @staticmethod
+    def verify_edit(video_path, timeline: List[SceneTiming], fps: int) -> dict:
+        """Check the actual video track before publishing, even with VLM review off."""
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=nb_frames,duration_ts,time_base,avg_frame_rate", "-of", "json", str(video_path)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        expected = output_frame_count(timeline[-1].end, fps)
+        try:
+            stream = json.loads(result.stdout)["streams"][0]
+            frames = int(stream["nb_frames"])
+            duration = int(stream["duration_ts"]) * Fraction(stream["time_base"])
+            rate = Fraction(stream["avg_frame_rate"])
+        except (ValueError, KeyError, TypeError, IndexError, ZeroDivisionError) as exc:
+            raise VideoComposerError("Cannot verify the final video track against the edit") from exc
+        if frames != expected or abs(duration * fps - expected) > 0.5 or abs(rate - fps) > 0.01:
+            raise VideoComposerError(
+                f"Final video does not match the edit: expected {expected} frames at {fps} fps, "
+                f"found {frames} frames at {float(rate):.3f} fps in {float(duration):.3f}s"
+            )
+        return {
+            "fps": fps, "video_frames": frames, "duration_seconds": float(duration),
+            "shots": [
+                {"start_frame": round(t.video_start * fps), "end_frame_exclusive": round(t.end * fps),
+                 "audio_start_seconds": round(t.audio_start, 6)}
+                for t in timeline
+            ],
+        }
+
     def _build_video_transition_cmd(
         self,
         video_files: List[str],
@@ -748,14 +797,17 @@ class VideoComposer:
         preserve_provider_quality: bool,
         target_geometry: tuple[int, int, float, str] | None,
         editing_plan: List[dict],
+        timeline: Optional[List[SceneTiming]] = None,
     ) -> list[str]:
         """Build a timeline-aware concat command from the reviewed edit plan."""
         if len(editing_plan) != len(video_files):
             raise ValueError("Editing plan must contain one entry per video input")
-        durations = [self._get_duration(path) for path in video_files]
-        if any(not math.isfinite(value) or value <= 0 for value in durations):
-            raise ValueError("Cannot apply editing transitions to unreadable video durations")
-        timeline = build_composition_timeline(durations, editing_plan)
+        fps = self._output_fps(preserve_provider_quality, target_geometry)
+        if timeline is None:
+            timeline = self._edit_timing(video_files, editing_plan, fps)
+        if len(timeline) != len(video_files):
+            raise ValueError("Timeline must contain one entry per video input")
+        durations = [timing.duration for timing in timeline]
 
         inputs: list[str] = []
         filters: list[str] = []
@@ -766,7 +818,7 @@ class VideoComposer:
             video_label = f"tv{index}"
             video_labels.append(video_label)
             filters.append(
-                f"[{index}:v]{self._production_video_filter(preserve_provider_quality, target_geometry)}"
+                f"[{index}:v]setpts=PTS-STARTPTS,{self._production_video_filter(preserve_provider_quality, target_geometry)}"
                 f",setpts=PTS-STARTPTS[{video_label}]"
             )
             if preserve_audio:
@@ -784,35 +836,52 @@ class VideoComposer:
                         f"atrim=duration={durations[index]:.6f},asetpts=PTS-STARTPTS[{audio_label}]"
                     )
 
+        # Group dissolves first. A sub-frame xfade used as a hard cut can
+        # reach EOF before it reads the next clip. Concatenate whole runs
+        # afterwards, so each xfade also receives two inputs on the same timebase.
+        runs = []
+        run_start = 0.0
         current_video = video_labels[0]
         current_audio = audio_labels[0] if preserve_audio else None
         elapsed = durations[0]
         for index in range(1, len(video_files)):
             timing = timeline[index]
             fade_duration = timing.video_overlap
-            offset = timing.video_start
-            next_video = f"txv{index}"
-            filters.append(
-                f"[{current_video}][{video_labels[index]}]xfade=transition=fade:"
-                f"duration={fade_duration:.6f}:offset={offset:.6f}[{next_video}]"
-            )
-            current_video = next_video
+            if fade_duration > 0:
+                offset = timing.video_start - run_start
+                next_video = f"txv{index}"
+                filters.append(
+                    f"[{current_video}][{video_labels[index]}]xfade=transition=fade:"
+                    f"duration={fade_duration:.6f}:offset={offset:.6f}[{next_video}]"
+                )
+                current_video = next_video
+            else:
+                runs.append(current_video)
+                run_start = timing.video_start
+                current_video = video_labels[index]
             if preserve_audio:
                 next_audio = f"txa{index}"
-                audio_fade_duration = timing.audio_overlap
                 filters.append(
-                    f"[{current_audio}][{audio_labels[index]}]acrossfade="
-                    f"d={audio_fade_duration:.6f}:c1=tri:c2=tri,"
+                    f"[{current_audio}][{audio_labels[index]}]{self._audio_join(timing.audio_overlap)},"
                     f"apad,atrim=duration={timing.end:.6f},asetpts=PTS-STARTPTS[{next_audio}]"
                 )
                 current_audio = next_audio
             elapsed = timing.end
 
+        if runs:
+            runs.append(current_video)
+            current_video = "cuts"
+            filters.append(
+                "".join(f"[{label}]" for label in runs)
+                + f"concat=n={len(runs)}:v=1:a=0,settb=1/{fps},setpts=N[{current_video}]"
+            )
+
         if preserve_audio and current_audio:
             normalized_audio = "ta_normalized"
             filters.append(
                 f"[{current_audio}]apad,atrim=duration={elapsed:.6f},"
-                f"asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11:linear=true[{normalized_audio}]"
+                f"asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=11:linear=true,"
+                f"aresample=48000,apad,atrim=duration={elapsed:.6f}[{normalized_audio}]"
             )
             current_audio = normalized_audio
 
@@ -955,10 +1024,17 @@ class VideoComposer:
         segments: List[Tuple[Optional[str], float]],
         output_path: str,
         editing_plan: Optional[List[dict]] = None,
+        timeline: Optional[List[SceneTiming]] = None,
     ) -> str:
         """Preserve scene timing and mirror reviewed transition overlaps."""
         if not segments:
             raise ValueError("Scene audio segments cannot be empty")
+        if timeline is None:
+            timeline = build_composition_timeline([duration for _, duration in segments], editing_plan)
+        else:
+            if len(timeline) != len(segments):
+                raise ValueError("Timeline must contain one entry per audio segment")
+            segments = [(path, timing.duration) for (path, _), timing in zip(segments, timeline)]
         frame_tolerance = 1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)
         for audio_path, duration in segments:
             if not math.isfinite(duration) or duration <= 0:
@@ -971,7 +1047,6 @@ class VideoComposer:
                     raise ValueError("Scene audio duration is unreadable")
                 if audio_duration > duration + frame_tolerance:
                     raise ValueError("Dialogue is longer than its scene; regenerate or split the scene")
-        timeline = build_composition_timeline([duration for _, duration in segments], editing_plan)
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="scene_audio_", dir=output.parent) as temp_dir:
@@ -1007,6 +1082,14 @@ class VideoComposer:
     @staticmethod
     def _transition_audio_overlap(plan: dict) -> float:
         return transition_audio_overlap(plan)
+
+    @staticmethod
+    def _audio_join(duration: float) -> str:
+        if not math.isfinite(duration) or not 0 <= duration <= 0.12:
+            raise ValueError("Audio transition duration must be finite and within 0-0.12 seconds")
+        if duration == 0:
+            return "concat=n=2:v=0:a=1"
+        return f"acrossfade=d={duration:.6f}:c1=tri:c2=tri"
 
     @staticmethod
     def _audio_concat_codec_args(output_path: str) -> list[str]:
@@ -1060,8 +1143,6 @@ class VideoComposer:
                 filters = []
                 current = "0:a"
                 for index, duration in enumerate(transition_durations, start=1):
-                    if not math.isfinite(float(duration)) or not 0 < float(duration) <= 0.12:
-                        raise ValueError("Audio transition duration must be finite and within 0-0.12 seconds")
                     output_label = f"af{index}"
                     # Re-anchor every cut to the video clock. Padding only the
                     # final track lets each dialogue pre-lap shorten all later
@@ -1071,8 +1152,8 @@ class VideoComposer:
                         if transition_end_seconds is not None else ""
                     )
                     filters.append(
-                        f"[{current}][{index}:a]acrossfade=d={float(duration):.6f}:"
-                        f"c1=tri:c2=tri{alignment}[{output_label}]"
+                        f"[{current}][{index}:a]{self._audio_join(float(duration))}"
+                        f"{alignment}[{output_label}]"
                     )
                     current = output_label
                 cmd = [

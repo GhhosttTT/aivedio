@@ -29,12 +29,12 @@ def test_every_prelap_is_anchored_to_its_own_video_cut(monkeypatch):
     monkeypatch.setattr(settings, "GENERATION_VIDEO_DIALOGUE_PRELAP_SECONDS", 0.08)
     timeline = build_composition_timeline([1.0] * 6, prelap_plan(6))
     assert [item.video_start for item in timeline] == pytest.approx(
-        [0, 0.999, 1.998, 2.997, 3.996, 4.995]
+        [0, 1, 2, 3, 4, 5]
     )
     assert [item.audio_start for item in timeline] == pytest.approx(
-        [0, 0.920, 1.919, 2.918, 3.917, 4.916]
+        [0, 0.920, 1.920, 2.920, 3.920, 4.920]
     )
-    assert timeline[-1].end == pytest.approx(5.995)
+    assert timeline[-1].end == pytest.approx(6)
 
 
 def test_mixed_cuts_reanchor_after_prelap_and_clamp_to_short_shots(monkeypatch):
@@ -46,9 +46,9 @@ def test_mixed_cuts_reanchor_after_prelap_and_clamp_to_short_shots(monkeypatch):
     timeline = build_composition_timeline([2.0, 1.5, 0.05, 2.0], plan)
     assert timeline[1].audio_start == pytest.approx(1.92)
     assert timeline[2].video_overlap == timeline[2].audio_overlap == 0.05
-    assert timeline[2].video_start == timeline[2].audio_start == pytest.approx(3.449)
-    assert timeline[3].audio_start == pytest.approx(3.498)
-    assert timeline[-1].end == pytest.approx(5.498)
+    assert timeline[2].video_start == timeline[2].audio_start == pytest.approx(3.45)
+    assert timeline[3].audio_start == pytest.approx(3.5)
+    assert timeline[-1].end == pytest.approx(5.5)
 
 
 @pytest.mark.parametrize("duration", [0.0, -1.0, math.nan, math.inf])
@@ -84,7 +84,7 @@ def test_subtitles_follow_each_prelapped_dialogue_not_cumulative_compression(tmp
     _merge_subtitles([], str(output), scenes, editing_plan=prelap_plan(6))
     entries = assess_subtitle_timeline(output.read_text(encoding="utf-8"))["entries"]
     assert [entry["start"] for entry in entries] == pytest.approx(
-        [0.2, 1.12, 2.119, 3.118, 4.117, 5.116], abs=0.001
+        [0.2, 1.12, 2.12, 3.12, 4.12, 5.12], abs=0.001
     )
 
 

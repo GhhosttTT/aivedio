@@ -5,7 +5,6 @@
 """
 
 import pytest
-import os
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 from types import SimpleNamespace
@@ -212,8 +211,9 @@ class TestVideoComposer:
         command = run.call_args.args[0]
         filter_graph = command[command.index("-filter_complex") + 1]
         assert "xfade=transition=fade" in filter_graph
-        assert "duration=0.120000" in filter_graph
-        assert "offset=1.880000" in filter_graph
+        # Respect the approved 120 ms maximum on a 24 fps output grid.
+        assert "duration=0.083333" in filter_graph
+        assert "offset=1.916667" in filter_graph
 
     def test_concat_videos_applies_dialogue_prelap_to_audio_only(self, service, tmp_path):
         video1 = tmp_path / "video1.mp4"
@@ -236,9 +236,10 @@ class TestVideoComposer:
             )
         command = run.call_args.args[0]
         filter_graph = command[command.index("-filter_complex") + 1]
-        assert "xfade=transition=fade:duration=0.001000" in filter_graph
+        assert "xfade=" not in filter_graph
+        assert "concat=n=2:v=1:a=0" in filter_graph
         assert "acrossfade=d=0.080000" in filter_graph
-        assert "apad,atrim=duration=3.999000" in filter_graph
+        assert "apad,atrim=duration=4.000000" in filter_graph
 
     def test_concat_videos_preserves_high_bit_depth_when_requested(self, service, tmp_path):
         video1 = tmp_path / "video1.mp4"

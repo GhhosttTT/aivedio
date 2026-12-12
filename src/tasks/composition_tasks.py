@@ -28,7 +28,7 @@ from src.services.rhythm_audit import RhythmAuditService
 from src.services.asr_service import ASRSegment
 from src.services.localization_quality_service import LocalizationQualityService
 from src.services.video_composer import get_video_composer
-from src.services.composition_timeline import build_composition_timeline
+from src.services.composition_timeline import SceneTiming, build_composition_timeline
 from src.services.video_quality_metrics import temporal_sample_evidence_error, video_boundary_continuity, video_candidate_metrics
 from src.services.sequence_plan import build_sequence_context
 from src.services.subtitle_generator import get_subtitle_generator
@@ -86,6 +86,12 @@ def composition_input_signature(
         "project_id": getattr(project, "id", None),
         "script": getattr(project, "script", None),
         "outline": getattr(project, "outline", None),
+        "edit": {
+            "version": 2,
+            "fps": settings.GENERATION_VIDEO_OUTPUT_FPS,
+            "dialogue_pre_lap_seconds": settings.GENERATION_VIDEO_DIALOGUE_PRELAP_SECONDS,
+            "prefer_native": settings.GENERATION_PREFER_NATIVE_VIDEO_AUDIO,
+        },
         "audio_mix": {
             "add_bgm": bool(add_bgm),
             "bgm_path": _video_version_signature(bgm_path) if bgm_path else None,
@@ -103,6 +109,8 @@ def composition_input_signature(
                 "dialogue": getattr(scene, "dialogue", None),
                 "image": _video_version_signature(getattr(scene, "image_path", "")) if isinstance(getattr(scene, "image_path", None), (str, Path)) else None,
                 "video": _video_version_signature(getattr(scene, "video_path", "")) if isinstance(getattr(scene, "video_path", None), (str, Path)) else None,
+                "provider": _video_version_signature(Path(scene.video_path).with_suffix(".provider.json"))
+                if isinstance(getattr(scene, "video_path", None), (str, Path)) and scene.video_path else None,
                 "audio": _video_version_signature(getattr(scene, "audio_path", "")) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
                 "audio_quality": _video_version_signature(existing_audio_quality_report_path(scene.audio_path)) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
                 "subtitle": _video_version_signature(getattr(scene, "subtitle_path", "")) if isinstance(getattr(scene, "subtitle_path", None), (str, Path)) else None,
@@ -115,22 +123,23 @@ def composition_input_signature(
     ).hexdigest()
 
 
+def _current_provider_metadata(video_path: str) -> dict:
+    try:
+        metadata = json.loads(Path(video_path).with_suffix(".provider.json").read_text(encoding="utf-8"))
+        if (isinstance(metadata, dict) and isinstance(metadata.get("video_sha256"), str)
+                and metadata["video_sha256"] == file_hash(Path(video_path))):
+            return metadata
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_composer) -> bool:
     """Honor per-run native-audio intent without enabling it for old assets."""
     if not video_paths:
         return False
     for video_path in video_paths:
-        metadata_path = Path(video_path).with_suffix(".provider.json")
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if (
-            not isinstance(metadata, dict)
-            or metadata.get("native_audio_requested") is not True
-            or not isinstance(metadata.get("video_sha256"), str)
-            or metadata.get("video_sha256") != file_hash(Path(video_path))
-        ):
+        if _current_provider_metadata(video_path).get("native_audio_requested") is not True:
             return False
         if not video_composer.has_audio_stream(video_path):
             return False
@@ -153,11 +162,11 @@ def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_compose
     return True
 
 
-def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native: bool):
+def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native: bool, durations=None):
     """Choose validated audio per shot, honoring explicitly repaired dialogue."""
     if not preserve_native:
         _require_passed_scene_audio(scenes)
-        return False, _require_audio_video_duration_alignment(scenes, video_composer)
+        return False, _require_audio_video_duration_alignment(scenes, video_composer, durations=durations)
     repaired = []
     for scene in scenes:
         if not scene.audio_path or not has_spoken_dialogue(scene.dialogue):
@@ -177,7 +186,7 @@ def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native
     # track of each repaired shot with its approved TTS delivery. The existing
     # timeline renderer handles padding and editorial overlaps for both sources.
     _require_passed_scene_audio(repaired)
-    repaired_segments = _require_audio_video_duration_alignment(repaired, video_composer)
+    repaired_segments = _require_audio_video_duration_alignment(repaired, video_composer, durations=durations)
     replacements = {scene.id: segment for scene, segment in zip(repaired, repaired_segments)}
     untouched = [scene for scene in scenes if scene.id not in replacements]
     _require_native_scene_audio(untouched, video_composer)
@@ -186,7 +195,7 @@ def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native
         if scene.id in replacements:
             segments.append(replacements[scene.id])
         else:
-            duration = video_composer._get_duration(scene.video_path)
+            duration = durations[scene.id] if durations else video_composer._get_duration(scene.video_path)
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError(f"Scene {scene.scene_number}: native audio duration is unreadable")
             segments.append((scene.video_path, duration))
@@ -363,10 +372,6 @@ def compose_final_video_task(
         preserve_native_audio = bool(settings.GENERATION_PREFER_NATIVE_VIDEO_AUDIO) or _native_audio_is_ready_for_video_paths(
             scene_video_candidates, video_composer,
         )
-        preserve_native_audio, audio_segments = _composition_audio_plan(
-            scenes, video_composer, preserve_native_audio,
-        )
-        _require_scene_subtitles(scenes, video_composer)
         editing_plan = _require_editing_plan(project, scenes)
 
         # 收集所有分镜的视频和音频路径
@@ -383,9 +388,19 @@ def compose_final_video_task(
             raise ValueError(f"项目没有生成的视频: {project_id}")
         
         logger.info(f"收集到 {len(video_paths)} 个视频片段")
-        preserve_provider_quality = any(
+        preserve_provider_quality = _current_provider_metadata(video_paths[0]).get("provider_name") in {
+            "local_omni", "seedance_api",
+        } or any(
             video_composer.has_provider_chroma_fidelity(path) for path in video_paths
         )
+        fps, timeline = video_composer.plan_edit(
+            video_paths, editing_plan, preserve_provider_quality=preserve_provider_quality,
+        )
+        durations = {scene.id: timing.duration for scene, timing in zip(scenes, timeline)}
+        preserve_native_audio, audio_segments = _composition_audio_plan(
+            scenes, video_composer, preserve_native_audio, durations,
+        )
+        _require_scene_subtitles(scenes, video_composer, durations)
         
         # 生成最终视频路径
         final_video_path = get_project_final_video_path(project_id)
@@ -410,6 +425,7 @@ def compose_final_video_task(
             preserve_audio=preserve_native_audio,
             preserve_provider_quality=preserve_provider_quality,
             editing_plan=editing_plan,
+            timeline=timeline,
         )
         
         # 步骤 2: 同步音频（40%）
@@ -422,6 +438,7 @@ def compose_final_video_task(
                 audio_segments,
                 merged_audio_path,
                 editing_plan=editing_plan,
+                timeline=timeline,
             )
             video_composer.sync_audio_video(
                 video_path=temp_video_path,
@@ -457,6 +474,7 @@ def compose_final_video_task(
                 scenes,
                 video_composer,
                 editing_plan=editing_plan,
+                timeline=timeline,
             )
             
             # 烧录字幕到视频
@@ -481,6 +499,7 @@ def compose_final_video_task(
             elif os.path.abspath(temp_video_path) != os.path.abspath(composition_candidate_path):
                 shutil.copy2(temp_video_path, composition_candidate_path)
 
+        rendered_edit = video_composer.verify_edit(composition_candidate_path, timeline, fps)
         composition_review = _review_final_composed_video(
             project,
             scenes,
@@ -489,6 +508,7 @@ def compose_final_video_task(
             bgm_path=bgm_path,
             bgm_volume=bgm_volume,
             native_audio_expected=preserve_native_audio,
+            rendered_edit=rendered_edit,
             # Review frames are durable evidence, not render intermediates.
             # Keep them outside the workspace removed when this attempt exits.
             review_report_path=final_path.parent / "reviews" / "composition_attempts" / f"{task_id}-{uuid4().hex}.json",
@@ -560,6 +580,7 @@ def _merge_subtitles(
     scenes: list,
     video_composer=None,
     editing_plan: list[dict] | None = None,
+    timeline: list[SceneTiming] | None = None,
 ) -> None:
     """
     合并多个字幕文件
@@ -576,9 +597,12 @@ def _merge_subtitles(
     
     fallback_subtitle_paths = iter(subtitle_paths or [])
     use_scene_subtitle_paths = any(_scene_subtitle_path(scene) for scene in scenes)
-    timeline = build_composition_timeline(
-        [_scene_composition_duration(scene, video_composer) for scene in scenes], editing_plan,
-    )
+    if timeline is None:
+        timeline = build_composition_timeline(
+            [_scene_composition_duration(scene, video_composer) for scene in scenes], editing_plan,
+        )
+    if len(timeline) != len(scenes):
+        raise ValueError("Timeline must contain one entry per subtitle scene")
 
     for scene_index, scene in enumerate(scenes):
         current_time_offset = timeline[scene_index].audio_start
@@ -800,7 +824,7 @@ def _require_native_scene_audio(scenes: list[Scene], video_composer) -> None:
         )
 
 
-def _require_scene_subtitles(scenes: list[Scene], video_composer=None) -> None:
+def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations=None) -> None:
     missing = []
     failed = []
     for scene in scenes:
@@ -860,7 +884,7 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None) -> None:
             and isinstance(subtitle_duration, (int, float))
         ):
             try:
-                video_duration = float(video_composer._get_duration(scene.video_path))
+                video_duration = durations[scene.id] if durations else float(video_composer._get_duration(scene.video_path))
             except (OSError, TypeError, ValueError):
                 video_duration = 0.0
             if video_duration > 0 and float(subtitle_duration) > video_duration + (1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)):
@@ -879,12 +903,15 @@ def _require_audio_video_duration_alignment(
     video_composer,
     tolerance_seconds: float = 1.0,
     tolerance_ratio: float = 0.15,
+    durations: dict[int, float] | None = None,
 ) -> list[tuple[str | None, float]]:
     segments = []
     failed = []
     frame_tolerance = 1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)
     for scene in scenes:
-        video_duration = video_composer._get_duration(scene.video_path) if scene.video_path else 0.0
+        video_duration = durations[scene.id] if durations else (
+            video_composer._get_duration(scene.video_path) if scene.video_path else 0.0
+        )
         if not math.isfinite(video_duration) or video_duration <= 0:
             failed.append(f"{scene.scene_number}: video duration is unreadable")
             continue
@@ -1471,6 +1498,7 @@ def _review_final_composed_video(
     bgm_volume: float = 0.3,
     native_audio_expected: bool = False,
     review_report_path: str | Path | None = None,
+    rendered_edit: dict | None = None,
 ) -> dict | None:
     if not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
         return None
@@ -1492,6 +1520,8 @@ def _review_final_composed_video(
     # Give the VLM concrete media evidence so it can distinguish an intended
     # dramatic hard cut from an accidental black/exposure/geometry break.
     review_payload["technical_boundary_report"] = technical_boundary_report
+    if rendered_edit:
+        review_payload["rendered_edit"] = rendered_edit
     review_payload["final_technical_metrics"] = final_technical_metrics
     review_payload["final_audio_expected"] = audio_expected
     rendered_subtitle_visual = _final_rendered_subtitle_visual_audit(final_video_path)
@@ -1522,6 +1552,8 @@ def _review_final_composed_video(
         "strategy": "sidechain_ducking" if add_bgm and audio_expected else ("music_only" if add_bgm else "none"),
     }
     report["stage"] = "final_composition"
+    if rendered_edit:
+        report["rendered_edit"] = rendered_edit
     report["technical_boundary_report"] = technical_boundary_report
     report["final_technical_metrics"] = final_technical_metrics
     report["final_audio_expected"] = audio_expected

@@ -260,6 +260,85 @@ def test_dialogue_prelap_is_local_to_each_cut_not_accumulated(tmp_path, require_
     else:
         output = Path(composer.compose_scene_audio([(str(source), 1.0)] * count,
                                                  str(tmp_path / "result.wav"), editing_plan=plan))
-    expected_onsets = [0.2] + [index * 0.999 - 0.079 + 0.2 for index in range(1, count)]
+    expected_onsets = [0.2] + [index - 0.08 + 0.2 for index in range(1, count)]
     assert _beep_onsets(output) == pytest.approx(expected_onsets, abs=0.025)
-    assert composer._get_duration(str(output)) == pytest.approx(count - (count - 1) * 0.001, abs=0.05)
+    assert composer._get_duration(str(output)) == pytest.approx(count, abs=0.05)
+    if audio_source != "separate-dialogue":
+        assert composer._get_duration(str(output), prefer_video=True) == count
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_mixed_edits_keep_every_shot_dialogue_and_subtitle_on_the_frame_grid(
+    tmp_path, require_ffmpeg, monkeypatch, native,
+):
+    from types import SimpleNamespace
+    from src.config import settings
+    from src.services.subtitle_quality_service import assess_subtitle_timeline
+    from src.tasks.composition_tasks import _merge_subtitles
+
+    monkeypatch.setattr(settings, "GENERATION_WIDTH", 160)
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 96)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_OUTPUT_FPS", 24)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_DIALOGUE_PRELAP_SECONDS", 0.08)
+    clips = []
+    for color, rate, seconds in [("white", 25, "1.48"), ("black", 48, "1.395833")]:
+        clip = tmp_path / f"{color}.mp4"
+        # The longer AAC stream must not dictate picture duration.
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+            f"color=c={color}:size=160x96:rate={rate}:duration={seconds}",
+            "-f", "lavfi", "-i", "sine=frequency=700:duration=0.07:sample_rate=48000",
+            "-af", "adelay=800:all=1,apad=whole_dur=1.58",
+            "-c:v", "libx264", "-c:a", "aac", str(clip),
+        ], check=True)
+        clips.append(str(clip))
+    clips *= 5
+    hard = {"transition": {"video": "hard_cut"}}
+    lead = {**hard, "audio_strategy": "dialogue_pre_lap"}
+    fade = {"transition": {"video": "crossfade", "duration_seconds": 0.12}}
+    plan = [{}, hard, lead, fade, fade, hard, lead, hard, fade, hard]
+    # 37/25 and 67/48 convert to 36 and 34 frames. Each fade uses two
+    # whole frames, the maximum permitted within 120 ms at 24fps.
+    starts = [0, 36, 70, 104, 136, 172, 206, 242, 274, 310]
+    expected = [frame / 24 + 0.8 - (0.08 if i in (2, 6) else 0) for i, frame in enumerate(starts)]
+    composer = VideoComposer()
+    fps, timeline = composer.plan_edit(clips, plan)
+    output = composer.concat_videos(
+        clips, str(tmp_path / "cut.mp4"), preserve_audio=native, editing_plan=plan, timeline=timeline,
+    )
+    if not native:
+        speech = tmp_path / "speech.wav"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+            "sine=frequency=700:duration=0.07:sample_rate=48000", "-af", "adelay=800:all=1", str(speech),
+        ], check=True)
+        audio = composer.compose_scene_audio(
+            [(str(speech), 1.58)] * len(clips), str(tmp_path / "track.wav"),
+            editing_plan=plan, timeline=timeline,
+        )
+        output = composer.sync_audio_video(output, audio, str(tmp_path / "synced.mp4"))
+
+    evidence = composer.verify_edit(output, timeline, fps)
+    assert evidence["video_frames"] == 344
+    assert [s["start_frame"] for s in evidence["shots"]] == starts
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", output, "-map", "0:v:0", "-vf", "scale=1:1",
+        "-pix_fmt", "gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-",
+    ])
+    assert len(raw) == 344
+    for index, start in enumerate(starts):
+        # Every scene's first unblended frame, midpoint and last unblended frame.
+        stop = starts[index + 1] if index + 1 < len(starts) else len(raw)
+        for position in (start + (2 if plan[index] == fade else 0), start + 15, stop - 1):
+            assert raw[position] == pytest.approx(255 if index % 2 == 0 else 0, abs=6)
+    assert _beep_onsets(Path(output)) == pytest.approx(expected, abs=0.012)
+
+    cue = tmp_path / "shot.srt"
+    cue.write_text("1\n00:00:00,800 --> 00:00:00,870\n水声\n", encoding="utf-8")
+    scenes = [SimpleNamespace(video_path=p, subtitle_path=cue) for p in clips]
+    merged = tmp_path / "merged.srt"
+    _merge_subtitles([], str(merged), scenes, composer, editing_plan=plan, timeline=timeline)
+    entries = assess_subtitle_timeline(merged.read_text(encoding="utf-8"))["entries"]
+    assert [cue["start"] for cue in entries] == pytest.approx(expected, abs=0.001)
+    with pytest.raises(VideoComposerError, match="does not match the edit"):
+        composer.verify_edit(clips[0], timeline, fps)
