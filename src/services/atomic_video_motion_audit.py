@@ -192,7 +192,20 @@ class AtomicVideoMotionAuditService:
             return None
         if not isinstance(payload, dict):
             return None
-        metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else payload
+        if "final_video_review" in payload:
+            from src.services.generation_review import file_hash
+
+            review = payload["final_video_review"]
+            if not isinstance(review, dict) or review.get("status") != "passed" or payload.get("status") != "passed":
+                return None
+            try:
+                if not (payload.get("video_sha256") == review.get("video_sha256") == file_hash(video_path)):
+                    return None
+            except OSError:
+                return None
+            metrics = review.get("technical_metrics")
+        else:
+            metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else payload
         return metrics if isinstance(metrics, dict) else None
 
     def _selected_metrics(self, metrics: dict[str, Any]) -> dict[str, Any]:

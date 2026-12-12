@@ -1986,27 +1986,31 @@ def _derive_sequence_segment_provider_metadata(
     return metadata
 
 
+_VIDEO_SIDECARS = (".quality.json", ".final_review.json", ".provider.json", ".continuity.json", ".last_frame.png")
+
+
+def _published_paths(payload, staging, output):
+    # Keep the original candidate paths and sampled frame paths as audit evidence.
+    replacements = {str(staging): str(output)}
+    replacements.update({str(staging.with_suffix(k)): str(output.with_suffix(k)) for k in _VIDEO_SIDECARS})
+
+    def rewrite(value):
+        if isinstance(value, dict):
+            return {key: rewrite(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        return replacements.get(value, value) if isinstance(value, str) else value
+
+    return rewrite(payload)
+
+
 def _promote_sequence_sidecar(staging_path: Path, output_path: Path, suffix: str) -> None:
-    """Move a staged quality sidecar and update its published media paths."""
     source = staging_path.with_suffix(suffix)
-    if not source.is_file():
-        return
-    destination = output_path.with_suffix(suffix)
-    source.replace(destination)
-    if suffix not in {".quality.json", ".final_review.json"}:
-        return
-    try:
-        payload = json.loads(destination.read_text(encoding="utf-8"))
-        if isinstance(payload, dict):
-            for key in ("path", "review_path"):
-                value = payload.get(key)
-                if value == str(staging_path):
-                    payload[key] = str(output_path)
-                elif value == str(staging_path.with_suffix(".final_review.json")):
-                    payload[key] = str(output_path.with_suffix(".final_review.json"))
-            _write_json_sidecar(destination, payload)
-    except (OSError, TypeError, ValueError):
-        logger.warning("Could not update promoted sequence quality sidecar: {}", destination)
+    if source.is_file():
+        if suffix.endswith(".json"):
+            payload = json.loads(source.read_text(encoding="utf-8"))
+            _write_json_sidecar(source, _published_paths(payload, staging_path, output_path))
+        source.replace(output_path.with_suffix(suffix))
 
 
 def _publish_sequence_artifacts_atomically(
@@ -2016,33 +2020,25 @@ def _publish_sequence_artifacts_atomically(
     """Publish sequence clips and their reports as one recoverable batch."""
     if len(staging_paths) != len(output_paths):
         raise ValueError("Sequence staging and output batches must have equal sizes")
-    pairs: list[tuple[Path, Path]] = []
+    pairs: list[tuple[Path | None, Path]] = []
     for staging_path, output_path in zip(staging_paths, output_paths):
         if not staging_path.is_file():
             raise FileNotFoundError(f"Missing staged sequence clip: {staging_path}")
         pairs.append((staging_path, output_path))
-        for suffix in (
-            ".quality.json",
-            ".final_review.json",
-            ".provider.json",
-            ".continuity.json",
-            ".last_frame.png",
-        ):
+        for suffix in _VIDEO_SIDECARS:
             source = staging_path.with_suffix(suffix)
-            if not source.is_file():
-                continue
             destination = output_path.with_suffix(suffix)
+            if not source.is_file():
+                # A previous take's last frame or metadata must not survive a replacement.
+                if destination.is_file():
+                    pairs.append((None, destination))
+                continue
             if suffix.endswith(".json"):
                 try:
                     payload = json.loads(source.read_text(encoding="utf-8"))
-                    if isinstance(payload, dict):
-                        for key in ("path", "review_path"):
-                            value = payload.get(key)
-                            if value == str(staging_path):
-                                payload[key] = str(output_path)
-                            elif value == str(staging_path.with_suffix(".final_review.json")):
-                                payload[key] = str(output_path.with_suffix(".final_review.json"))
-                        _write_json_sidecar(source, payload)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected a JSON object")
+                    _write_json_sidecar(source, _published_paths(payload, staging_path, output_path))
                 except (OSError, TypeError, ValueError) as exc:
                     raise ValueError(f"Invalid staged sequence sidecar: {source}") from exc
             pairs.append((source, destination))
@@ -2056,8 +2052,9 @@ def _publish_sequence_artifacts_atomically(
                 backup = destination.with_name(f".{destination.name}.{uuid4().hex}.bak")
                 destination.replace(backup)
                 backups.append((backup, destination))
-            source.replace(destination)
-            promoted.append(destination)
+            if source is not None:
+                source.replace(destination)
+                promoted.append(destination)
     except Exception as exc:
         for destination in reversed(promoted):
             destination.unlink(missing_ok=True)
@@ -2065,10 +2062,9 @@ def _publish_sequence_artifacts_atomically(
             if backup.exists():
                 backup.replace(destination)
         raise RuntimeError(f"Could not publish the complete sequence batch: {exc}") from exc
-    finally:
-        for backup, destination in backups:
-            if backup.exists() and destination.exists():
-                backup.unlink(missing_ok=True)
+    else:
+        for backup, _ in backups:
+            backup.unlink(missing_ok=True)
 
 
 def _review_score_from_batch(batch: dict, key: str) -> float | None:
@@ -3431,6 +3427,7 @@ def _generate_quality_video_candidates(
     shot_plan: VideoShotPlan | None = None,
     repair_action: str | None = None,
     sample_reference: str | None = None,
+    selection_path: str | None = None,
 ) -> tuple[str, dict]:
     shot_plan_payload = shot_plan.as_dict() if shot_plan else None
     budget = video_quality_budget(repair_action, shot_plan_payload)
@@ -3748,13 +3745,13 @@ def _generate_quality_video_candidates(
         }
         report["generation_run_evidence"] = build_video_generation_evidence(report)
         attach_repair_queue(report, "video")
-        write_report(Path(output_path).with_suffix(".quality.json"), report)
+        write_report(Path(selection_path or output_path).with_suffix(".quality.json"), report)
         raise ReviewError("All video candidate reviews failed")
     engine_diversity = _local_engine_diversity_summary(svd_service, candidates)
     return _select_best_video_candidate(
         candidates,
-        output_path,
-        Path(output_path).with_suffix(".quality.json"),
+        selection_path or output_path,
+        Path(selection_path or output_path).with_suffix(".quality.json"),
         quality_budget={
             **strongest_budget.as_dict(),
             "generation_attempts": total_generation_attempts,
@@ -3785,6 +3782,7 @@ def generate_video_task(
             raise ValueError(f"Scene image file is missing: {scene_id}: {scene.image_path or '<empty>'}")
 
         motion_tracks.require_scene_opening(scene)
+        selected = False
         video_path = str(kwargs.get("output_path") or get_scene_video_path(project_id, scene_id))
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "svd_generation"})
 
@@ -4065,6 +4063,10 @@ def generate_video_task(
                         binding_scenes, project_id, db, multimodal_refs,
                     )
                 )
+            # Candidate paths stay deterministic for provider-job recovery and seed derivation.
+            # A failed attempt must not overwrite an already published clip or its reviews.
+            published = Path(video_path)
+            staging = published.with_name(f".{published.stem}.{uuid4().hex}.take.mp4")
             result_path, quality_report = _generate_quality_video_candidates(
                 video_generator,
                 scene,
@@ -4077,8 +4079,10 @@ def generate_video_task(
                 noise_aug_strength=noise_aug_strength,
                 shot_plan=shot_plan,
                 repair_action=repair_action,
+                selection_path=str(staging),
             )
-            normalized_path = str(Path(video_path).with_name(f"{Path(video_path).stem}.normalized.mp4"))
+            selected = True
+            normalized_path = str(staging.with_suffix(".normalized.mp4"))
             normalized = get_video_director_service().normalize_clip(
                 result_path,
                 normalized_path,
@@ -4110,9 +4114,8 @@ def generate_video_task(
                 reference=_reference_for_scene(scene, project_id, db),
                 shot_plan=shot_plan,
             )
-            if normalized != result_path:
-                shutil.copyfile(normalized, video_path)
-                result_path = video_path
+            result_path = normalized
+            quality_report["promoted_path"] = result_path
             continuity_metadata_path = _write_scene_continuity_metadata(
                 result_path,
                 {
@@ -4140,9 +4143,26 @@ def generate_video_task(
             )
             if provider_metadata_path:
                 quality_report["provider_metadata_path"] = provider_metadata_path
-            logger.info("Video candidate selection completed: scene_id={}, report={}", scene_id, quality_report)
+            try:
+                staged = Path(result_path)
+                actual = file_hash(staged)
+                final = quality_report.get("final_video_review") or {}
+                if actual != quality_report.get("video_sha256") or actual != final.get("video_sha256"):
+                    raise ReviewError("Video changed after final review")
+                if not provider_metadata_path or not staged.with_suffix(".final_review.json").is_file():
+                    raise ReviewError("Missing staged provider metadata or final review")
+                _write_json_sidecar(staged.with_suffix(".quality.json"), quality_report)
+                _publish_sequence_artifacts_atomically([staged], [published])
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise ReviewError(f"Cannot publish the reviewed video and sidecars: {exc}") from exc
+            result_path = video_path
+            if staged != staging:
+                staging.unlink(missing_ok=True)
+                staging.with_suffix(".quality.json").unlink(missing_ok=True)
+            logger.info("Published reviewed video for scene {} at {}", scene_id, video_path)
         except Exception as exc:
-            if ltx_union.independent_scene(scene) or not _draft_fallback_allowed(exc, locals().get("video_generator")):
+            if (selected or ltx_union.independent_scene(scene)
+                    or not _draft_fallback_allowed(exc, locals().get("video_generator"))):
                 raise
             duration = get_draft_media_service().estimate_dialogue_duration(scene.dialogue or "")
             logger.warning(

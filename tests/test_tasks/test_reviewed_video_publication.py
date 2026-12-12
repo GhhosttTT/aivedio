@@ -1,0 +1,111 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.config import settings
+from src.services.atomic_video_motion_audit import AtomicVideoMotionAuditService
+from src.services.generation_review import file_hash, ReviewError
+from src.tasks import composition_tasks, video_tasks as tasks
+
+
+@pytest.fixture
+def shot(tmp_path, monkeypatch):
+    original = tmp_path / "scene.mp4"
+    original.write_bytes(b"previous")
+    original.with_suffix(".quality.json").write_text('{"original":true}')
+    original.with_suffix(".continuity.json").write_text('{"old":true}')
+    original.with_suffix(".last_frame.png").write_bytes(b"previous frame")
+    scene = SimpleNamespace(id=3, scene_number=1, project_id=4, video_path=str(original),
+                            image_path=str(tmp_path / "start.png"), shot_spec=None, dialogue="",
+                            audio_path=None, visual_description="actor walking", image_prompt="")
+    Path(scene.image_path).write_bytes(b"keyframe")
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = scene
+    monkeypatch.setattr(tasks, "get_db", lambda: iter([db]))
+    monkeypatch.setattr(tasks.generate_video_task, "update_state", MagicMock())
+    monkeypatch.setattr("src.services.comfyui_service.get_comfyui_service", MagicMock())
+    monkeypatch.setattr(tasks, "_visible_characters_for_scene", lambda *a: [])
+    monkeypatch.setattr(tasks, "_multimodal_references_for_scene", lambda *a: {})
+    monkeypatch.setattr(tasks, "_reference_for_scene", lambda *a: None)
+    monkeypatch.setattr(tasks, "_frozen_spatial_contract_for_generation", lambda *a: None)
+    monkeypatch.setattr(tasks, "_frozen_continuity_contract_for_generation", lambda *a: None)
+    monkeypatch.setattr(tasks, "_build_video_generator", lambda *a, **k: None)
+    monkeypatch.setattr(tasks, "draft_fallback_enabled", lambda: True)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_END_FRAME_ENABLED", False)
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    plan = MagicMock(num_frames=49, fps=24, motion_bucket_id=80, noise_aug_strength=0.05,
+                     target_duration_seconds=2)
+    plan.as_dict.return_value = {}
+    monkeypatch.setattr(tasks.VideoDirectorService, "plan_scene", lambda *a: plan)
+    monkeypatch.setattr(tasks, "_extract_video_last_frame", lambda *a: None)
+
+    def select(*args, selection_path, **kwargs):
+        assert args[3] == str(original) and Path(selection_path) != original
+        Path(selection_path).write_bytes(b"candidate")
+        return selection_path, {"status": "passed", "selected_provider_metadata": {"model": "local"}}
+
+    def normalize(source, output, *args, **kwargs):
+        assert original.read_bytes() == b"previous"
+        Path(output).write_bytes(b"approved")
+        return output
+
+    def review(path, *args, quality_report, **kwargs):
+        assert original.read_bytes() == b"previous"
+        digest = file_hash(Path(path))
+        sidecar = Path(path).with_suffix(".final_review.json")
+        sidecar.write_text(json.dumps({"video": path, "video_sha256": digest}))
+        final = {"status": "passed", "average": 5, "video_sha256": digest, "review_path": str(sidecar),
+                 "path": path, "technical_metrics": {"path": path, "status": "available", "motion_energy": 9},
+                 **{key: {"status": "passed"} for key in (
+                     "video_aesthetic_gate", "platform_reference_gate", "video_performance_gate")}}
+        return {**quality_report, "video_sha256": digest, "final_video_review": final}
+
+    monkeypatch.setattr(tasks, "_generate_quality_video_candidates", select)
+    monkeypatch.setattr(tasks.get_video_director_service(), "normalize_clip", normalize)
+    monkeypatch.setattr(tasks, "_review_final_video_after_postprocess", review)
+    return scene, original
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_single_shot_publishes_final_metrics_and_all_paths(shot, monkeypatch, normalize):
+    scene, path = shot
+    if not normalize:
+        monkeypatch.setattr(tasks.get_video_director_service(), "normalize_clip", lambda source, *a, **k: source)
+    result = tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(path))
+    assert path.read_bytes() == (b"approved" if normalize else b"candidate")
+    assert result["video_path"] == scene.video_path == str(path)
+    sidecar = path.with_suffix(".final_review.json")
+    assert json.loads(sidecar.read_text())["video"] == str(path)
+    report = json.loads(path.with_suffix(".quality.json").read_text())
+    final = report["final_video_review"]
+    assert final["path"] == final["technical_metrics"]["path"] == report["promoted_path"] == str(path)
+    assert final["review_path"] == str(sidecar)
+    assert report["provider_metadata_path"] == str(path.with_suffix(".provider.json"))
+    assert not path.with_suffix(".last_frame.png").exists()
+    assert not path.with_suffix(".continuity.json").exists()
+    assert AtomicVideoMotionAuditService()._load_metrics(path)["motion_energy"] == 9
+    composition_tasks._require_passed_scene_videos([scene])
+    path.write_bytes(b"replacement")
+    assert AtomicVideoMotionAuditService()._load_metrics(path) is None
+
+
+def test_publish_failure_restores_previous_clip_and_all_sidecars(shot, monkeypatch):
+    scene, path = shot
+    original = Path.replace
+
+    def fail_provider(self, target):
+        if target == path.with_suffix(".provider.json"):
+            raise OSError("simulated rename failure")
+        return original(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_provider)
+    with pytest.raises(ReviewError, match="simulated rename failure"):
+        tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(path))
+    assert path.read_bytes() == b"previous"
+    assert json.loads(path.with_suffix(".quality.json").read_text()) == {"original": True}
+    assert not path.with_suffix(".final_review.json").exists()
+    assert path.with_suffix(".last_frame.png").read_bytes() == b"previous frame"
+    assert not list(path.parent.glob("*.bak"))
