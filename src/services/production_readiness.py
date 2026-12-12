@@ -9,6 +9,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from sqlalchemy.orm import Session
@@ -1343,6 +1344,31 @@ class ProductionReadinessService:
                 ))
         else:
             current_model = local_video_configuration_fingerprint() if local_video_configured else {}
+        if not omni and current_model.get("profile") == "engine_registry":
+            coverage = checks.get("local_engine_sample_coverage")
+            coverage = coverage if isinstance(coverage, dict) else {}
+            samples = coverage.get("motion_track_samples") or {}
+            for engine in current_model.get("engines", []):
+                if engine.get("model_profile") != motion_tracks.PROFILE:
+                    continue
+                engine_id = engine.get("engine_id")
+                sample = samples.get(engine_id) if isinstance(samples, dict) else None
+                try:
+                    clip = Path(sample["path"]).resolve()
+                    valid = (
+                        clip.is_relative_to(path.parent.resolve()) and clip.is_file()
+                        and coverage.get("passed") is True
+                        and engine_id in (coverage.get("passed_engines") or [])
+                        and file_hash(clip) == sample["sha256"]
+                    )
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    valid = False
+                if not valid:
+                    warnings.append(ReadinessIssue(
+                        "sample_validation_motion_track_missing",
+                        f"请重新验证 {engine_id} 的运动轨迹样片并更新验证汇总",
+                        severity="warning",
+                    ))
         model_binding_present = bool(sample_model.get("fingerprint"))
         model_binding_matches = (
             model_binding_present

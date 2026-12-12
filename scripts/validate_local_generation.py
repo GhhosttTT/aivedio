@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.config import settings
 from src.services.generation_provider import ImageGenerationRequest, LocalComfyUIProvider, _extract_workflow_image_metadata
 from src.services.comfyui_service import ComfyUIService
+from src.services import motion_track_review, motion_tracks
 from src.services.image_quality_service import ImageQualitySelector
 from src.services.local_omni_provider import (
     LTX_FPS, LTX_MAX_SECONDS, LTX_MODEL, SHORT_EDGES, LocalOmniProvider, ltx_frames,
@@ -876,6 +877,37 @@ def _local_engine_route_from_metadata(metadata: dict | None) -> dict:
     return route if isinstance(route, dict) else {}
 
 
+def _tracked_sample_passes(report, engine):
+    review = report["final_video_review"]
+    metadata = review.get("provider_metadata")
+    metrics = review.get("technical_metrics")
+    if not isinstance(metadata, dict) or not isinstance(metrics, dict):
+        return False
+    contract = metadata.get("request_contract")
+    if not isinstance(contract, dict) or not isinstance(contract.get("local_engine_route"), dict):
+        return False
+    route = contract["local_engine_route"]
+    assets = {item.get("role"): item.get("sha256") for item in (contract.get("engine_assets") or [])
+              if isinstance(item, dict)}
+    try:
+        digest = _sha256(Path(review["path"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return (
+        report.get("status") == "passed" and not review.get("error")
+        and report.get("video_sha256") == review.get("video_sha256") == digest
+        and metadata.get("provider_name") == "local_comfyui"
+        and report.get("selected_provider_metadata") == metadata
+        and route.get("model_profile") == engine.get("model_profile") == motion_tracks.PROFILE
+        and route.get("engine_id") == engine.get("engine_id")
+        and "motion_tracks" in (route.get("requested_capabilities") or [])
+        and bool(engine.get("workflow_sha256"))
+        and assets.get("workflow") == engine.get("workflow_sha256")
+        and assets.get("workflow_bindings", "") == engine.get("binding_sha256", "")
+        and motion_track_review.matches(metrics.get("motion_track_adherence"), contract.get("motion_tracks"), digest)
+    )
+
+
 def _local_engine_sample_coverage(
     local_model_fingerprint: dict | None,
     quality_reports: dict[str, dict],
@@ -896,8 +928,9 @@ def _local_engine_sample_coverage(
         }
     capability_names = {
         "identity_reference", "performance_control", "multi_character",
-        "motion_control", "temporal_keyframes",
+        "motion_control", "temporal_keyframes", "motion_tracks",
     }
+    engines = {}
     required_capabilities = {}
     for item in model.get("engines", []):
         if not isinstance(item, dict):
@@ -906,12 +939,14 @@ def _local_engine_sample_coverage(
         if not engine_id:
             continue
         capabilities = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+        engines[engine_id] = item
         required_capabilities[engine_id] = sorted(
             name for name in capability_names if capabilities.get(name) is True
         )
     required = sorted(required_capabilities)
     observed = set()
     reviewed_pass_engines = set()
+    track_samples = {}
     exercised_capabilities = {engine_id: set() for engine_id in required}
     for report in quality_reports.values():
         if not isinstance(report, dict):
@@ -930,12 +965,17 @@ def _local_engine_sample_coverage(
             continue
         observed.add(engine_id)
         if _final_video_reviews_passed([review]):
+            if "motion_tracks" in required_capabilities.get(engine_id, []):
+                if not _tracked_sample_passes(report, engines[engine_id]):
+                    continue
+                exercised_capabilities[engine_id].add("motion_tracks")
+                track_samples[engine_id] = {"path": review["path"], "sha256": review["video_sha256"]}
             reviewed_pass_engines.add(engine_id)
             for reason in route.get("selection_reasons", []):
                 if not isinstance(reason, str) or ":" not in reason:
                     continue
                 capability = reason.split(":", 1)[1].strip()
-                if capability in capability_names:
+                if capability in capability_names and capability != "motion_tracks":
                     exercised_capabilities.setdefault(engine_id, set()).add(capability)
     required_set = set(required)
     uncovered_capabilities = {
@@ -955,6 +995,7 @@ def _local_engine_sample_coverage(
         "required_capabilities": required_capabilities,
         "observed": sorted(observed),
         "passed_engines": sorted(passed_engines),
+        **({"motion_track_samples": track_samples} if track_samples else {}),
         "exercised_capabilities": {
             engine_id: sorted(exercised_capabilities.get(engine_id, set()))
             for engine_id in required

@@ -13,7 +13,7 @@ CONTROL = "motion_tracks_json"
 
 
 def plan_tracks(plan: dict | None) -> list:
-    spec = (plan or {}).get("shot_spec")
+    spec = plan.get("shot_spec") if isinstance(plan, dict) else None
     return (spec.get("motion_tracks") or []) if isinstance(spec, dict) else []
 
 

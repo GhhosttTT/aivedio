@@ -55,7 +55,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
-from src.services import motion_tracks
+from src.services import motion_tracks, motion_track_review
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
@@ -2282,6 +2282,27 @@ def _video_gate_passes(candidate: dict) -> tuple[bool, dict[str, float]]:
     return identity_ok and temporal_ok, scores
 
 
+def _track_contract(metadata) -> dict:
+    contract = metadata.get("request_contract") if isinstance(metadata, dict) else None
+    return contract if isinstance(contract, dict) else {}
+
+
+def _motion_track_error(review: dict) -> str | None:
+    contract = _track_contract(review.get("provider_metadata"))
+    signature = contract.get("motion_tracks")
+    metrics = review.get("technical_metrics") or {}
+    evidence = metrics.get("motion_track_adherence") if isinstance(metrics, dict) else None
+    if not (signature or evidence or motion_tracks.plan_tracks(review.get("shot_plan"))):
+        return None
+    try:
+        digest = file_hash(Path(review["path"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        return "无法验证轨迹视频文件"
+    if not motion_track_review.matches(evidence, signature, digest):
+        return (evidence.get("error") if isinstance(evidence, dict) else None) or "视频缺少与本次请求匹配的运动轨迹证据"
+    return None
+
+
 def _attach_video_technical_metrics(candidate: dict) -> None:
     if not candidate.get("path"):
         return
@@ -2313,6 +2334,11 @@ def _attach_video_technical_metrics(candidate: dict) -> None:
     if continuity_reference and "continuity_reference" not in metrics:
         metrics["continuity_reference"] = video_continuity_reference_metrics(
             candidate["path"], continuity_reference,
+        )
+    tracks = motion_tracks.plan_tracks(candidate.get("shot_plan"))
+    if tracks and "motion_track_adherence" not in metrics:
+        metrics["motion_track_adherence"] = motion_track_review.review_video(
+            candidate["path"], tracks, _track_contract(candidate.get("provider_metadata")),
         )
     if _driving_motion_expected(candidate) and "driving_motion_reference" not in metrics:
         references = request.get("reference_videos")
@@ -2571,7 +2597,12 @@ def _review_final_video_after_postprocess(
         video_path, scene.image_path,
     )
     provider_metadata = quality_report.get("selected_provider_metadata")
-    first_frame_only = (
+    tracks = motion_tracks.plan_tracks(shot_plan_payload)
+    if tracks:
+        technical_metrics["motion_track_adherence"] = motion_track_review.review_video(
+            video_path, tracks, _track_contract(provider_metadata),
+        )
+    first_frame_only = bool(tracks) or (
         isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
     )
     end_frame_reference = None if first_frame_only else _scene_end_frame_path(project_id, scene.id)
@@ -2680,10 +2711,7 @@ def _review_final_video_after_postprocess(
         final_review.get("technical_score"),
         enforce_technical_evidence=True,
     )
-    if (
-        settings.GENERATION_REQUIRE_VIDEO_REVIEW
-        and acceptance_error
-    ):
+    if acceptance_error and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or _motion_track_error(final_review)):
         final_review["error"] = acceptance_error
         quality_report["status"] = "needs_review"
         quality_report["error"] = acceptance_error
@@ -2739,6 +2767,9 @@ def _final_video_acceptance_error(
         if isinstance(final_review.get("technical_metrics"), dict)
         else {}
     )
+    track_error = _motion_track_error(final_review)
+    if track_error:
+        return track_error
     temporal_error = temporal_sample_evidence_error(technical_metrics, context="Final normalized video")
     if temporal_error:
         return temporal_error
@@ -3118,6 +3149,7 @@ def _driving_motion_gate_passes(candidate: dict) -> bool:
 def _video_candidate_rank(candidate: dict) -> tuple:
     return (
         _video_candidate_passes(candidate),
+        not _motion_track_error(candidate),
         _driving_motion_gate_passes(candidate),
         _video_gate_passes(candidate)[0],
         _video_aesthetic_gate_passes(candidate),
@@ -3205,7 +3237,10 @@ def _select_best_video_candidate(
         if isinstance(quality_budget.get("engine_diversity"), dict):
             report["engine_diversity"] = quality_budget["engine_diversity"]
     report["generation_run_evidence"] = build_video_generation_evidence(report)
-    if best.get("status") != "passed":
+    track_error = _motion_track_error(best)
+    if track_error:
+        report["error"] = track_error
+    elif best.get("status") != "passed":
         report["error"] = f"Selected video review status={best.get('status') or 'unknown'}"
     elif (
         settings.GENERATION_REQUIRE_VIDEO_REVIEW
@@ -3253,7 +3288,7 @@ def _select_best_video_candidate(
         report["error"] = "Selected video character distinctiveness gate did not pass"
     elif isinstance(performance_gate, dict) and performance_gate.get("status") != "passed":
         report["error"] = "Selected video performance gate did not pass"
-    if report["status"] != "passed" and settings.GENERATION_REQUIRE_VIDEO_REVIEW:
+    if report["status"] != "passed" and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or track_error):
         attach_repair_queue(report, "video")
         write_report(report_path, report)
         raise ReviewError(
