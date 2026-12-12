@@ -51,13 +51,18 @@ class RhythmAuditService:
         "复仇", "重生", "secret", "evidence", "betrayal", "threat", "identity", "twist",
     )
 
+    def __init__(self, *, provider=None, duration_override=None):
+        self.director = VideoDirectorService(
+            provider=provider, duration_override=duration_override, planning_only=not provider,
+        )
+
     def audit(self, project, scenes) -> RhythmAuditReport:
         thresholds = self._configured_thresholds()
         ordered = sorted(list(scenes or []), key=lambda scene: scene.scene_number)
         if not ordered:
             return RhythmAuditReport("not_applicable", 0, 0.0, [], [], [], [], thresholds=thresholds)
 
-        director = VideoDirectorService()
+        director = self.director
         timeline = []
         issues = []
         cursor = 0.0

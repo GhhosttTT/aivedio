@@ -36,7 +36,7 @@ from src.services.quality_loop import build_quality_loop_plan
 from src.services.story_room_quality import StoryRoomQualityService
 from src.services.topic_brief import TopicBriefService
 from src.services.rhythm_audit import RhythmAuditService
-from src.services.video_director_service import get_video_director_service
+from src.services.video_director_service import VideoDirectorService
 from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
@@ -202,13 +202,16 @@ class ProductionReadinessService:
             .all()
         )
         characters = self.db.query(Character).filter(Character.project_id == project_id).all()
+        provider = str(provider_override or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER).strip().lower()
         blockers: list[ReadinessIssue] = []
         warnings: list[ReadinessIssue] = []
         checks = {
             "script": self._script_check(project, scenes, blockers),
             "story_rhythm": self._story_rhythm_check(project, scenes, blockers, warnings),
             "story_room": self._story_room_check(project, scenes, blockers, warnings),
-            "episode_rhythm": self._episode_rhythm_check(project, scenes, blockers, warnings),
+            "episode_rhythm": self._episode_rhythm_check(
+                project, scenes, blockers, warnings, provider, duration_override,
+            ),
             "topic_brief": self._topic_brief_check(project, warnings),
             "content_safety": self._content_safety_check(project, scenes, blockers),
             "visual_format": self._visual_format_check(blockers),
@@ -631,8 +634,16 @@ class ProductionReadinessService:
         scenes: list[Scene],
         blockers: list[ReadinessIssue],
         warnings: list[ReadinessIssue],
+        provider: str | None = None,
+        duration_override: float | None = None,
     ) -> dict:
-        report = RhythmAuditService().audit(project, scenes).to_dict()
+        try:
+            report = RhythmAuditService(
+                provider=provider, duration_override=duration_override,
+            ).audit(project, scenes).to_dict()
+        except ValueError as exc:
+            blockers.append(ReadinessIssue("episode_rhythm_conflict", str(exc)))
+            return {"status": "needs_review", "message": str(exc), "timeline": [], "issues": []}
         if report["status"] == "needs_review":
             blockers.append(ReadinessIssue(
                 "episode_rhythm_conflict",
@@ -983,7 +994,7 @@ class ProductionReadinessService:
         warnings: list[ReadinessIssue],
     ) -> dict:
         script_scenes = self._script_scene_map(project)
-        director = get_video_director_service()
+        director = VideoDirectorService(planning_only=True)
         reports = []
         weak = []
         for scene in scenes:

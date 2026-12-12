@@ -9,6 +9,7 @@ an external provider.
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -101,6 +102,60 @@ class VideoDirectorService:
         "letter", "note", "door", "cup",
     )
 
+    def __init__(self, *, provider: str | None = None, duration_override: float | None = None,
+                 planning_only: bool = False):
+        self.provider = provider
+        self.duration_override = duration_override
+        self.planning_only = planning_only
+
+    def _timing(self, scene, dialogue, shot_role, specification) -> tuple[float, int, int]:
+        provider = self.provider or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER
+        omni = not self.planning_only and provider.strip().lower() == "local_omni"
+        if self.planning_only:
+            # Storyboard and spatial checks can run before a renderer is selected.
+            fps, capacity = 24, 120.0
+        elif omni:
+            from src.services.local_omni_provider import LTX_FPS, LTX_MAX_SECONDS, ltx_frames
+
+            fps, capacity = LTX_FPS, LTX_MAX_SECONDS
+            if specification and (specification.required_engine_capabilities
+                                  or specification.motion_reference_video
+                                  or specification.performance_reference_audio):
+                raise ValueError("local_omni only supports first-frame conditioning. "
+                                 "Choose a workflow supporting the shot's required controls.")
+        else:
+            fps = max(8, int(settings.GENERATION_VIDEO_MODEL_FPS))
+            capacity = min(float(settings.GENERATION_VIDEO_MAX_SECONDS), int(settings.GENERATION_VIDEO_MAX_FRAMES) / fps)
+        if not math.isfinite(capacity) or capacity <= 0:
+            raise ValueError("Video workflow duration capacity must be finite and positive")
+        duration = min(self._target_duration(dialogue, shot_role), capacity)
+        if specification and specification.duration_seconds is not None:
+            duration = specification.duration_seconds
+        fixed = omni and self.duration_override is not None
+        if fixed:
+            duration = float(self.duration_override)
+        if not math.isfinite(duration) or duration > capacity or (omni and duration < 1):
+            raise ValueError("Shot specification exceeds video workflow duration capacity")
+        audio_duration = getattr(scene, "audio_duration", None)
+        if dialogue.lower() not in NO_DIALOGUE_MARKERS and isinstance(audio_duration, (int, float)):
+            if not math.isfinite(audio_duration) or audio_duration < 0:
+                raise ValueError("Dialogue audio duration must be finite and nonnegative")
+            if audio_duration > 0:
+                margin = 0.3
+                if omni or self.planning_only:
+                    margin = max(margin, settings.GENERATION_RHYTHM_MAX_DIALOGUE_MARGIN_SECONDS) + 1 / fps
+                required = audio_duration + margin
+                limit = duration if fixed else capacity
+                if required > limit and not self.planning_only:
+                    raise ValueError(
+                        f"Dialogue needs {required:.2f}s including reaction room but this shot supports {limit:.2f}s. "
+                        "Please split the dialogue into atomic shots or configure a longer video workflow"
+                    )
+                duration = max(duration, required)
+        if omni:
+            return duration, fps, ltx_frames(duration, fps)
+        return duration, fps, max(8, math.ceil(duration * fps))
+
     def plan_scene(self, scene, project_id: int | None = None, visible_characters: Iterable[dict] = ()) -> VideoShotPlan:
         visual = (scene.visual_description or "").strip()
         prompt = (scene.image_prompt or visual).strip()
@@ -120,30 +175,8 @@ class VideoDirectorService:
         action_intensity = self._action_intensity(visual, prompt)
         if specification and specification.action_intensity:
             action_intensity = specification.action_intensity
-        duration = self._target_duration(dialogue, shot_role)
-        fps = max(8, int(settings.GENERATION_VIDEO_MODEL_FPS))
-        capacity = min(float(settings.GENERATION_VIDEO_MAX_SECONDS), int(settings.GENERATION_VIDEO_MAX_FRAMES) / fps)
-        if not math.isfinite(capacity) or capacity <= 0:
-            raise ValueError("Video workflow duration capacity must be finite and positive")
-        duration = min(duration, capacity)
-        if specification and specification.duration_seconds is not None:
-            if specification.duration_seconds > capacity:
-                raise ValueError("Shot specification exceeds video workflow duration capacity")
-            duration = specification.duration_seconds
+        duration, fps, num_frames = self._timing(scene, dialogue, shot_role, specification)
         audio_duration = getattr(scene, "audio_duration", None)
-        if dialogue.lower() not in NO_DIALOGUE_MARKERS and isinstance(audio_duration, (int, float)):
-            if not math.isfinite(audio_duration) or audio_duration < 0:
-                raise ValueError("Dialogue audio duration must be finite and nonnegative")
-            if audio_duration > 0:
-                required = audio_duration + 0.3
-                capacity = min(float(settings.GENERATION_VIDEO_MAX_SECONDS), int(settings.GENERATION_VIDEO_MAX_FRAMES) / fps)
-                if required > capacity:
-                    raise ValueError(
-                        f"Dialogue needs {required:.2f}s including reaction room but this shot supports {capacity:.2f}s; "
-                        "split the dialogue into atomic shots or configure a longer video workflow"
-                    )
-                duration = min(capacity, max(duration, required))
-        num_frames = max(8, min(int(settings.GENERATION_VIDEO_MAX_FRAMES), math.ceil(duration * fps)))
         motion, noise = self._motion_params(shot_role, action_intensity)
         spatial_plan = self._spatial_plan(prompt or visual, shot_role, visible)
         camera_movement = self._camera_movement(shot_role, action_intensity)

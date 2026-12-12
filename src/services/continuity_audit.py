@@ -34,7 +34,7 @@ class ContinuityAuditService:
         if len(ordered) < 2:
             return ContinuityAuditReport("not_applicable", 0, [], [])
         script_map = self._script_scene_map(project)
-        director = VideoDirectorService()
+        director = VideoDirectorService(planning_only=True)
         plans = {}
         for scene in ordered:
             try:

@@ -31,6 +31,7 @@ from src.utils.atomic_json import json_update_lock, write_json_atomic
 
 LTX_MODEL = "Lightricks/LTX-2.5-Diffusers"
 LTX_FPS = 24
+LTX_MAX_SECONDS = 30
 SHORT_EDGES = {"480p": 480, "720p": 736, "1080p": 1088}
 
 
@@ -49,7 +50,7 @@ def check_omni_options(
         raise GenerationProviderError("local_omni supports 480p, 720p or 1080p")
     if output_format and output_format != "mp4":
         raise GenerationProviderError("local_omni requires MP4 output")
-    if duration is not None and not 1 <= float(duration) <= 30:
+    if duration is not None and not 1 <= float(duration) <= LTX_MAX_SECONDS:
         raise GenerationProviderError("local_omni duration must be between 1 and 30 seconds")
 
 

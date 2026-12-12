@@ -53,7 +53,7 @@ from src.services.video_quality_metrics import (
     video_technical_score,
 )
 from src.services.visual_style_assets import VisualStyleAssetService
-from src.services.video_director_service import VideoShotPlan, get_video_director_service
+from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
@@ -72,7 +72,7 @@ logger = get_logger(__name__)
 
 def _configured_video_provider_name(kwargs: dict | None = None) -> str:
     kwargs = kwargs or {}
-    return kwargs.get("provider") or settings.GENERATION_PROVIDER
+    return str(kwargs.get("provider") or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER).strip().lower()
 
 
 def _sequence_duration_seconds(provider_name: str, kwargs: dict | None = None) -> float:
@@ -3638,7 +3638,11 @@ def generate_video_task(
             except Exception as exc:
                 logger.warning("Could not ask ComfyUI to free memory before video generation; continuing: {}", exc)
             visible_characters = _visible_characters_for_scene(scene, project_id, db)
-            shot_plan = get_video_director_service().plan_scene(scene, project_id, visible_characters)
+            provider_name = _configured_video_provider_name(kwargs)
+            shot_plan = VideoDirectorService(
+                provider=provider_name,
+                duration_override=kwargs.get("duration_seconds", kwargs.get("DURATION_SECONDS")),
+            ).plan_scene(scene, project_id, visible_characters)
             spatial_contract = _frozen_spatial_contract_for_generation(
                 db, project_id, scene.scene_number,
             )
@@ -3674,7 +3678,6 @@ def generate_video_task(
                 noise_aug_strength,
                 repair_action,
             )
-            provider_name = _configured_video_provider_name(kwargs)
             end_image = None
             middle_keyframes: list[dict] = []
             sequence_level_requested = _sequence_level_multi_shot_enabled(provider_name, kwargs)

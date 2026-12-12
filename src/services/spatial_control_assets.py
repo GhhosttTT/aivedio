@@ -9,7 +9,7 @@ from pathlib import Path
 
 from src.database.models import Character, Project, Scene
 from src.services.character_turnaround_album import CharacterTurnaroundAlbumService, PRODUCTION_TURNAROUND_VIEWS
-from src.services.video_director_service import get_video_director_service
+from src.services.video_director_service import VideoDirectorService
 from src.utils.atomic_json import write_json_atomic
 from src.utils.storage import storage_manager
 
@@ -186,7 +186,7 @@ class SpatialControlAssetService:
         script_scenes = self._script_scene_map(project)
         character_by_name = {character.name: character for character in characters}
         turnaround_service = CharacterTurnaroundAlbumService()
-        director = get_video_director_service()
+        director = VideoDirectorService(planning_only=True)
         scene_items = []
         for scene in sorted(scenes, key=lambda item: item.scene_number):
             visible_names = self._visible_character_names(scene, script_scenes.get(scene.scene_number, {}))

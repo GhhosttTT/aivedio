@@ -7,6 +7,48 @@ from src.config import settings
 from src.services.video_director_service import VideoDirectorService
 
 
+def test_ltx_plan_respects_its_own_timebase_and_frame_grid(monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_MAX_FRAMES", 40)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_MODEL_FPS", 8)
+    scene = SimpleNamespace(visual_description="hallway", image_prompt="", dialogue="Wait.",
+                            audio_duration=5.5, shot_spec={"duration_seconds": 6})
+    plan = VideoDirectorService(provider="local_omni").plan_scene(scene)
+    assert (plan.target_duration_seconds, plan.num_frames, plan.fps) == (6, 145, 24)
+    with pytest.raises(ValueError, match="duration capacity"):
+        VideoDirectorService(provider="local_comfyui").plan_scene(scene)
+    scene.audio_duration = None
+    plan = VideoDirectorService(provider="local_omni", duration_override=2).plan_scene(scene)
+    assert (plan.target_duration_seconds, plan.num_frames, plan.fps) == (2, 49, 24)
+    assert VideoDirectorService(planning_only=True).plan_scene(scene).target_duration_seconds == 6
+
+
+@pytest.mark.parametrize("spec", [
+    {"duration_seconds": 31}, {"duration_seconds": 0.5},
+    {"required_engine_capabilities": ["temporal_keyframes"]},
+    {"motion_reference_video": "actor.mp4"}, {"performance_reference_audio": "actor.wav"},
+])
+def test_omni_rejects_incompatible_spec_before_render(spec, monkeypatch):
+    monkeypatch.setenv("GENERATION_PROVIDER", "local_omni")
+    scene = SimpleNamespace(visual_description="hallway", image_prompt="", dialogue="", shot_spec=spec)
+    with pytest.raises(ValueError, match="duration capacity|first-frame"):
+        VideoDirectorService().plan_scene(scene)
+
+
+def test_readiness_checks_dialogue_against_selected_omni_duration():
+    from src.services.production_readiness import ProductionReadinessService
+
+    check = ProductionReadinessService(None)._episode_rhythm_check
+    scene = SimpleNamespace(scene_number=1, visual_description="hallway", image_prompt="",
+                            dialogue="Wait.", audio_duration=6.2)
+    blockers = []
+    report = check(SimpleNamespace(id=None), [scene], blockers, [], "local_omni")
+    assert not blockers
+    assert report["timeline"][0]["duration_seconds"] > 6.5
+    report = check(SimpleNamespace(id=None), [scene], blockers, [], "local_omni", 2)
+    assert report["status"] == "needs_review"
+    assert "split the dialogue" in blockers[0].message
+
+
 def test_measured_dialogue_controls_motion_duration(monkeypatch):
     monkeypatch.setattr(settings, "GENERATION_VIDEO_MAX_SECONDS", 6.0)
     monkeypatch.setattr(settings, "GENERATION_VIDEO_MAX_FRAMES", 48)
