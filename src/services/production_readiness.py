@@ -224,7 +224,7 @@ class ProductionReadinessService:
             "continuity_assets": self._continuity_asset_check(project, scenes, blockers),
             "spatial_continuity": self._spatial_continuity_check(project, scenes, characters, blockers, warnings),
             "visual_style": self._visual_style_check(project, scenes, blockers),
-            "workflow_profile": self._workflow_profile_check(blockers),
+            "workflow_profile": self._workflow_profile_check(blockers, provider),
             "regional_identity": self._regional_identity_check(project, scenes, blockers),
             "reviewer": self._reviewer_check(blockers, probe_live=include_engine_preflight),
             "project_generation_quality": self._project_generation_quality_check(project, warnings),
@@ -1105,8 +1105,8 @@ class ProductionReadinessService:
             blockers.append(ReadinessIssue("video_engine_not_ready", detail))
         return report
 
-    def _workflow_profile_check(self, blockers: list[ReadinessIssue]) -> dict:
-        report = ProductionWorkflowProfileService().validate_profile()
+    def _workflow_profile_check(self, blockers: list[ReadinessIssue], provider: str | None = None) -> dict:
+        report = ProductionWorkflowProfileService(provider).validate_profile()
         profile = report.get("profile") if isinstance(report.get("profile"), dict) else {}
         covered_stages = profile.get("required_image_pipeline_stages")
         if not isinstance(covered_stages, list):
@@ -1147,7 +1147,7 @@ class ProductionReadinessService:
                 details.append("image_spatial_placeholders=" + ",".join(missing_image_groups))
             blockers.append(ReadinessIssue(
                 "workflow_profile_not_ready",
-                "Approve a stable ComfyUI production workflow profile before final generation"
+                "Approve a stable production workflow profile for the selected engine before final generation"
                 + (": " + "; ".join(details) if details else "."),
             ))
         return report

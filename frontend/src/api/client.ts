@@ -146,7 +146,7 @@ export const projectApi = {
     freezeSpatialPlan: (id: number, notes = '') => apiClient.post<any, {project_id: number; status: string; asset_pack: Record<string, any>}>(`/projects/${id}/freeze-spatial-plan`, {notes}),
     freezeContinuityAssets: (id: number, notes = '') => apiClient.post<any, {project_id: number; status: string; asset_pack: Record<string, any>}>(`/projects/${id}/freeze-continuity-assets`, {notes}),
     freezeVisualStyle: (id: number, data?: {style_prompt?: string; negative_prompt?: string; notes?: string}) => apiClient.post<any, {project_id: number; status: string; asset_pack: Record<string, any>}>(`/projects/${id}/freeze-visual-style`, data || {}),
-    freezeWorkflowProfile: (data?: {capabilities?: Record<string, any>; notes?: string}) => apiClient.post<any, {status: string; profile: Record<string, any>}>('/projects/workflow-profile/freeze', data || {}),
+    freezeWorkflowProfile: (data?: {provider?: string; capabilities?: Record<string, any>; notes?: string}) => apiClient.post<any, {status: string; profile: Record<string, any>}>('/projects/workflow-profile/freeze', data || {}),
     compareSeedDanceBaseline: (id: number, data: {baseline_path: string; candidate_path?: string}) => apiClient.post<any, SeedDanceBaselineComparison>(`/projects/${id}/seed-dance-baseline`, data, {timeout: 300000}),
     uploadSeedDanceBaseline: (id: number, file: File) => {
         const formData = new FormData();

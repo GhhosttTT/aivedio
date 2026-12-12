@@ -43,7 +43,7 @@ from src.services.generation_provider import (
     _seedance_supported_resolutions,
 )
 from src.services.local_omni_provider import (
-    LTX_MODEL, SHORT_EDGES, LocalOmniProvider, check_omni_options,
+    LTX_MODEL, SHORT_EDGES, LocalOmniProvider, check_omni_options, omni_configuration_fingerprint,
 )
 
 
@@ -1312,7 +1312,12 @@ def preflight_video_provider(
             check_omni_options(model=model_override, mode=request_mode_override,
                                resolution=resolution_override, output_format=output_format_override,
                                duration=duration_override)
-            LocalOmniProvider().check_model()
+            worker = LocalOmniProvider()
+            worker.check_model()
+            report["configuration"]["local_video_model"] = omni_configuration_fingerprint(
+                resolution_override or "480p", endpoint=worker.endpoint,
+                request_mode=request_mode_override or "first_frame",
+            )
         except GenerationProviderError as exc:
             report["action_items"].append(str(exc))
         except (httpx.HTTPError, ValueError):

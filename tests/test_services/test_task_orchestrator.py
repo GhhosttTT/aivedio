@@ -383,7 +383,7 @@ class TestCreateProductionTask:
         build_chain = Mock(return_value=workflow)
         monkeypatch.setattr(
             "src.services.task_orchestrator.ProductionWorkflowProfileService",
-            lambda: Mock(validate_profile=Mock(return_value={"status": "valid"})),
+            lambda provider: Mock(validate_profile=Mock(return_value={"status": "valid"})),
         )
         monkeypatch.setattr("src.services.task_orchestrator.generate_image_task.si", generate_image)
         monkeypatch.setattr("src.services.task_orchestrator.generate_video_task.si", generate_video)
@@ -428,7 +428,7 @@ class TestCreateProductionTask:
         build_chain = Mock(return_value=workflow)
         monkeypatch.setattr(
             "src.services.task_orchestrator.ProductionWorkflowProfileService",
-            lambda: Mock(validate_profile=Mock(return_value={"status": "valid"})),
+            lambda provider: Mock(validate_profile=Mock(return_value={"status": "valid"})),
         )
         monkeypatch.setattr("src.services.task_orchestrator.generate_video_task.si", generate_video)
         monkeypatch.setattr("src.services.task_orchestrator.review_generation_task.si", review)

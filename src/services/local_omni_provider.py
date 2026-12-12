@@ -25,6 +25,7 @@ from src.services.generation_provider import (
     GenerationResult,
     LocalComfyUIProvider,
     VideoGenerationRequest,
+    _provider_setting,
 )
 from src.services.video_quality_metrics import video_candidate_metrics
 from src.utils.atomic_json import json_update_lock, write_json_atomic
@@ -32,7 +33,25 @@ from src.utils.atomic_json import json_update_lock, write_json_atomic
 LTX_MODEL = "Lightricks/LTX-2.5-Diffusers"
 LTX_FPS = 24
 LTX_MAX_SECONDS = 30
+LTX_STEPS = 8
 SHORT_EDGES = {"480p": 480, "720p": 736, "1080p": 1088}
+
+
+def omni_configuration_fingerprint(resolution=None, *, endpoint=None, request_mode="first_frame"):
+    """Bind reviews to the actual worker without publishing connection details."""
+    if endpoint is None:
+        endpoint = _provider_setting("LOCAL_OMNI_ENDPOINT")
+    worker = endpoint.strip().rstrip("/")
+    contract = {
+        "provider": "local_omni", "model": LTX_MODEL,
+        "pipeline": "LTX2DistilledOneStagePipeline", "fps": LTX_FPS, "steps": LTX_STEPS,
+        "request_mode": request_mode, "output_format": "mp4", "frame_grid": "8k+1",
+        "endpoint_sha256": hashlib.sha256(worker.encode()).hexdigest() if worker else "",
+    }
+    if resolution:
+        contract.update(resolution=resolution, short_edge=SHORT_EDGES.get(resolution))
+    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()
+    return {**contract, "fingerprint": hashlib.sha256(encoded).hexdigest()}
 
 
 class OmniArtifactError(GenerationProviderError):
@@ -198,7 +217,7 @@ class LocalOmniProvider(ApiVideoProvider):
             "height": request.height,
             "fps": request.fps,
             "num_frames": ltx_frames(request.duration_seconds, request.fps),
-            "num_inference_steps": 8,
+            "num_inference_steps": LTX_STEPS,
         }
         if request.seed >= 0:
             form["seed"] = request.seed
@@ -526,6 +545,9 @@ class LocalOmniProvider(ApiVideoProvider):
         request = replace(request, model=request.model or LTX_MODEL)
         files = self._form(request)
         self.last_result_metadata.update(
+            local_video_model=omni_configuration_fingerprint(
+                request.resolution, endpoint=self.endpoint, request_mode=request.request_mode,
+            ),
             requested_model=request.model,
             requested_generate_audio=bool(request.generate_audio),
             requested_reference_audio=False,

@@ -280,8 +280,9 @@ class ContinuityAssetPackResponse(BaseModel):
 
 class WorkflowProfileFreezeRequest(BaseModel):
     """
-    冻结本机 ComfyUI 生产 workflow profile
+    冻结分镜图和所选视频引擎的生产配置
     """
+    provider: Optional[str] = Field(None, max_length=64)
     capabilities: dict = Field(default_factory=dict, description="生产能力声明，缺省按全部必需能力开启")
     notes: Optional[str] = Field(None, max_length=500, description="workflow 审核备注")
 

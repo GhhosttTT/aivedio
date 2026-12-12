@@ -467,7 +467,8 @@ class TaskOrchestrator:
             scene.video_path for scene in self.db.query(Scene).filter(Scene.project_id == project_id).all()
         ))
         if has_visual:
-            profile_report = ProductionWorkflowProfileService().validate_profile()
+            profile_service = ProductionWorkflowProfileService(inherited_video_options.get("provider"))
+            profile_report = profile_service.validate_profile()
             if profile_report.get("status") != "valid":
                 details = []
                 if profile_report.get("missing"):
@@ -477,7 +478,7 @@ class TaskOrchestrator:
                 if profile_report.get("missing_capabilities"):
                     details.append("capabilities=" + ",".join(profile_report["missing_capabilities"]))
                 raise ValueError(
-                    "返工生成需要先通过本机 ComfyUI 生产 workflow profile 校验"
+                    "返工生成需要先通过所选引擎的生产 workflow profile 校验"
                     + (": " + "; ".join(details) if details else "")
                 )
 

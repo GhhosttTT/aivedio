@@ -454,7 +454,7 @@ def test_repair_scene_keyframe_creates_targeted_task(setup, monkeypatch):
     monkeypatch.setattr("src.services.task_orchestrator.chain", build_chain)
     monkeypatch.setattr(
         "src.services.task_orchestrator.ProductionWorkflowProfileService",
-        lambda: Mock(validate_profile=Mock(return_value={"status": "valid"})),
+        lambda provider: Mock(validate_profile=Mock(return_value={"status": "valid"})),
     )
 
     response = client.post(
@@ -489,7 +489,7 @@ def test_repair_scene_identity_lock_creates_keyframe_task(setup, monkeypatch):
     monkeypatch.setattr("src.services.task_orchestrator.chain", build_chain)
     monkeypatch.setattr(
         "src.services.task_orchestrator.ProductionWorkflowProfileService",
-        lambda: Mock(validate_profile=Mock(return_value={"status": "valid"})),
+        lambda provider: Mock(validate_profile=Mock(return_value={"status": "valid"})),
     )
 
     response = client.post(
@@ -514,7 +514,7 @@ def test_repair_scene_blocks_when_workflow_profile_not_valid(setup, monkeypatch)
     client, db, _ = setup
     monkeypatch.setattr(
         "src.services.task_orchestrator.ProductionWorkflowProfileService",
-        lambda: Mock(validate_profile=Mock(return_value={
+        lambda provider: Mock(validate_profile=Mock(return_value={
             "status": "blocked",
             "missing": ["production_quality_budget"],
             "stale": [],

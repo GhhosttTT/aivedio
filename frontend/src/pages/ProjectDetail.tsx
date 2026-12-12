@@ -216,7 +216,7 @@ export function ProjectDetail() {
         if (action === 'fix_workflow_profile') {
             setBusy('冻结 Workflow Profile'); setError('');
             try {
-                await projectApi.freezeWorkflowProfile({notes: assetNotes});
+                await projectApi.freezeWorkflowProfile({provider: productionOptions.provider || undefined, notes: assetNotes});
                 await reload();
             } catch(e) { setError(errorText(e)); }
                 finally { setBusy(''); }

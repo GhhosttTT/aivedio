@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from src.services.generation_quality_policy import (
     image_quality_budget,
     video_quality_budget,
 )
+from src.services.local_omni_provider import LTX_FPS, omni_configuration_fingerprint
 from src.services.video_engine_preflight import scan_placeholders
 from src.services.video_workflow_binding import (
     VideoWorkflowBindingError,
@@ -100,7 +102,18 @@ IMAGE_WORKFLOW_PLACEHOLDER_GROUPS = {
 
 
 class ProductionWorkflowProfileService:
-    """Freeze and validate the local ComfyUI workflow contract."""
+    """Freeze the image pipeline together with the selected video backend."""
+
+    def __init__(self, provider: str | None = None):
+        selected = provider or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER
+        self.omni = selected.strip().lower() == "local_omni"
+        self.required_workflows = REQUIRED_WORKFLOWS - {"video"} if self.omni else REQUIRED_WORKFLOWS
+        self.required_capabilities = (
+            REQUIRED_CAPABILITIES - {"first_last_frame_video", "motion_control"}
+            if self.omni else REQUIRED_CAPABILITIES
+        )
+        self.video_placeholders = {} if self.omni else VIDEO_WORKFLOW_PLACEHOLDER_GROUPS
+        self.video_controls = {} if self.omni else VIDEO_WORKFLOW_REQUIRED_CONTROLS
 
     def freeze_profile(
         self,
@@ -112,7 +125,7 @@ class ProductionWorkflowProfileService:
         workflow_paths = self._current_workflow_paths()
         missing_paths = [
             name for name, path in workflow_paths.items()
-            if (name in REQUIRED_WORKFLOWS and not path) or (path and not Path(path).is_file())
+            if (name in self.required_workflows and not path) or (path and not Path(path).is_file())
         ]
         if missing_paths:
             raise ValueError("workflow files are missing: " + ", ".join(missing_paths))
@@ -122,12 +135,14 @@ class ProductionWorkflowProfileService:
         detected_capabilities = self._detect_workflow_capabilities(workflow_paths)
         caps = {
             name: bool((detected_capabilities.get(name) or {}).get("present")) and bool((capabilities or {}).get(name, True))
-            for name in REQUIRED_CAPABILITIES
+            for name in self.required_capabilities
         }
-        missing_capabilities = sorted(name for name in REQUIRED_CAPABILITIES if not caps.get(name))
+        missing_capabilities = sorted(name for name in self.required_capabilities if not caps.get(name))
         if missing_capabilities:
             raise ValueError("workflow capabilities are missing: " + ", ".join(missing_capabilities))
         video_contract = self._video_workflow_contract(workflow_paths.get("video", ""))
+        if self.omni and not video_contract["engine"]["endpoint_sha256"]:
+            raise ValueError("Configure LOCAL_OMNI_ENDPOINT before approving an LTX workflow")
         if video_contract["missing_groups"]:
             raise ValueError(
                 "video workflow quality placeholders are missing: "
@@ -150,16 +165,16 @@ class ProductionWorkflowProfileService:
                 for name, path in workflow_paths.items()
                 if path
             },
-            "required_capabilities": sorted(REQUIRED_CAPABILITIES),
-            "required_workflows": sorted(REQUIRED_WORKFLOWS),
+            "required_capabilities": sorted(self.required_capabilities),
+            "required_workflows": sorted(self.required_workflows),
             "required_image_pipeline_stages": REQUIRED_IMAGE_PIPELINE_STAGES,
             "required_video_workflow_placeholders": {
                 name: sorted(values)
-                for name, values in VIDEO_WORKFLOW_PLACEHOLDER_GROUPS.items()
+                for name, values in self.video_placeholders.items()
             },
             "required_video_workflow_controls": {
                 name: sorted(values)
-                for name, values in VIDEO_WORKFLOW_REQUIRED_CONTROLS.items()
+                for name, values in self.video_controls.items()
             },
             "video_workflow_contract": video_contract,
             "required_image_workflow_placeholders": {
@@ -182,8 +197,8 @@ class ProductionWorkflowProfileService:
                 "status": "missing",
                 "path": str(profile_file),
                 "missing": ["profile_file"],
-                "required_capabilities": sorted(REQUIRED_CAPABILITIES),
-                "required_workflows": sorted(REQUIRED_WORKFLOWS),
+                "required_capabilities": sorted(self.required_capabilities),
+                "required_workflows": sorted(self.required_workflows),
             }
         try:
             profile = json.loads(profile_file.read_text(encoding="utf-8"))
@@ -199,13 +214,13 @@ class ProductionWorkflowProfileService:
             stale.append("required_image_pipeline_stages")
         required_video_placeholders = {
             name: sorted(values)
-            for name, values in VIDEO_WORKFLOW_PLACEHOLDER_GROUPS.items()
+            for name, values in self.video_placeholders.items()
         }
         if profile.get("required_video_workflow_placeholders") != required_video_placeholders:
             stale.append("required_video_workflow_placeholders")
         required_video_controls = {
             name: sorted(values)
-            for name, values in VIDEO_WORKFLOW_REQUIRED_CONTROLS.items()
+            for name, values in self.video_controls.items()
         }
         if profile.get("required_video_workflow_controls") != required_video_controls:
             stale.append("required_video_workflow_controls")
@@ -217,11 +232,11 @@ class ProductionWorkflowProfileService:
             stale.append("required_image_workflow_placeholders")
         capabilities = profile.get("capabilities") if isinstance(profile.get("capabilities"), dict) else {}
         capability_evidence = profile.get("capability_evidence") if isinstance(profile.get("capability_evidence"), dict) else {}
-        missing_capabilities = sorted(name for name in REQUIRED_CAPABILITIES if not capabilities.get(name))
+        missing_capabilities = sorted(name for name in self.required_capabilities if not capabilities.get(name))
         if missing_capabilities:
             missing.append("required_capabilities")
         current_workflow_capabilities = self._detect_workflow_capabilities(self._current_workflow_paths())
-        for name in REQUIRED_CAPABILITIES:
+        for name in self.required_capabilities:
             if not (current_workflow_capabilities.get(name) or {}).get("present"):
                 if name not in missing_capabilities:
                     missing_capabilities.append(name)
@@ -245,8 +260,10 @@ class ProductionWorkflowProfileService:
         stored_video_contract = profile.get("video_workflow_contract") if isinstance(profile.get("video_workflow_contract"), dict) else {}
         if current_video_contract.get("missing_groups"):
             missing.append("video_workflow_quality_placeholders")
-        if stored_video_contract and stored_video_contract != current_video_contract:
+        if (self.omni or stored_video_contract) and stored_video_contract != current_video_contract:
             stale.append("video_workflow_contract")
+        if self.omni and not current_video_contract["engine"]["endpoint_sha256"]:
+            missing.append("local_omni_endpoint")
         current_image_contract = self._image_workflow_contract(current_paths.get("image", ""))
         stored_image_contract = profile.get("image_workflow_contract") if isinstance(profile.get("image_workflow_contract"), dict) else {}
         if current_image_contract.get("missing_groups"):
@@ -254,7 +271,7 @@ class ProductionWorkflowProfileService:
         if stored_image_contract and stored_image_contract != current_image_contract:
             stale.append("image_workflow_contract")
         for name, current_path in current_paths.items():
-            if name in REQUIRED_WORKFLOWS and not current_path:
+            if name in self.required_workflows and not current_path:
                 missing.append(f"{name}_workflow_path")
                 continue
             stored_path = workflow_paths.get(name)
@@ -292,8 +309,9 @@ class ProductionWorkflowProfileService:
         paths = {
             "image": self._resolve_path(settings.COMFYUI_WORKFLOW_PATH),
             "reference": self._resolve_path(settings.COMFYUI_REFERENCE_WORKFLOW_PATH),
-            "video": self._resolve_path(settings.COMFYUI_VIDEO_WORKFLOW_PATH),
         }
+        if not self.omni:
+            paths["video"] = self._resolve_path(settings.COMFYUI_VIDEO_WORKFLOW_PATH)
         if settings.COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH:
             paths["multi_reference"] = self._resolve_path(settings.COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH)
         video_path = paths.get("video")
@@ -309,6 +327,8 @@ class ProductionWorkflowProfileService:
     def _profile_path(self, profile_path: str | None = None) -> Path:
         path = profile_path or settings.COMFYUI_PRODUCTION_PROFILE_PATH
         resolved = Path(path)
+        if self.omni and not profile_path:
+            resolved = resolved.with_name(f"{resolved.stem}.local_omni{resolved.suffix}")
         if not resolved.is_absolute():
             resolved = Path.cwd() / resolved
         return resolved
@@ -334,7 +354,7 @@ class ProductionWorkflowProfileService:
     def _current_quality_gates(self) -> dict:
         image_budget = image_quality_budget()
         video_budget = video_quality_budget()
-        return {
+        gates = {
             "image_min_score": settings.GENERATION_IMAGE_MIN_SCORE,
             "image_identity_min_score": settings.GENERATION_IMAGE_IDENTITY_MIN_SCORE,
             "image_platform_min_score": settings.GENERATION_IMAGE_PLATFORM_MIN_SCORE,
@@ -406,6 +426,15 @@ class ProductionWorkflowProfileService:
             "steps": settings.GENERATION_STEPS,
             "cfg": settings.GENERATION_CFG,
         }
+        if self.omni:
+            for key in (
+                "video_end_frame_enabled", "video_mid_keyframe_enabled", "video_mid_keyframe_position",
+                "video_mid_keyframe_min_seconds", "video_max_mid_keyframes", "video_keyframe_reference_min_score",
+                "video_output_node", "video_max_frames",
+            ):
+                gates.pop(key)
+            gates.update(video_model_fps=LTX_FPS, video_output_fps=LTX_FPS)
+        return gates
 
     def _quality_budget_issues(self, quality_gates: dict) -> list[str]:
         issues = []
@@ -415,7 +444,7 @@ class ProductionWorkflowProfileService:
                 issues.append(f"{name}_below_{minimum}")
         if quality_gates.get("quality_profile") not in APPROVED_QUALITY_PROFILES:
             issues.append("quality_profile_not_production_approved")
-        if quality_gates.get("video_end_frame_enabled") is not True:
+        if not self.omni and quality_gates.get("video_end_frame_enabled") is not True:
             issues.append("video_end_frame_disabled")
         return issues
 
@@ -431,7 +460,7 @@ class ProductionWorkflowProfileService:
         lower_classes = [class_name.lower() for class_name in class_names]
         evidence = {
             capability: self._capability_match(capability, lower_classes, class_names)
-            for capability in REQUIRED_CAPABILITIES
+            for capability in self.required_capabilities
         }
         video_classes = [class_name.lower() for class_name in class_names_by_workflow.get("video", [])]
         has_video_output = any(any(keyword in class_name for keyword in VIDEO_OUTPUT_KEYWORDS) for class_name in video_classes)
@@ -465,7 +494,7 @@ class ProductionWorkflowProfileService:
                     "matched_nodes": ["GENERATION_IMAGE_POSTPROCESS_COMMAND"],
                     "requirement": "upscale can be provided by a required postprocess command",
                 }
-        return evidence
+        return {name: evidence[name] for name in self.required_capabilities}
 
     def _workflow_class_names(self, workflow_path: str) -> list[str]:
         if not workflow_path:
@@ -487,11 +516,14 @@ class ProductionWorkflowProfileService:
         return classes
 
     def _video_workflow_contract(self, workflow_path: str) -> dict:
+        if self.omni:
+            return {"engine": omni_configuration_fingerprint(), "missing_groups": [], "placeholders": [],
+                    "groups": {"first_frame": True}}
         placeholders = sorted(self._workflow_placeholders(workflow_path))
         placeholder_set = set(placeholders)
         native_group_status = {
             name: bool(values & placeholder_set)
-            for name, values in VIDEO_WORKFLOW_PLACEHOLDER_GROUPS.items()
+            for name, values in self.video_placeholders.items()
         }
         binding_manifest = {
             "status": "missing", "bindings": {}, "derived_controls": [], "path": "", "sha256": "",
@@ -522,7 +554,7 @@ class ProductionWorkflowProfileService:
 
         required_group_status = {
             name: has_control(values)
-            for name, values in VIDEO_WORKFLOW_REQUIRED_CONTROLS.items()
+            for name, values in self.video_controls.items()
         }
         temporal_keyframes_present = bool(
             has_control({"keyframe_images_json"})

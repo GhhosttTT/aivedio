@@ -69,6 +69,41 @@ def write_production_workflows(tmp_path):
     return image, reference, video
 
 
+def test_omni_profile_keeps_image_evidence_and_binds_worker_separately(tmp_path, monkeypatch):
+    from src.config import settings
+
+    image, reference, video = write_production_workflows(tmp_path)
+    profile = tmp_path / "profile.json"
+    monkeypatch.setattr(settings, "COMFYUI_PRODUCTION_PROFILE_PATH", str(profile))
+    monkeypatch.setattr(settings, "COMFYUI_WORKFLOW_PATH", str(image))
+    monkeypatch.setattr(settings, "COMFYUI_REFERENCE_WORKFLOW_PATH", str(reference))
+    monkeypatch.setattr(settings, "COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH", "")
+    monkeypatch.setattr(settings, "COMFYUI_VIDEO_WORKFLOW_PATH", str(video))
+    comfy = ProductionWorkflowProfileService("local_comfyui")
+    comfy.freeze_profile()
+    original = profile.read_bytes()
+    omni = ProductionWorkflowProfileService("local_omni")
+    assert omni.validate_profile()["status"] == "missing"
+    video.unlink()
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_END_FRAME_ENABLED", False)
+    monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "")
+    with pytest.raises(ValueError, match="LOCAL_OMNI_ENDPOINT"):
+        omni.freeze_profile()
+    monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "https://worker.invalid/v1/videos")
+    manifest = omni.freeze_profile()
+    assert profile.read_bytes() == original
+    assert set(manifest["workflow_hashes"]) == {"image", "reference"}
+    assert "worker.invalid" not in str(manifest)
+    assert manifest["quality_gates"]["video_model_fps"] == 24
+    assert omni.validate_profile()["status"] == "valid"
+    assert comfy.validate_profile()["status"] == "blocked"
+    assert omni.validate_profile(str(profile))["status"] == "blocked"
+    monkeypatch.setenv("LOCAL_OMNI_ENDPOINT", "https://other.invalid/v1/videos")
+    assert "video_workflow_contract" in omni.validate_profile()["stale"]
+    image.write_text("{}", encoding="utf-8")
+    assert "image_workflow_hash" in omni.validate_profile()["stale"]
+
+
 def test_workflow_profile_freezes_required_workflow_hashes(tmp_path, monkeypatch):
     image, reference, video = write_production_workflows(tmp_path)
     profile = tmp_path / "profile.json"

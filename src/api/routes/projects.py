@@ -44,7 +44,7 @@ from src.api.dependencies import get_current_user, require_project_access
 from src.services.project_manager import ProjectManager
 from src.services.script_generator import ScriptGenerator, ScriptParseError
 from src.services.task_orchestrator import TaskOrchestrator
-from src.services.production_readiness import get_cached_production_readiness
+from src.services.production_readiness import clear_production_readiness_cache, get_cached_production_readiness
 from src.services.spatial_control_assets import SpatialControlAssetService
 from src.services.continuity_asset_pack import ContinuityAssetPackService
 from src.services.visual_style_assets import VisualStyleAssetService
@@ -409,12 +409,13 @@ def freeze_workflow_profile(
     current_user=Depends(get_current_user),
 ):
     try:
-        profile = ProductionWorkflowProfileService().freeze_profile(
+        profile = ProductionWorkflowProfileService(request.provider).freeze_profile(
             capabilities=request.capabilities,
             notes=request.notes or "",
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    clear_production_readiness_cache()
     return WorkflowProfileResponse(status=profile["status"], profile=profile)
 
 

@@ -29,7 +29,7 @@ def repair_case(monkeypatch):
     workflow.freeze.return_value.id = "batch-job"
     chain = Mock(return_value=workflow)
     monkeypatch.setattr("src.services.task_orchestrator.chain", chain)
-    monkeypatch.setattr("src.services.task_orchestrator.ProductionWorkflowProfileService", lambda: Mock(validate_profile=Mock(return_value={"status": "valid"})))
+    monkeypatch.setattr("src.services.task_orchestrator.ProductionWorkflowProfileService", lambda provider: Mock(validate_profile=Mock(return_value={"status": "valid"})))
     for name in ("generate_image_task", "generate_video_task", "generate_audio_task", "generate_subtitle_task", "review_generation_task", "compose_final_video_task"):
         monkeypatch.setattr(f"src.services.task_orchestrator.{name}.si", lambda *args, _name=name, **kwargs: SimpleNamespace(task=_name, args=args, kwargs=kwargs))
     yield TaskOrchestrator(db), project, scenes, workflow, chain
@@ -81,6 +81,18 @@ def test_visual_repair_inherits_last_production_video_options(repair_case, monke
     assert video_step.kwargs["sequence_level_multi_shot"] is False
     assert video_step.kwargs["draft"] is False
     workflow.apply_async.assert_called_once()
+
+
+def test_repair_checks_profile_for_last_omni_run(repair_case, monkeypatch):
+    orchestrator, project, *_ = repair_case
+    monkeypatch.setattr("src.services.task_orchestrator.load_production_video_options",
+                        lambda _: {"provider": "local_omni"})
+    profile = Mock()
+    profile.return_value.validate_profile.return_value = {"status": "blocked"}
+    monkeypatch.setattr("src.services.task_orchestrator.ProductionWorkflowProfileService", profile)
+    with pytest.raises(ValueError, match="workflow profile"):
+        orchestrator.create_scene_repair_task(project.id, 1, "lower_motion_and_regenerate_video")
+    profile.assert_called_once_with("local_omni")
 
 
 def test_output_contract_repair_is_dispatchable_as_a_video_repair(repair_case):
