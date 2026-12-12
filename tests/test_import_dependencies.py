@@ -25,6 +25,7 @@ IMPORTS = {
     "kombu": ("kombu", "transitive"),  # celery dependency
     "llama_cpp": ("llama-cpp-python", "required"),
     "loguru": ("loguru", "required"),
+    "mediapipe": ("mediapipe", "optional"),
     "numpy": ("numpy", "required"),
     "onnxruntime": ("onnxruntime", "required"),
     "openai": ("openai", "optional"),

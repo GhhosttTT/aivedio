@@ -51,7 +51,7 @@ python3 -m scripts.render_ltx_preview --first-frame coast.png --last-frame smile
   --frames 73 --seed 2026 --output-dir storage/ltx-previews/turn-01
 ```
 
-需要先转头再回望时，用 `--keyframe 24 smile.png --keyframe 48 smile.png --last-frame coast.png` 替换上例的尾帧参数，并调整提示词。帧索引从 0 开始，73 帧的最后一帧是 72。额外参考图索引不能重复，也不能覆盖 0。每张图单独编码，在指定时间参与全部采样步骤。中间帧不必对齐到 8 的倍数。所有输出帧均由模型解码，目标图只提供引导，不能保证逐像素重现。
+需要先转头再回望时，用 `--keyframe 36 smile.png --last-frame coast.png` 替换上例的尾帧参数，并调整提示词。要延长笑容，可改用 `--keyframe 24 smile.png --keyframe 48 smile.png --last-frame coast.png`，并检查是否出现过长的停顿。帧索引从 0 开始，73 帧的最后一帧是 72。额外参考图索引不能重复，也不能覆盖 0。每张图单独编码，在指定时间参与全部采样步骤。中间帧不必对齐到 8 的倍数。所有输出帧均由模型解码，目标图只提供引导，不能保证逐像素重现。
 
 额外保存 `keyframe-NNN.png` 和 `preview.json` 中的 `guidance`。记录中包含原图及裁切图哈希、目标时间和实际 MP4 对应帧的比较结果。颜色和像素差只能衡量画面整体偏差，不能证明表演准确。对照实验请固定首帧、分辨率、帧数、提示词和种子。加入参考图时保留原始视频噪声流，各个时间点的参考图有独立噪声流。额外图片会增加计算量和内存消耗。
 
@@ -67,3 +67,19 @@ python3 -m scripts.render_ltx_preview --project-id 12 --scene-id 9 \
 命令查询项目和分镜的组合，读取 `Scene.image_path` 及对应的 `.quality.json`。两者都需在本项目目录内，图片审核状态须为 `passed`，哈希须与本次读取的图片字节一致。校验后即使用内存中的该份图片，推理前释放数据库连接。不会写回正式路径或生成正式审核报告。图片技术审核与人工批准是独立环节。
 
 默认使用分镜的图像描述和导演规划中的景别、运镜、表演提示。可以用 `--prompt` 覆盖试片描述。试片只演示指定帧数的动作，不做对白同步。若镜头明确要求参考视频、参考音频、轨迹、Union Control 或其他引擎能力，命令会拒绝执行。此时请使用项目的正式工作流。
+
+## 离线比较单人表演
+
+使用 [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) 逐帧估计头部水平转角、左右眼闭合系数和嘴角微笑系数。只在选择此工具时需要安装额外依赖和约 3.76 MB 的模型。支持能安装 MediaPipe 0.10.30 的平台，需使用同一套 FFmpeg 和 ffprobe。
+
+```bash
+python3 -m pip install -e '.[preview,performance]'
+python3 -m scripts.review_ltx_performance --download
+python3 -m scripts.review_ltx_performance --take storage/ltx-previews/turn-01 \
+  --output storage/ltx-previews/turn-01/performance.json
+```
+
+- 对照实验先用相同参数去掉尾帧及中间帧，存入另一目录。审核时追加 `--baseline 另一目录`。两组必须使用相同模型、设备类型、首帧、分镜、提示词、尺寸、帧数和种子。两组都与带引导版本的目标图比较。
+- 工具核对模型和媒体哈希，从校验过的 MP4 字节顺序解码。参考图或任意一帧检测不到人脸或检测到多张人脸时停止。请检查光照、遮挡和人物数量。不会上传图像、保存面部网格或写入正式审核目录。
+- `checkpoints` 记录目标帧及相邻五帧窗口的中位数，片尾取最后五帧。误差为相对参考图的绝对差，角度单位为度。表情系数在 0 和 1 之间，数值越高代表模型检测到的动作越强，不能作为准确率或人物身份判断。
+- `largest_step` 标出每个指标相邻帧变化最大的位置。`longest_low_motion` 统计缩小到 256 × 144 后，连续相邻帧的平均灰度差小于 0.5 的最长时间。静止构图和有意停顿也可能触发，请结合实际画面判断。

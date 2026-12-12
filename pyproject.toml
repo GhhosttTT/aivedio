@@ -49,6 +49,9 @@ preview = [
     "sentencepiece>=0.2,<0.3",
     "safetensors>=0.4.5,<1",
 ]
+performance = [
+    "mediapipe==0.10.30",
+]
 
 [tool.black]
 line-length = 100
