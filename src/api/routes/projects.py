@@ -2630,6 +2630,7 @@ def decompose_scene(
 def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_session: Session = Depends(get_db_session)):
     import json
     from src.database.models import Scene, Project
+    from src.models.shot_specification import ShotSpecification
     project = db_session.query(Project).filter(Project.id == project_id).first()
     scene = db_session.query(Scene).filter(Scene.project_id == project_id, Scene.scene_number == scene_number).first()
     if not scene or not request.visual_description.strip():
@@ -2658,6 +2659,21 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
         (item for item in script_items if isinstance(item, dict) and item.get("scene_number") == scene_number),
         None,
     )
+    old_script = project.script
+    old_spec = (script_item or {}).get("shot_spec") or {}
+    try:
+        stored = ShotSpecification.model_validate(old_spec)
+    except ValueError as exc:
+        raise HTTPException(409, "原镜头规格无效，无法安全更新运动轨迹") from exc
+    updating_spec = "shot_spec" in request.model_fields_set
+    new_spec = (request.shot_spec or ShotSpecification()) if updating_spec else stored
+    if request.previous_motion_tracks is not None and request.previous_motion_tracks != stored.motion_tracks:
+        raise HTTPException(409, "运动轨迹已在其他窗口更新，请刷新后重新编辑")
+    if stored.motion_tracks and updating_spec and (
+        (request.shot_spec is not None and "motion_tracks" not in request.shot_spec.model_fields_set)
+        or (request.previous_motion_tracks is None and new_spec.motion_tracks != stored.motion_tracks)
+    ):
+        raise HTTPException(409, "请先刷新分镜，再明确修改或清空现有运动轨迹")
     existing_visible = script_item.get("characters") if isinstance(script_item, dict) else None
     if isinstance(existing_visible, str):
         existing_visible = [existing_visible]
@@ -2696,15 +2712,24 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             if any(state.get("character_name") not in visible_characters for state in states):
                 raise HTTPException(422, "可见角色已改变，请同时更新或清空镜头规格")
 
+    tracks_only = (
+        new_spec.motion_tracks != stored.motion_tracks
+        and stored.model_dump(exclude={"motion_tracks"}) == new_spec.model_dump(exclude={"motion_tracks"})
+        and scene.visual_description.strip() == request.visual_description.strip()
+        and (scene.dialogue or "").strip() == (request.dialogue or "").strip()
+        and (scene.character_name or None) == speaker
+        and existing_visible == visible_characters
+    )
     scene.visual_description = request.visual_description.strip()
     scene.dialogue = request.dialogue.strip() if request.dialogue else None
     scene.character_name = speaker
-    # Every derived artifact is tied to the edited shot contract. Leaving any
-    # of these fields behind allows a later task to silently reuse stale media.
-    scene.image_prompt = None
-    scene.image_path = scene.video_path = None
-    scene.audio_path = scene.subtitle_path = None
-    scene.audio_duration = None
+    # A track is drawn on the approved opening frame and only affects the video.
+    scene.video_path = None
+    if not tracks_only:
+        scene.image_prompt = None
+        scene.image_path = None
+        scene.audio_path = scene.subtitle_path = None
+        scene.audio_duration = None
     project.final_video_path = None
     project.status = ProjectStatus.SCRIPT_GENERATED
     if script_item is None:
@@ -2725,6 +2750,15 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
                 script_item.pop("shot_spec", None)
             else:
                 script_item["shot_spec"] = request.shot_spec.model_dump()
-        project.script = json.dumps(script, ensure_ascii=False)
+        # Compare the whole script atomically so two concurrent edits to different
+        # shots cannot overwrite one another after the per-track check above.
+        with db_session.no_autoflush:
+            changed = db_session.query(Project).filter(
+                Project.id == project_id, Project.script == old_script,
+                Project.status != ProjectStatus.IN_PRODUCTION,
+            ).update({Project.script: json.dumps(script, ensure_ascii=False)}, synchronize_session="fetch")
+        if not changed:
+            db_session.rollback()
+            raise HTTPException(409, "分镜已更新或制作已开始，请刷新后再编辑")
     db_session.commit()
     return project

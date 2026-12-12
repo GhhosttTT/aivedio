@@ -426,6 +426,10 @@ class ScriptGenerator:
         """Rewrite a generated script using quality-gate evidence, then re-review it."""
         from src.services.generation_review import write_report
 
+        from src.services.motion_tracks import plan_tracks
+
+        if any(isinstance(item, dict) and plan_tracks(item) for item in parsed_script.get("scenes", [])):
+            raise ScriptParseError("剧本包含运动轨迹，请手动修改分镜或先移除轨迹后再自动改写")
         expected_scenes = max(len(parsed_script.get("scenes", [])), MIN_PRODUCTION_SCENES)
         if expected_scenes < 1:
             raise ScriptParseError("Cannot repair a script without scenes")
@@ -987,6 +991,9 @@ English identity anchor:"""
         if not scene:
             raise ValueError(f"分镜不存在: scene_number={scene_number}")
         
+        spec = getattr(scene, "shot_spec", None)
+        if isinstance(spec, dict) and spec.get("motion_tracks"):
+            raise ValueError("重新生成分镜会改变首帧，请先移除运动轨迹")
         logger.info(f"开始重新生成分镜 {scene_number}")
         
         try:

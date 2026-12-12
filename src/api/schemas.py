@@ -7,7 +7,7 @@ API 请求和响应模型
 from typing import Optional, List
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
-from src.models.shot_specification import ShotSpecification
+from src.models.shot_specification import MotionTrack, ShotSpecification
 
 
 # ==================== 项目相关模型 ====================
@@ -421,6 +421,7 @@ class RegenerateSceneRequest(BaseModel):
 
 
 class SceneUpdate(BaseModel):
+    previous_motion_tracks: Optional[List[MotionTrack]] = Field(None, max_length=8)
     shot_spec: Optional[ShotSpecification] = None
     visual_description: str = Field(..., min_length=1, max_length=1500)
     dialogue: Optional[str] = Field(None, max_length=2000)

@@ -2559,3 +2559,62 @@ def test_upload_bgm_failure_leaves_no_partial_file(setup, monkeypatch):
         )
 
     assert not (root / "storage" / "projects" / "1" / "music" / "bgm.mp3").exists()
+
+
+def test_motion_edits_retain_opening_frame_and_reject_stale_updates(setup):
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    scene.audio_path = "voice.wav"
+    scene.audio_duration = 1.1
+    scene.image_prompt = "sealed letter"
+    db.query(Project).one().final_video_path = "final.mp4"
+    db.commit()
+    url = "/api/projects/1/scenes/1"
+    tracks = [{"points": [{"x": 0.2, "y": 0.2, "t": 0}, {"x": 0.7, "y": 0.3, "t": 1}]}]
+    payload = {"visual_description": scene.visual_description, "dialogue": scene.dialogue,
+               "characters": [], "shot_spec": {"motion_tracks": tracks}, "previous_motion_tracks": []}
+    result = client.put(url, json=payload)
+    assert result.status_code == 200, result.text
+    db.expire_all()
+    assert scene.image_path == "old.png" and scene.image_prompt == "sealed letter"
+    assert scene.audio_path == "voice.wav" and scene.audio_duration == 1.1
+    assert not scene.video_path and not scene.project.final_video_path
+    assert scene.shot_spec["motion_tracks"] == tracks
+    assert client.put(url, json=payload).status_code == 409
+    payload.pop("previous_motion_tracks")
+    for proposal in [None, {}, {"motion_tracks": []}]:
+        assert client.put(url, json={**payload, "shot_spec": proposal}).status_code == 409
+    assert client.get("/api/projects/1").json()["scenes"][0]["shot_spec"]["motion_tracks"] == tracks
+    payload.update(previous_motion_tracks=tracks, shot_spec={"motion_tracks": []})
+    assert client.put(url, json=payload).status_code == 200
+    db.expire_all()
+    assert scene.shot_spec["motion_tracks"] == [] and scene.image_path == "old.png"
+    assert client.put(url, json=payload).status_code == 409
+    payload.update(previous_motion_tracks=[], visual_description="A cloud")
+    assert client.put(url, json=payload).status_code == 200
+    db.expire_all()
+    assert not scene.image_path and not scene.audio_path
+
+
+def test_auto_rewrites_cannot_discard_tracks(setup):
+    from src.services.script_generator import ScriptGenerator, ScriptParseError
+    from src.services.shot_decomposition_service import ShotDecompositionError, ShotDecompositionService
+
+    _, db, _ = setup
+    project = db.query(Project).one()
+    scene = db.query(Scene).one()
+    tracks = [{"points": [{"x": 0.2, "y": 0.2, "t": 0}, {"x": 0.7, "y": 0.3, "t": 1}]}]
+    script = {"scenes": [{"scene_number": 1, "shot_spec": {"motion_tracks": tracks}}]}
+    project.script = json.dumps(script)
+    db.commit()
+    with pytest.raises(ShotDecompositionError, match="运动轨迹"):
+        ShotDecompositionService(db).apply(project, scene)
+    generator = object.__new__(ScriptGenerator)
+    generator.db = db
+    generator.project_manager = Mock()
+    generator.project_manager.get_project.return_value = project
+    with pytest.raises(ScriptParseError, match="运动轨迹"):
+        generator.repair_script_for_review(project, script, {}, None)
+    with pytest.raises(ValueError, match="运动轨迹"):
+        generator.regenerate_scene(1, 1)
+    assert scene.image_path == "old.png" and scene.shot_spec["motion_tracks"] == tracks
