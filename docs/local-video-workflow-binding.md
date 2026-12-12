@@ -314,3 +314,42 @@ driving video, performance audio, multi-character acting or temporal anchors.
 Keep general-purpose engines registered for untracked shots. A successful
 preflight checks wiring only. Run a real clip and review the result before
 approving the worker.
+
+### 在 GPU 机器上验证轨迹样片
+
+在分镜列表里点击编辑，展开「镜头规格」下的「运动轨迹」。从首帧上纹理清楚的位置拖向终点，可插入拐点或停留，调整到达时间，再拖动预览时间检查每个位置。只修改轨迹时保留首帧和配音。请在修改画面描述、重新生成首帧后重新核对轨迹。
+
+先把上面的引擎条目加入本机注册表。下面是一组示例配置，适合在单独的 GPU 验证环境里使用。实际显存、模型文件和引擎路径以所在机器为准。
+
+```dotenv
+GENERATION_PROVIDER=local_comfyui
+COMFYUI_VIDEO_ENGINE_REGISTRY_PATH=configs/video-engines.json
+GENERATION_WIDTH=768
+GENERATION_HEIGHT=1344
+GENERATION_VIDEO_MODEL_FPS=24
+GENERATION_VIDEO_MAX_FRAMES=145
+GENERATION_REQUIRE_VIDEO_REVIEW=true
+GENERATION_VIDEO_POSTPROCESS=true
+```
+
+准备一张相同比例、含单个人物的首帧，另存为 `opening.png`。复制
+[`examples/ltx-motion-shot.json`](../examples/ltx-motion-shot.json) 并把首点移到人物身上。下例的预期动作是先停半秒，再向画面右侧移动。描述和点位要与这张图一致。
+
+```sh
+python -m scripts.validate_local_generation render-motion-sample \
+  --engine-id ltx-tracks --first-frame opening.png \
+  --shot-spec examples/ltx-motion-shot.json \
+  --description "单人侧身，先停留半秒，然后平稳向右移动，机位固定" \
+  --output storage/validation
+```
+
+这条命令会占用 GPU，依赖已配置的本地 ComfyUI 和视频审核服务。
+每个引擎在输出目录有独立的 `motion-shot-*` 目录，保留输入规格、工作流预检、
+候选片和最终 `clip.mp4`，重复运行前先归档原目录。查看
+`clip.quality.json` 中的 `final_video_review.technical_metrics.motion_track_adherence`
+可检查每条轨迹的平均误差、90 分位误差、终点误差和存活特征数。
+样片运行只验证选定引擎，完整验收仍要运行生产预检、基准对比、人工审核和 `summarize`。
+
+光流在长边最多 640 像素的分析画面上跟踪局部纹理。最大位移不足 4 个分析像素、
+存活特征不足 3 个或明显遮挡时，无法可靠验证动作。镜头整体平移也可能产生
+相似位移，因此请结合首帧匹配、角色审核和人工看片判断表演效果。

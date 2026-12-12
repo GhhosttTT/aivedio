@@ -1,0 +1,16 @@
+{
+  "shot_role": "action",
+  "duration_seconds": 2,
+  "camera_movement": "Locked camera",
+  "required_engine_capabilities": ["identity_reference", "motion_control"],
+  "motion_tracks": [
+    {
+      "points": [
+        {"t": 0, "x": 0.35, "y": 0.45},
+        {"t": 0.25, "x": 0.35, "y": 0.45},
+        {"t": 0.75, "x": 0.55, "y": 0.45},
+        {"t": 1, "x": 0.65, "y": 0.45}
+      ]
+    }
+  ]
+}

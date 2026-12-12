@@ -275,3 +275,77 @@ def test_later_track_blocks_sequence_and_early_failure_never_falls_back(files, m
         video_tasks.generate_video_task.run(2, 1, 7, draft=False, output_path="unused.mp4")
     draft.assert_not_called()
     db.commit.assert_not_called()
+
+
+def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+    from src.services import generation_review
+    from scripts import validate_local_generation as validator
+
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg required for sample normalization")
+    for key, value in dict(GENERATION_WIDTH=320, GENERATION_HEIGHT=192, GENERATION_MIN_QUALITY_PASSES=1,
+                           GENERATION_VIDEO_CANDIDATES=1, GENERATION_MAX_VIDEO_CANDIDATES=1,
+                           GENERATION_VIDEO_REFINEMENT_PASSES=0, GENERATION_REQUIRE_VIDEO_REVIEW=True,
+                           GENERATION_VIDEO_POSTPROCESS=True, COMFYUI_VIDEO_ENGINE_REGISTRY_PATH=str(files[2])).items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setenv("HTTP_VIDEO_SEQUENCE_LEVEL_MULTI_SHOT", "true")
+    first = tmp_path / "first.png"
+    media = tmp_path / "worker.mp4"
+    source = np.random.default_rng(0).integers(30, 225, (192, 420, 3), dtype=np.uint8)
+    source = cv2.GaussianBlur(source, (3, 3), 0)
+    writer = cv2.VideoWriter(str(media), cv2.VideoWriter_fourcc(*"mp4v"), 24, (320, 192))
+    for i in range(49):
+        left = 96 - i * 2
+        frame = source[:, left:left + 320]
+        if i == 0:
+            cv2.imwrite(str(first), frame)
+        writer.write(frame)
+    writer.release()
+    spec_data = {"shot_role": "action", "duration_seconds": 2, "motion_tracks": [
+        {"points": [{"x": 0.3, "y": 0.5, "t": 0}, {"x": 0.6, "y": 0.5, "t": 1}]},
+    ]}
+    service = object.__new__(ComfyUIService)
+    service._upload_reference_image = lambda p: "first.png"
+    service.client = MagicMock()
+    service.preflight = MagicMock()
+    service.free_memory = MagicMock()
+
+    def generate_clip(graph, output_path, kind, output, callback):
+        assert output == "save" and kind == "video"
+        assert len(json.loads(graph["draw"]["inputs"]["tracks"])[0]) == 49
+        return shutil.copyfile(media, output_path)
+
+    service._run_submitted_job = generate_clip
+    monkeypatch.setattr(validator, "ComfyUIService", lambda **kw: service)
+    monkeypatch.setattr(validator, "preflight_video_workflow", lambda *a: {
+        "status": "ready_for_live_test", "motion_track_output": "save",
+    })
+
+    def mock_review(self, path, scene, report_path, reference):
+        def scores(features):
+            return {name: {"score": 5, "evidence": "visible throughout the sample"} for name in features}
+
+        gates = scores(["facial_identity", "identity_consistency", "temporal_consistency",
+                        "story_match", "composition", "aesthetic_quality", "visual_integrity"])
+        gates.update(video_aesthetic_scores=scores(generation_review.VIDEO_AESTHETIC_FEATURES),
+                     platform_reference_scores=scores(generation_review.PLATFORM_REFERENCE_FEATURES),
+                     video_performance_scores=scores(generation_review.VIDEO_PERFORMANCE_FEATURES))
+        report = {"status": "passed", "average": 5, "video_sha256": generation_review.file_hash(Path(path)),
+                  "batches": [{"platform_score": 5, "review": gates}]}
+        generation_review.write_report(report_path, report)
+        return report
+
+    monkeypatch.setattr(generation_review.GenerationReviewService, "review_video", mock_review)
+    root = tmp_path / "validation"
+    result = validator.render_motion_sample(root, first, "她向右移动", spec_data)
+    assert result["status"] == "passed" and result["engine_id"] == "tracks"
+    reports = validator._quality_reports(root)
+    coverage = validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)
+    assert coverage["passed"], coverage
+    assert coverage["motion_track_samples"]["tracks"]["sha256"] == result["video_sha256"]
+    with pytest.raises(FileExistsError):
+        validator.render_motion_sample(root, first, "她向右移动", spec_data)

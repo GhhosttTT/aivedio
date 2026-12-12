@@ -1242,6 +1242,8 @@ class _ComfyVideoGenerator:
                 if key.lower() == suffix.lower():
                     return value
         provider_name = getattr(getattr(self.provider, "name", None), "value", "")
+        if provider_name == "local_comfyui" and self.shot_plan and motion_tracks.plan_tracks(self.shot_plan.as_dict()):
+            return {"REQUEST_MODE": "first_frame", "RETURN_LAST_FRAME": False}.get(suffix, default)
         if provider_name == "local_omni":
             if suffix == "NATIVE_AUDIO":
                 return _native_audio_enabled(provider_name)

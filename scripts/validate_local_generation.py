@@ -702,14 +702,63 @@ def _video_performance_gates_passed(video_review_report: dict | None) -> bool:
     return True
 
 
+def render_motion_sample(output: Path, first_frame: Path, description: str, specification: dict,
+                         engine_id: str | None = None, base_url: str | None = None):
+    """Run the selected specialist independently of other fleet and episode approvals."""
+    from PIL import Image
+    from src.models.shot_specification import ShotSpecification
+    from src.services.local_video_engine_router import resolve_local_video_engine_routes
+    from src.services.video_director_service import VideoDirectorService
+    from src.tasks.video_tasks import _ComfyVideoGenerator
+
+    spec = ShotSpecification.model_validate(specification)
+    if not spec.motion_tracks or not spec.duration_seconds:
+        raise ValueError("Motion sample needs motion_tracks and duration_seconds in --shot-spec")
+    if not settings.GENERATION_REQUIRE_VIDEO_REVIEW or not description.strip():
+        raise ValueError("Provide a shot description and enable GENERATION_REQUIRE_VIDEO_REVIEW")
+    motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
+    with Image.open(first_frame) as image:
+        if abs(image.width / image.height / (settings.GENERATION_WIDTH / settings.GENERATION_HEIGHT) - 1) > 0.01:
+            raise ValueError("Use a first frame matching the configured output aspect ratio")
+        image.verify()
+    scene = SimpleNamespace(
+        id=1, scene_number=1, project_id=None, image_path=str(first_frame.resolve()),
+        visual_description=description, image_prompt=description, dialogue="", audio_path=None,
+        shot_spec=spec.model_dump(),
+    )
+    director = VideoDirectorService(provider="local_comfyui")
+    plan = director.plan_scene(scene, visible_characters=[{"name": "lead"}])
+    routes = resolve_local_video_engine_routes(
+        settings.COMFYUI_VIDEO_ENGINE_REGISTRY_PATH, shot_plan=plan.as_dict(), has_temporal_keyframes=False,
+        available_vram_gb=float(settings.LOCAL_VIDEO_VRAM_BUDGET_GB),
+    )
+    route = next((item for item in routes if not engine_id or item.engine_id == engine_id), None)
+    if route is None:
+        raise ValueError("Select a registered LTX-2.5 Motion Track engine")
+    sample = output / ("motion-shot-" + hashlib.sha256(route.engine_id.encode()).hexdigest()[:12])
+    if sample.exists():
+        raise FileExistsError(f"Archive the existing sample directory or use a new --output: {sample}")
+    report = preflight_video_workflow(base_url, route.workflow_path, route.bindings_path)
+    if report.get("status") != "ready_for_live_test" or not report.get("motion_track_output"):
+        return {**report, "status": "blocked"}
+    sample.mkdir(parents=True, exist_ok=False)
+    write_report(sample / "preflight.json", report)
+    write_report(sample / "shot_spec.json", spec.model_dump())
+    service = ComfyUIService(base_url=base_url)
+    try:
+        generator = _ComfyVideoGenerator(scene, LocalComfyUIProvider(service), shot_plan=plan)
+        generator.with_local_engine_routes([route.as_dict()])
+        result = _render_reviewed_sample(sample, director, plan, scene, generator, preserve_audio=False)
+        return {**result, "engine_id": route.engine_id}
+    finally:
+        service.client.close()
+
+
 def render_omni_sample(output: Path, first_frame: Path, description: str, resolution: str, duration: float):
     """Exercise the production candidate pipeline without requiring an approved episode."""
     from src.services.video_director_service import VideoDirectorService
     from src.services.shot_complexity_service import infer_shot_execution_contract
-    from src.tasks.video_tasks import (
-        _ComfyVideoGenerator, _generate_quality_video_candidates, _native_audio_enabled,
-        _review_final_video_after_postprocess,
-    )
+    from src.tasks.video_tasks import _ComfyVideoGenerator, _native_audio_enabled
 
     if not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
         raise ValueError("Enable GENERATION_REQUIRE_VIDEO_REVIEW to validate production samples")
@@ -739,6 +788,16 @@ def render_omni_sample(output: Path, first_frame: Path, description: str, resolu
     generator = _ComfyVideoGenerator(
         scene, worker, shot_plan=plan, provider_options={"RESOLUTION": resolution},
     )
+    result = _render_reviewed_sample(
+        sample, director, plan, scene, generator, preserve_audio=_native_audio_enabled("local_omni"),
+    )
+    write_report(output / "video_review.json", _read_json(sample / "clip.final_review.json"))
+    return result
+
+
+def _render_reviewed_sample(sample, director, plan, scene, generator, *, preserve_audio):
+    from src.tasks.video_tasks import _generate_quality_video_candidates, _review_final_video_after_postprocess
+
     source, quality = _generate_quality_video_candidates(
         generator, scene, None, str(sample / "source.mp4"), None,
         num_frames=plan.num_frames, fps=plan.fps, motion_bucket_id=plan.motion_bucket_id,
@@ -746,7 +805,7 @@ def render_omni_sample(output: Path, first_frame: Path, description: str, resolu
     )
     clip = director.normalize_clip(
         source, str(sample / "clip.mp4"), plan.target_duration_seconds,
-        preserve_audio=_native_audio_enabled("local_omni"), preserve_provider_quality=True,
+        preserve_audio=preserve_audio, preserve_provider_quality=True,
     )
     if Path(clip) != sample / "clip.mp4":
         raise ValueError("Sample normalization did not produce the expected output")
@@ -754,8 +813,7 @@ def render_omni_sample(output: Path, first_frame: Path, description: str, resolu
         clip, scene, None, None, quality_report=quality, reference=scene.image_path, shot_plan=plan,
     )
     final = reviewed["final_video_review"]
-    write_report(output / "video_review.json", _read_json(Path(final["review_path"])))
-    return {"status": final["status"], "video": clip, "video_sha256": final["video_sha256"]}
+    return {"status": final["status"], "video": str(clip), "video_sha256": final["video_sha256"]}
 
 
 def _quality_reports(output: Path) -> dict[str, dict]:
@@ -2523,10 +2581,12 @@ def build_quality_loop_package(output: Path, max_actions: int = 5) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["preflight", "preflight-video-workflow", "preflight-production-video", "render-omni-sample", "render-images", "review-images", "review-video", "compare-baseline", "summarize", "manual-review-template", "quality-loop", "acceptance-package"], nargs="?", default="preflight")
+    parser.add_argument("mode", choices=["preflight", "preflight-video-workflow", "preflight-production-video", "render-omni-sample", "render-motion-sample", "render-images", "review-images", "review-video", "compare-baseline", "summarize", "manual-review-template", "quality-loop", "acceptance-package"], nargs="?", default="preflight")
     parser.add_argument("--provider", choices=["local_omni", "local_comfyui"], help="Video preflight override")
     parser.add_argument("--resolution", choices=list(SHORT_EDGES), help="Video preflight or sample resolution")
     parser.add_argument("--duration", type=float, help="Sample duration in seconds")
+    parser.add_argument("--shot-spec", type=Path, help="JSON file containing the tracked shot specification")
+    parser.add_argument("--engine-id", help="Select a specific registered track engine for the motion sample")
     parser.add_argument("--first-frame", type=Path, help="Approved local scene image for the LTX sample")
     parser.add_argument("--base-url", help="ComfyUI address on the GPU machine")
     parser.add_argument("--cases", default="examples/local_generation_cases.json")
@@ -2559,6 +2619,13 @@ def main():
             resolution_override=args.resolution, duration_override=args.duration,
         )
         write_report(args.output / "production_video_engine_preflight.json", report)
+    elif args.mode == "render-motion-sample":
+        if (not args.description or not args.first_frame or not args.shot_spec
+                or args.provider not in (None, "local_comfyui") or args.duration is not None or args.resolution):
+            parser.error("Use --first-frame, --description and --shot-spec with local_comfyui and the configured canvas")
+        report = render_motion_sample(
+            args.output, args.first_frame, args.description, _read_json(args.shot_spec), args.engine_id, args.base_url,
+        )
     elif args.mode == "render-omni-sample":
         if not args.description or not args.first_frame or args.provider not in (None, "local_omni"):
             parser.error("render-omni-sample needs --first-frame and --description and uses local_omni")
