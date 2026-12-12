@@ -817,9 +817,11 @@ class VideoComposer:
             inputs.extend(["-i", os.path.abspath(video_file)])
             video_label = f"tv{index}"
             video_labels.append(video_label)
+            # FFmpeg 7 clears the frame rate on setpts. Reset timestamps
+            # before fps so xfade receives a declared constant frame rate.
             filters.append(
-                f"[{index}:v]setpts=PTS-STARTPTS,{self._production_video_filter(preserve_provider_quality, target_geometry)}"
-                f",setpts=PTS-STARTPTS[{video_label}]"
+                f"[{index}:v]setpts=PTS-STARTPTS,"
+                f"{self._production_video_filter(preserve_provider_quality, target_geometry)}[{video_label}]"
             )
             if preserve_audio:
                 audio_label = f"ta{index}"
@@ -926,12 +928,10 @@ class VideoComposer:
                 f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height}:(iw-ow)/2:(ih-oh)/2,"
             )
-        return (
-            framing +
-            "setsar=1,"
-            f"fps={fps},"
-            + f"format={output_pixel_format}"
-        )
+        # Resample while the decoder's end timestamp is still available.
+        # Some FFmpeg 7 filter chains lose the final frame's duration during
+        # scaling, shortening every shot when fps runs after the resize.
+        return f"fps={fps},{framing}setsar=1,format={output_pixel_format}"
 
     @staticmethod
     def _probe_provider_geometry(video_path: str) -> tuple[int, int, float, str] | None:

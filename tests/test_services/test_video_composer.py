@@ -212,6 +212,10 @@ class TestVideoComposer:
         command = run.call_args.args[0]
         filter_graph = command[command.index("-filter_complex") + 1]
         assert "xfade=transition=fade" in filter_graph
+        # FFmpeg 7 needs fps before resizing and loses its declared rate if
+        # another setpts runs between fps and the dissolve.
+        for shot in filter_graph.split(";")[:2]:
+            assert shot.rindex("setpts=") < shot.index("fps=") < shot.index("scale=")
         # Respect the approved 120 ms maximum on a 24 fps output grid.
         assert "duration=0.083333" in filter_graph
         assert "offset=1.916667" in filter_graph

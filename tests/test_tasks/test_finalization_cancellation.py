@@ -15,6 +15,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from src.database.models import Base, Project, ProjectStatus, Scene, Task, TaskStatus, User
+from src.services.composition_timeline import build_composition_timeline
 from src.tasks import composition_tasks, draft_tasks
 from src.services.task_orchestrator import TaskOrchestrator
 
@@ -45,7 +46,7 @@ def finalization_case(tmp_path, monkeypatch):
         return output
 
     composer = SimpleNamespace(concat_videos=Mock(side_effect=concat), has_provider_chroma_fidelity=lambda _path: False)
-    composer.plan_edit = Mock(return_value=(24, composition_tasks.build_composition_timeline([1.0], fps=24)))
+    composer.plan_edit = Mock(return_value=(24, build_composition_timeline([1.0], fps=24)))
     composer.verify_edit = Mock(return_value={"video_frames": 24})
     for module in (composition_tasks, draft_tasks):
         monkeypatch.setattr(module, "get_db", lambda: iter([sessions()]))
