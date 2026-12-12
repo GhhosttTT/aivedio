@@ -30,3 +30,12 @@ describe('LTX-2.5 workbench options', () => {
             .toEqual({useOmni: false, productionOptions: saved});
     });
 });
+
+it('uses independent scene timing for tracked local shots and restores remote settings', () => {
+    const local = resolveProductionOptions({...saved, provider: ''}, 'local_comfyui', defaultOmniOptions, true);
+    expect(local.productionOptions).toMatchObject({
+        multi_shot: false, sequence_level_multi_shot: false, duration_seconds: null,
+        native_audio: false, resolution: '', model: '', draft: false, bgm_path: 'music.wav',
+    });
+    expect(resolveProductionOptions(saved, 'local_comfyui', defaultOmniOptions, true).productionOptions).toEqual(saved);
+});
