@@ -11,7 +11,8 @@ import shutil
 from hypothesis import given, strategies as st, settings, assume
 from unittest.mock import Mock, patch, MagicMock
 
-from src.services.video_composer import VideoComposer
+from src.config import settings as app_settings
+from src.services.video_composer import VideoComposer, VideoComposerError
 
 
 def _fake_ffmpeg_run(command, *args, **kwargs):
@@ -105,52 +106,32 @@ class TestVideoComposerProperties:
     )
     @settings(max_examples=15, deadline=2000)
     def test_property_14_audio_video_sync_consistency(self, video_duration, audio_duration):
-        """
-        属性 14：音视频同步一致性
-        
-        验证：
-        1. 同步后的视频时长等于音频时长（使用 -shortest 参数）
-        2. 音视频同步不会导致时长异常
-        3. 同步后的时长在合理范围内
-        """
-        example_dir = self._example_dir()
-        video_path = os.path.join(example_dir, "video.mp4")
-        audio_path = os.path.join(example_dir, "audio.mp3")
-        output_path = os.path.join(example_dir, "output.mp4")
+        """对白短于画面时填充静音，超过一帧容差时拒绝截断对白。"""
+        folder = self._example_dir()
+        video_path = os.path.join(folder, "video.mp4")
+        audio_path = os.path.join(folder, "audio.mp3")
+        output_path = os.path.join(folder, "output.mp4")
         self._touch_files([video_path, audio_path])
-        
-        # Mock _get_duration 方法
-        def mock_get_duration(path):
-            if path == video_path:
-                return video_duration
-            elif path == audio_path:
-                return audio_duration
-            elif path == output_path:
-                # 输出视频的时长应该等于较短的那个
-                return min(video_duration, audio_duration)
-            return 0.0
-        
-        with patch.object(self.composer, '_get_duration', side_effect=mock_get_duration):
-            # Mock FFmpeg 执行
-            with patch('subprocess.run') as mock_run:
-                mock_run.side_effect = _fake_ffmpeg_run
-                
-                # 同步音视频
-                try:
+
+        def duration(path, *, prefer_video=False):
+            assert prefer_video == (path == video_path)
+            return {video_path: video_duration, audio_path: audio_duration}[path]
+
+        with patch.object(self.composer, "_get_duration", side_effect=duration), \
+                patch("subprocess.run", side_effect=_fake_ffmpeg_run) as run:
+            tolerance = 1 / max(int(app_settings.GENERATION_VIDEO_OUTPUT_FPS), 1)
+            if audio_duration > video_duration + tolerance:
+                with pytest.raises(VideoComposerError, match="Dialogue is longer"):
                     self.composer.sync_audio_video(video_path, audio_path, output_path)
-                except Exception:
-                    # 如果同步失败，跳过这个测试用例
-                    assume(False)
-                    return
-                
-                # 获取输出视频时长
-                output_duration = self.composer._get_duration(output_path)
-        
-        # 验证输出时长等于较短的那个（FFmpeg 使用 -shortest 参数）
-        expected_duration = min(video_duration, audio_duration)
-        assert abs(output_duration - expected_duration) <= 0.1, \
-            f"同步后的视频时长 ({output_duration}) 与预期 ({expected_duration}) 不一致"
-    
+                run.assert_not_called()
+                assert not os.path.exists(output_path)
+                return
+            self.composer.sync_audio_video(video_path, audio_path, output_path)
+            command = run.call_args.args[0]
+            assert command[command.index("-af") + 1].startswith("apad,")
+            assert float(command[command.index("-t") + 1]) == pytest.approx(video_duration, abs=1e-6)
+            assert os.path.isfile(output_path)
+
     @given(
         num_videos=st.integers(min_value=2, max_value=8),
         resolutions=st.lists(
@@ -253,53 +234,30 @@ class TestVideoComposerProperties:
     
     @given(
         video_duration=st.floats(min_value=1.0, max_value=10.0),
-        bgm_duration=st.floats(min_value=1.0, max_value=10.0),
-        bgm_volume=st.floats(min_value=0.0, max_value=1.0)
+        has_dialogue=st.booleans(),
+        bgm_volume=st.floats(min_value=0.0, max_value=1.0),
     )
     @settings(max_examples=10, deadline=2000)
-    def test_property_bgm_addition_preserves_video_duration(self, video_duration, bgm_duration, bgm_volume):
-        """
-        属性：添加背景音乐保持视频时长
-        
-        验证：
-        1. 添加背景音乐后，视频时长不变
-        2. 背景音乐音量正确设置
-        3. 原始音频和背景音乐正确混合
-        """
-        example_dir = self._example_dir()
-        video_path = os.path.join(example_dir, "video.mp4")
-        bgm_path = os.path.join(example_dir, "bgm.mp3")
-        output_path = os.path.join(example_dir, "output.mp4")
+    def test_property_bgm_addition_preserves_video_duration(self, video_duration, has_dialogue, bgm_volume):
+        """背景音乐循环至画面结束，保留已有对白。"""
+        folder = self._example_dir()
+        video_path = os.path.join(folder, "video.mp4")
+        bgm_path = os.path.join(folder, "bgm.mp3")
+        output_path = os.path.join(folder, "output.mp4")
         self._touch_files([video_path, bgm_path])
-        
-        # Mock _get_duration 方法
-        def mock_get_duration(path):
-            if path == video_path or path == output_path:
-                return video_duration
-            elif path == bgm_path:
-                return bgm_duration
-            return 0.0
-        
-        with patch.object(self.composer, '_get_duration', side_effect=mock_get_duration):
-            # Mock FFmpeg 执行
-            with patch('subprocess.run') as mock_run:
-                mock_run.side_effect = _fake_ffmpeg_run
-                
-                # 添加背景音乐
-                try:
-                    self.composer.add_bgm(video_path, bgm_path, output_path, bgm_volume=bgm_volume)
-                except Exception:
-                    # 如果添加失败，跳过这个测试用例
-                    assume(False)
-                    return
-                
-                # 获取输出视频时长
-                output_duration = self.composer._get_duration(output_path)
-        
-        # 验证视频时长不变
-        assert abs(output_duration - video_duration) <= 0.1, \
-            f"添加背景音乐后的视频时长 ({output_duration}) 与原始时长 ({video_duration}) 不一致"
-    
+        with patch.object(self.composer, "_get_duration", return_value=video_duration) as duration, \
+                patch.object(self.composer, "has_audio_stream", return_value=has_dialogue), \
+                patch("subprocess.run", side_effect=_fake_ffmpeg_run) as run:
+            self.composer.add_bgm(video_path, bgm_path, output_path, bgm_volume=bgm_volume)
+            duration.assert_called_once_with(video_path, prefer_video=True)
+            command = run.call_args.args[0]
+            assert float(command[command.index("-t") + 1]) == pytest.approx(video_duration, abs=1e-6)
+            assert command[command.index("-stream_loop") + 1] == "-1"
+            filters = command[command.index("-filter_complex") + 1]
+            assert f"volume={max(0.0, min(1.0, bgm_volume))}," in filters
+            assert ("sidechaincompress" in filters) == has_dialogue
+            assert os.path.isfile(output_path)
+
     @given(
         num_audios=st.integers(min_value=2, max_value=10),
         audio_duration=st.floats(min_value=0.5, max_value=5.0)
