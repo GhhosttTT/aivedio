@@ -9,6 +9,7 @@ from typing import Any
 from src.database.models import Project, ProjectStatus, Scene
 from src.services.shot_complexity_service import ShotComplexityService
 from src.services.motion_tracks import plan_tracks
+from src.services.ltx_union import independent_shot
 
 
 class ShotDecompositionError(ValueError):
@@ -61,9 +62,9 @@ class ShotDecompositionService:
     def apply(self, project: Project, scene: Scene) -> dict[str, Any]:
         if project.status == ProjectStatus.IN_PRODUCTION:
             raise ShotDecompositionError("Project is in production and cannot be decomposed")
-        if any(isinstance(item, dict) and item.get("scene_number") == scene.scene_number and plan_tracks(item)
+        if any(isinstance(item, dict) and item.get("scene_number") == scene.scene_number and independent_shot(item)
                for item in self._script(project).get("scenes", [])):
-            raise ShotDecompositionError("请先移除原镜头的运动轨迹，拆分后按新镜头时长重新绘制")
+            raise ShotDecompositionError("请先移除原镜头的运动轨迹或参考视频控制，拆分后按新时长重新设置")
         plan = self.plan(project, scene)
         atomic_shots = plan["atomic_shots"]
         delta = plan["scene_count_delta"]

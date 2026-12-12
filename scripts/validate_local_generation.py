@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.config import settings
 from src.services.generation_provider import ImageGenerationRequest, LocalComfyUIProvider, _extract_workflow_image_metadata
 from src.services.comfyui_service import ComfyUIService
-from src.services import motion_track_review, motion_tracks
+from src.services import ltx_union, motion_track_review, motion_tracks, union_reference
 from src.services.image_quality_service import ImageQualitySelector
 from src.services.local_omni_provider import (
     LTX_FPS, LTX_MAX_SECONDS, LTX_MODEL, SHORT_EDGES, LocalOmniProvider, ltx_frames,
@@ -712,8 +712,8 @@ def render_motion_sample(output: Path, first_frame: Path, description: str, spec
     from src.tasks.video_tasks import _ComfyVideoGenerator
 
     spec = ShotSpecification.model_validate(specification)
-    if not spec.motion_tracks or not spec.duration_seconds:
-        raise ValueError("Motion sample needs motion_tracks and duration_seconds in --shot-spec")
+    if not (spec.motion_tracks or spec.union_control) or not spec.duration_seconds:
+        raise ValueError("Motion sample needs motion_tracks or union_control and duration_seconds in --shot-spec")
     if not settings.GENERATION_REQUIRE_VIDEO_REVIEW or not description.strip():
         raise ValueError("Provide a shot description and enable GENERATION_REQUIRE_VIDEO_REVIEW")
     motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
@@ -734,12 +734,16 @@ def render_motion_sample(output: Path, first_frame: Path, description: str, spec
     )
     route = next((item for item in routes if not engine_id or item.engine_id == engine_id), None)
     if route is None:
-        raise ValueError("Select a registered LTX-2.5 Motion Track engine")
+        raise ValueError("Select a registered LTX-2.5 Motion Track or Union Control engine")
     sample = output / ("motion-shot-" + hashlib.sha256(route.engine_id.encode()).hexdigest()[:12])
     if sample.exists():
         raise FileExistsError(f"Archive the existing sample directory or use a new --output: {sample}")
     report = preflight_video_workflow(base_url, route.workflow_path, route.bindings_path)
-    if report.get("status") != "ready_for_live_test" or not report.get("motion_track_output"):
+    connected = (
+        (report.get("union_control") or {}).get("mode") == spec.union_control
+        if spec.union_control else report.get("motion_track_output")
+    )
+    if report.get("status") != "ready_for_live_test" or not connected:
         return {**report, "status": "blocked"}
     sample.mkdir(parents=True, exist_ok=False)
     write_report(sample / "preflight.json", report)
@@ -935,7 +939,7 @@ def _local_engine_route_from_metadata(metadata: dict | None) -> dict:
     return route if isinstance(route, dict) else {}
 
 
-def _tracked_sample_passes(report, engine):
+def _controlled_sample_passes(report, engine):
     review = report["final_video_review"]
     metadata = review.get("provider_metadata")
     metrics = review.get("technical_metrics")
@@ -951,18 +955,22 @@ def _tracked_sample_passes(report, engine):
         digest = _sha256(Path(review["path"]))
     except (OSError, KeyError, TypeError, ValueError):
         return False
+    union = engine.get("model_profile") in ltx_union.PROFILES.values()
     return (
         report.get("status") == "passed" and not review.get("error")
         and report.get("video_sha256") == review.get("video_sha256") == digest
         and metadata.get("provider_name") == "local_comfyui"
         and report.get("selected_provider_metadata") == metadata
-        and route.get("model_profile") == engine.get("model_profile") == motion_tracks.PROFILE
+        and route.get("model_profile") == engine.get("model_profile")
         and route.get("engine_id") == engine.get("engine_id")
-        and "motion_tracks" in (route.get("requested_capabilities") or [])
+        and (union or "motion_tracks" in (route.get("requested_capabilities") or []))
         and bool(engine.get("workflow_sha256"))
         and assets.get("workflow") == engine.get("workflow_sha256")
         and assets.get("workflow_bindings", "") == engine.get("binding_sha256", "")
-        and motion_track_review.matches(metrics.get("motion_track_adherence"), contract.get("motion_tracks"), digest)
+        and (union_reference.matches(metrics, contract, digest) if union else (
+            engine.get("model_profile") == motion_tracks.PROFILE
+            and motion_track_review.matches(metrics.get("motion_track_adherence"), contract.get("motion_tracks"), digest)
+        ))
     )
 
 
@@ -1005,6 +1013,7 @@ def _local_engine_sample_coverage(
     observed = set()
     reviewed_pass_engines = set()
     track_samples = {}
+    union_samples = {}
     exercised_capabilities = {engine_id: set() for engine_id in required}
     for report in quality_reports.values():
         if not isinstance(report, dict):
@@ -1023,8 +1032,15 @@ def _local_engine_sample_coverage(
             continue
         observed.add(engine_id)
         if _final_video_reviews_passed([review]):
-            if "motion_tracks" in required_capabilities.get(engine_id, []):
-                if not _tracked_sample_passes(report, engines[engine_id]):
+            if engines.get(engine_id, {}).get("model_profile") in ltx_union.PROFILES.values():
+                if not _controlled_sample_passes(report, engines[engine_id]):
+                    continue
+                union_samples[engine_id] = {
+                    "path": review["path"], "sha256": review["video_sha256"],
+                    "union_control": metadata["request_contract"]["union_control"],
+                }
+            elif "motion_tracks" in required_capabilities.get(engine_id, []):
+                if not _controlled_sample_passes(report, engines[engine_id]):
                     continue
                 exercised_capabilities[engine_id].add("motion_tracks")
                 track_samples[engine_id] = {"path": review["path"], "sha256": review["video_sha256"]}
@@ -1054,6 +1070,7 @@ def _local_engine_sample_coverage(
         "observed": sorted(observed),
         "passed_engines": sorted(passed_engines),
         **({"motion_track_samples": track_samples} if track_samples else {}),
+        **({"union_samples": union_samples} if union_samples else {}),
         "exercised_capabilities": {
             engine_id: sorted(exercised_capabilities.get(engine_id, set()))
             for engine_id in required
@@ -2586,7 +2603,7 @@ def main():
     parser.add_argument("--resolution", choices=list(SHORT_EDGES), help="Video preflight or sample resolution")
     parser.add_argument("--duration", type=float, help="Sample duration in seconds")
     parser.add_argument("--shot-spec", type=Path, help="JSON file containing the tracked shot specification")
-    parser.add_argument("--engine-id", help="Select a specific registered track engine for the motion sample")
+    parser.add_argument("--engine-id", help="Select a specific registered motion engine for the motion sample")
     parser.add_argument("--first-frame", type=Path, help="Approved local scene image for the LTX sample")
     parser.add_argument("--base-url", help="ComfyUI address on the GPU machine")
     parser.add_argument("--cases", default="examples/local_generation_cases.json")

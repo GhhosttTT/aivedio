@@ -112,9 +112,9 @@ class VideoDirectorService:
     def _timing(self, scene, dialogue, shot_role, specification) -> tuple[float, int, int]:
         provider = self.provider or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER
         omni = not self.planning_only and provider.strip().lower() == "local_omni"
-        tracked = bool(specification and specification.motion_tracks and not self.planning_only)
+        tracked = bool(specification and (specification.motion_tracks or specification.union_control) and not self.planning_only)
         if tracked and provider.strip().lower() != "local_comfyui":
-            raise ValueError("运动轨迹镜头需要 local_comfyui 和 LTX-2.5 Motion Track 引擎")
+            raise ValueError("运动控制镜头需要 local_comfyui 和对应的 LTX-2.5 引擎")
         if self.planning_only:
             # Storyboard and spatial checks can run before a renderer is selected.
             fps, capacity = 24, 120.0
@@ -287,7 +287,7 @@ class VideoDirectorService:
             shot_spec=specification.model_dump() if specification else None,
             visible_character_count=len(visible),
             mid_frame_prompt=mid_frame_prompt,
-            temporal_keyframes=[] if specification and specification.motion_tracks else temporal_keyframes,
+            temporal_keyframes=[] if specification and (specification.motion_tracks or specification.union_control) else temporal_keyframes,
             motion_reference_video=(specification.motion_reference_video if specification else ""),
             performance_reference_audio=(specification.performance_reference_audio if specification else ""),
             required_engine_capabilities=(

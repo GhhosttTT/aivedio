@@ -40,7 +40,7 @@ from src.services.topic_brief import TopicBriefService
 from src.services.rhythm_audit import RhythmAuditService
 from src.services.video_director_service import VideoDirectorService
 from src.services.local_video_engine_router import resolve_local_video_engine_route
-from src.services import motion_tracks
+from src.services import ltx_union, motion_tracks, union_reference
 from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
@@ -233,10 +233,10 @@ class ProductionReadinessService:
             "reviewer": self._reviewer_check(blockers, probe_live=include_engine_preflight),
             "project_generation_quality": self._project_generation_quality_check(project, warnings),
         }
-        tracked = [item for item in self._script_scene_map(project).values() if motion_tracks.plan_tracks(item)]
+        tracked = [item for item in self._script_scene_map(project).values() if ltx_union.independent_shot(item)]
         if tracked:
             if str(request_mode_override or "").lower() in {"multi_shot", "seedance_2_5", "2.5"}:
-                blockers.append(ReadinessIssue("motion_track_sequence", "运动轨迹镜头不支持合并生成"))
+                blockers.append(ReadinessIssue("motion_track_sequence", "运动轨迹和参考视频控制镜头不支持合并生成"))
             checks["motion_tracks"] = self._motion_track_check(
                 tracked, scenes, provider, duration_override, blockers,
             )
@@ -657,22 +657,26 @@ class ProductionReadinessService:
             scene = by_number.get(number)
             try:
                 if provider != "local_comfyui" or scene is None:
-                    raise ValueError("运动轨迹需要 local_comfyui 和已保存的镜头")
+                    raise ValueError("运动控制需要 local_comfyui 和已保存的镜头")
                 motion_tracks.require_scene_opening(scene)
                 names = self._visible_character_names(scene, item)
                 plan = director.plan_scene(scene, visible_characters=[{"name": name} for name in names])
-                if not motion_tracks.plan_tracks(plan.as_dict()):
+                if ltx_union.mode(item):
+                    if ltx_union.mode(plan.as_dict()) != ltx_union.mode(item):
+                        raise ValueError("镜头计划缺少指定的 Union Control 模式")
+                    union_reference.inspect_source(plan.motion_reference_video, plan.target_duration_seconds, plan.fps)
+                elif not motion_tracks.plan_tracks(plan.as_dict()):
                     raise ValueError("镜头计划缺少剧本中指定的运动轨迹")
                 route = resolve_local_video_engine_route(
                     settings.COMFYUI_VIDEO_ENGINE_REGISTRY_PATH, shot_plan=plan.as_dict(),
                     has_temporal_keyframes=False, available_vram_gb=float(settings.LOCAL_VIDEO_VRAM_BUDGET_GB),
                 )
                 if not route:
-                    raise ValueError("请在 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH 注册 LTX-2.5 Motion Track 引擎")
+                    raise ValueError("请在 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH 注册对应的 LTX-2.5 运动控制引擎")
                 motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
                 routes[number] = route.engine_id
             except ValueError as exc:
-                blockers.append(ReadinessIssue("motion_track_unavailable", f"镜头 {number} 运动轨迹不可用，{exc}"))
+                blockers.append(ReadinessIssue("motion_track_unavailable", f"镜头 {number} 运动控制不可用，{exc}"))
         return {"status": "ready" if len(routes) == len(items) else "blocked", "routes": routes}
 
     def _episode_rhythm_check(
@@ -1348,9 +1352,10 @@ class ProductionReadinessService:
         if not omni and current_model.get("profile") == "engine_registry":
             coverage = checks.get("local_engine_sample_coverage")
             coverage = coverage if isinstance(coverage, dict) else {}
-            samples = coverage.get("motion_track_samples") or {}
             for engine in current_model.get("engines", []):
-                if engine.get("model_profile") != motion_tracks.PROFILE:
+                union = engine.get("model_profile") in ltx_union.PROFILES.values()
+                samples = coverage.get("union_samples" if union else "motion_track_samples") or {}
+                if not union and engine.get("model_profile") != motion_tracks.PROFILE:
                     continue
                 engine_id = engine.get("engine_id")
                 sample = samples.get(engine_id) if isinstance(samples, dict) else None
@@ -1361,13 +1366,17 @@ class ProductionReadinessService:
                         and coverage.get("passed") is True
                         and engine_id in (coverage.get("passed_engines") or [])
                         and file_hash(clip) == sample["sha256"]
+                        and (not union or (
+                            union_reference.current(sample["union_control"])
+                            and ltx_union.PROFILES.get(sample["union_control"]["mode"]) == engine["model_profile"]
+                        ))
                     )
                 except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                     valid = False
                 if not valid:
                     warnings.append(ReadinessIssue(
-                        "sample_validation_motion_track_missing",
-                        f"请重新验证 {engine_id} 的运动轨迹样片并更新验证汇总",
+                        "sample_validation_union_missing" if union else "sample_validation_motion_track_missing",
+                        f"请重新验证 {engine_id} 的运动控制样片并更新验证汇总",
                         severity="warning",
                     ))
         model_binding_present = bool(sample_model.get("fingerprint"))

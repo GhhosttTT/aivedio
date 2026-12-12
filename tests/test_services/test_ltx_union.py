@@ -186,3 +186,85 @@ def test_official_prompt_sources_and_indirect_weights(registry, monkeypatch):
     del graph["weight"]
     path.write_text(json.dumps(graph))
     assert preflight.inspect_local_video_model(str(path))["status"] == "blocked"
+
+
+@pytest.mark.parametrize("change", [
+    {"union_control": "wrong"}, {"motion_reference_video": "   "}, {"performance_reference_audio": "song.wav"},
+    {"required_engine_capabilities": ["temporal_keyframes"]}, {"required_engine_capabilities": ["multi_character"]},
+    {"shot_role": "emotion_reaction"}, {"motion_tracks": [{"points": [
+        {"t": 0, "x": 0, "y": 0}, {"t": 1, "x": 1, "y": 0},
+    ]}]},
+])
+def test_incompatible_conditions(change):
+    from src.models.shot_specification import ShotSpecification
+
+    with pytest.raises(ValueError):
+        ShotSpecification.model_validate({"union_control": "depth", "motion_reference_video": "a.mp4", **change})
+
+
+def test_union_timing_and_bound_reference(registry, tmp_path):
+    from types import SimpleNamespace
+    from src.services.video_director_service import VideoDirectorService
+    from src.tasks.video_tasks import _bind_local_engine_conditioning
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"stub")
+    scene = SimpleNamespace(shot_spec={"union_control": "pose", "motion_reference_video": str(path),
+                                       "duration_seconds": 2, "shot_role": "action"},
+                            visual_description="she walks", image_prompt="", dialogue="", scene_number=1, id=1)
+    with pytest.raises(ValueError, match="local_comfyui"):
+        VideoDirectorService(provider="local_omni").plan_scene(scene)
+    plan = VideoDirectorService(provider="local_comfyui").plan_scene(scene)
+    assert plan.num_frames == 49 and plan.fps == 24 and plan.temporal_keyframes == []
+    route = select_local_video_engine(load_local_video_engine_registry(registry),
+                                      shot_plan=plan.as_dict(), has_temporal_keyframes=False)
+    assert route.engine_id == "pose"
+    refs = {"videos": ["previous.mp4"], "audios": ["dialogue.wav"], "continuity_image": "last.png"}
+    assert _bind_local_engine_conditioning(refs, plan, route.as_dict()) == {
+        "images": [], "videos": [str(path)], "audios": [], "continuity_image": None,
+    }
+    path.unlink()
+    with pytest.raises(ValueError):
+        _bind_local_engine_conditioning(refs, plan, route.as_dict())
+
+
+def test_prepare_real_guide_strips_audio_and_checks_motion(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from src.services import union_reference
+    from src.services.generation_review import file_hash
+    from src.services.video_quality_metrics import video_candidate_metrics
+
+    pytest.importorskip("cv2")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    driver, reversed_clip = tmp_path / "driver.mp4", tmp_path / "reverse.mp4"
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        "color=c=gray:size=480x288:rate=30:duration=3,noise=alls=65:all_seed=35,crop=320:192:160-50*t:48",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:v", "libx264", "-c:a", "aac", str(driver),
+    ], check=True)
+    with pytest.raises(ValueError, match="短于镜头"):
+        union_reference.prepare(driver, tmp_path, 320, 192, 97, 24, 4)
+    guide = union_reference.prepare(driver, tmp_path, 320, 192, 49, 24, 2)
+    record = {**guide, "mode": "depth"}
+    normalized = Path(guide["path"])
+    union_reference.verify_clip(normalized, 320, 192, 49, 24)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(normalized), "-vf", "reverse",
+                    "-c:v", "libx264", str(reversed_clip)], check=True)
+    contract = {"union_control": record, "local_engine_route": {
+        "model_profile": union.PROFILES["depth"], "requested_capabilities": ["motion_control"]}}
+
+    def review(path):
+        metrics = video_candidate_metrics(path)
+        metrics["driving_motion_reference"] = union_reference.motion_review(path, metrics, contract)
+        return metrics
+
+    original = review(normalized)
+    assert union_reference.matches(original, contract, file_hash(normalized))
+    wrong = review(reversed_clip)
+    assert wrong["driving_motion_reference"]["direction_similarity"] < 0
+    assert not union_reference.matches(wrong, contract, file_hash(reversed_clip))
+    assert not union_reference.matches(original, contract, file_hash(reversed_clip))
+    driver.write_bytes(b"changed")
+    assert not union_reference.matches(original, contract, file_hash(normalized))

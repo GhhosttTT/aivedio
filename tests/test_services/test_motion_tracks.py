@@ -277,7 +277,8 @@ def test_later_track_blocks_sequence_and_early_failure_never_falls_back(files, m
     db.commit.assert_not_called()
 
 
-def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine", ["tracks", "pose", "depth", "canny"])
+def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path, monkeypatch, engine):
     import shutil
     from pathlib import Path
     from src.services import generation_review
@@ -308,21 +309,43 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
     spec_data = {"shot_role": "action", "duration_seconds": 2, "motion_tracks": [
         {"points": [{"x": 0.3, "y": 0.5, "t": 0}, {"x": 0.6, "y": 0.5, "t": 1}]},
     ]}
+    if engine != "tracks":
+        from tests.test_services.test_ltx_union import graph_for
+
+        path, sidecar, registry = files
+        graph = graph_for(engine)
+        path.write_text(json.dumps(graph))
+        manifest = discover_video_workflow_bindings(graph)["manifest"]
+        sidecar.write_text(json.dumps(manifest))
+        registry.write_text(json.dumps({"engines": [{
+            "id": engine, "workflow_path": path.name, "model_profile": manifest["model_profile"],
+            "capabilities": manifest["capabilities"],
+        }]}))
+        spec_data = {"shot_role": "action", "duration_seconds": 2, "union_control": engine,
+                     "motion_reference_video": str(media)}
     service = object.__new__(ComfyUIService)
     service._upload_reference_image = lambda p: "first.png"
+    service._upload_input_media = MagicMock(return_value="normalized.mp4")
     service.client = MagicMock()
     service.preflight = MagicMock()
     service.free_memory = MagicMock()
 
     def generate_clip(graph, output_path, kind, output, callback):
         assert output == "save" and kind == "video"
-        assert len(json.loads(graph["draw"]["inputs"]["tracks"])[0]) == 49
+        if engine == "tracks":
+            assert len(json.loads(graph["draw"]["inputs"]["tracks"])[0]) == 49
+        else:
+            assert graph["driver"]["inputs"]["file"] == "normalized.mp4"
+            assert graph["latent"]["inputs"]["length"] == 49
+            assert graph["guide_size"]["inputs"]["input"] == [engine, 0]
+            assert graph["noise"]["inputs"]["noise_seed"] == graph["second_noise"]["inputs"]["noise_seed"]
         return shutil.copyfile(media, output_path)
 
     service._run_submitted_job = generate_clip
     monkeypatch.setattr(validator, "ComfyUIService", lambda **kw: service)
     monkeypatch.setattr(validator, "preflight_video_workflow", lambda *a: {
-        "status": "ready_for_live_test", "motion_track_output": "save",
+        "status": "ready_for_live_test", "motion_track_output": "save" if engine == "tracks" else None,
+        "union_control": {"mode": engine} if engine != "tracks" else None,
     })
 
     def mock_review(self, path, scene, report_path, reference):
@@ -342,10 +365,18 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
     monkeypatch.setattr(generation_review.GenerationReviewService, "review_video", mock_review)
     root = tmp_path / "validation"
     result = validator.render_motion_sample(root, first, "她向右移动", spec_data)
-    assert result["status"] == "passed" and result["engine_id"] == "tracks"
+    assert result["status"] == "passed" and result["engine_id"] == engine
     reports = validator._quality_reports(root)
     coverage = validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)
     assert coverage["passed"], coverage
-    assert coverage["motion_track_samples"]["tracks"]["sha256"] == result["video_sha256"]
+    if engine == "tracks":
+        assert coverage["motion_track_samples"]["tracks"]["sha256"] == result["video_sha256"]
+    else:
+        evidence = coverage["union_samples"][engine]
+        assert evidence["sha256"] == result["video_sha256"]
+        assert evidence["union_control"]["source"] == str(media.resolve())
+        assert Path(evidence["union_control"]["path"]).name == Path(service._upload_input_media.call_args.args[0]).name
+        Path(evidence["union_control"]["path"]).write_bytes(b"replaced")
+        assert not validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)["passed"]
     with pytest.raises(FileExistsError):
         validator.render_motion_sample(root, first, "她向右移动", spec_data)

@@ -17,6 +17,7 @@ from src.config import settings
 from src.database.models import Project, Scene, Task as TaskModel, TaskStatus, ProjectStatus
 from src.services.script_generator import MIN_PRODUCTION_SCENES
 from src.services.motion_tracks import require_scene_opening, scene_tracks
+from src.services.ltx_union import independent_scene
 from src.services.production_readiness import ProductionReadinessService
 from src.services.production_workflow_profile import ProductionWorkflowProfileService
 from src.services.generation_review import write_report
@@ -175,8 +176,8 @@ class TaskOrchestrator:
         normalized_mode = str(request_mode or "").strip().lower()
         if generate_videos and (
             sequence_level_multi_shot or multi_shot or normalized_mode in {"multi_shot", "seedance_2_5", "2.5"}
-        ) and any(scene_tracks(scene) for scene in scenes):
-            raise ValueError("运动轨迹镜头不支持合并生成")
+        ) and any(independent_scene(scene) for scene in scenes):
+            raise ValueError("运动轨迹和参考视频控制镜头不支持合并生成")
         if multi_shot is True and normalized_mode in {"", "reference", "reference_to_video"}:
             effective_request_mode = "multi_shot"
         protected_frames = 0

@@ -84,6 +84,7 @@ class ShotSpecification(BaseModel):
     action_intensity: Intensity | None = None
     performance_intensity: int | None = Field(default=None, ge=1, le=5, strict=True)
     motion_reference_video: str = Field(default="", max_length=1000)
+    union_control: Literal["depth", "pose", "canny"] | None = None
     motion_tracks: list[MotionTrack] = Field(default_factory=list, max_length=8)
     performance_reference_audio: str = Field(default="", max_length=1000)
     continuity_constraints: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]] = Field(default_factory=list, max_length=30)
@@ -92,6 +93,13 @@ class ShotSpecification(BaseModel):
 
     @model_validator(mode="after")
     def compatible_motion_inputs(self):
+        if self.union_control:
+            if not self.motion_reference_video:
+                raise ValueError("Union Control requires an explicit motion_reference_video")
+            if (self.performance_reference_audio or self.motion_tracks
+                    or {"temporal_keyframes", "multi_character", "performance_control"} & set(self.required_engine_capabilities)
+                    or self.shot_role in {"dialogue_reaction", "emotion_reaction"}):
+                raise ValueError("Union Control requires a single action shot without other driving controls")
         if self.motion_tracks and (self.motion_reference_video or self.performance_reference_audio
                                    or "temporal_keyframes" in self.required_engine_capabilities):
             raise ValueError("Sparse motion tracks cannot be combined with driving media or temporal keyframes")
@@ -134,7 +142,9 @@ class ShotSpecification(BaseModel):
                 parts.append(f"{label}: {value}")
         if self.performance_intensity is not None:
             parts.append(f"Performance intensity: {self.performance_intensity}/5")
-        if self.motion_reference_video:
+        if self.union_control:
+            parts.append(f"Follow the timing and {self.union_control} structure of the approved driving video")
+        elif self.motion_reference_video:
             parts.append("Use the approved motion-driving video")
         if self.performance_reference_audio:
             parts.append("Use the approved performance-driving audio")

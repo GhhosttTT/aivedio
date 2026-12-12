@@ -55,7 +55,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
-from src.services import motion_tracks, motion_track_review
+from src.services import ltx_union, motion_tracks, motion_track_review, union_reference
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
@@ -356,6 +356,8 @@ def _video_request_contract(request: VideoGenerationRequest, *, request_mode: st
         "local_engine_route": dict(request.local_engine_route or {}),
         "engine_assets": engine_assets,
     }
+    if ltx_union.mode(shot_plan):
+        contract["union_control"] = shot_plan.get("union_reference")
     tracks = motion_tracks.plan_tracks(shot_plan)
     if tracks:
         frames = motion_tracks.track_frame_count(request.duration_seconds, request.fps, settings.GENERATION_VIDEO_MAX_FRAMES)
@@ -944,10 +946,14 @@ class _ComfyVideoGenerator:
             if self.shot_plan
             else max(1.0, num_frames / max(fps, 1))
         )
+        union_mode = ltx_union.mode(self.shot_plan.as_dict()) if self.shot_plan else ""
         tracked = self.shot_plan and motion_tracks.plan_tracks(self.shot_plan.as_dict())
+        if union_mode and not active_route:
+            raise GenerationProviderError("Union Control 需要已注册的匹配引擎")
         if tracked and (not active_route or active_route.get("model_profile") != motion_tracks.PROFILE):
             raise GenerationProviderError("运动轨迹需要已注册的 LTX-2.5 Motion Track 引擎")
-        duration_override = "" if tracked else self._provider_setting("DURATION_SECONDS", "")
+        independent = tracked or union_mode
+        duration_override = "" if independent else self._provider_setting("DURATION_SECONDS", "")
         has_duration_override = bool(str(duration_override).strip())
         try:
             if has_duration_override:
@@ -955,7 +961,7 @@ class _ComfyVideoGenerator:
         except (TypeError, ValueError):
             raise GenerationProviderError("DURATION_SECONDS must be a number between 1 and 30")
         request_mode = str(self._provider_setting("REQUEST_MODE", "reference_to_video")).strip().lower()
-        if tracked:
+        if independent:
             request_mode = "first_frame"
             fps = self.shot_plan.fps
         # A per-run value must override the provider default. This distinction
@@ -972,8 +978,8 @@ class _ComfyVideoGenerator:
         # silently ignore it just because the mode selector still says
         # ``reference``; normalize only reference-like modes and preserve the
         # meaning of edit/extend requests.
-        if tracked and multi_shot:
-            raise GenerationProviderError("运动轨迹镜头不支持合并生成")
+        if independent and multi_shot:
+            raise GenerationProviderError("运动轨迹和参考视频控制镜头不支持合并生成")
         if multi_shot and request_mode not in {"edit", "extend", "auto"}:
             request_mode = "multi_shot"
         if multi_shot and not has_duration_override:
@@ -1022,6 +1028,13 @@ class _ComfyVideoGenerator:
         )
         self.last_seed = seed
         shot_plan_payload = self.shot_plan.as_dict() if self.shot_plan else None
+        if union_mode:
+            guide = union_reference.prepare(
+                self.shot_plan.motion_reference_video, Path(output_path).parent, settings.GENERATION_WIDTH,
+                settings.GENERATION_HEIGHT, self.shot_plan.num_frames, fps, duration,
+            )
+            shot_plan_payload["union_reference"] = {**guide, "mode": union_mode}
+            conditioned_references["videos"] = [guide["path"]]
         spatial_contract = self.provider_options.get("SPATIAL_ASSET_PACK")
         if shot_plan_payload is not None and isinstance(spatial_contract, dict):
             shot_plan_payload = {
@@ -1242,7 +1255,7 @@ class _ComfyVideoGenerator:
                 if key.lower() == suffix.lower():
                     return value
         provider_name = getattr(getattr(self.provider, "name", None), "value", "")
-        if provider_name == "local_comfyui" and self.shot_plan and motion_tracks.plan_tracks(self.shot_plan.as_dict()):
+        if provider_name == "local_comfyui" and self.shot_plan and ltx_union.independent_shot(self.shot_plan.as_dict()):
             return {"REQUEST_MODE": "first_frame", "RETURN_LAST_FRAME": False}.get(suffix, default)
         if provider_name == "local_omni":
             if suffix == "NATIVE_AUDIO":
@@ -1359,7 +1372,7 @@ def _multimodal_references_for_scene(
     ignore the extra fields.
     """
     if provider_name == "local_omni" or (
-        provider_name == "local_comfyui" and motion_tracks.scene_tracks(scene)
+        provider_name == "local_comfyui" and ltx_union.independent_scene(scene)
     ):
         # The approved first frame is already passed as reference_image.
         return {"images": [], "videos": [], "audios": [], "continuity_image": None}
@@ -1466,6 +1479,14 @@ def _bind_local_engine_conditioning(
     }
     profile = str(route.get("model_profile") or "").strip().lower()
     requested = set(route.get("requested_capabilities") or [])
+
+    union_mode = ltx_union.mode(shot_plan.as_dict())
+    if union_mode or profile in ltx_union.PROFILES.values():
+        if profile != ltx_union.PROFILES.get(union_mode) or "motion_control" not in requested:
+            raise ValueError("Union Control 需要已注册的匹配引擎")
+        if not shot_plan.motion_reference_video or not Path(shot_plan.motion_reference_video).is_file():
+            raise ValueError("Union Control 需要明确指定可用的动作驱动视频")
+        return {"images": [], "videos": [shot_plan.motion_reference_video], "audios": [], "continuity_image": None}
 
     audio_reference = str(shot_plan.performance_reference_audio or "").strip()
     if audio_reference:
@@ -2291,6 +2312,20 @@ def _track_contract(metadata) -> dict:
 
 def _motion_track_error(review: dict) -> str | None:
     contract = _track_contract(review.get("provider_metadata"))
+    union_mode = ltx_union.mode(review.get("shot_plan"))
+    route = contract.get("local_engine_route") or {}
+    if union_mode or "union_control" in contract or (
+        isinstance(route, dict) and route.get("model_profile") in ltx_union.PROFILES.values()
+    ):
+        try:
+            digest = file_hash(Path(review["path"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            return "无法验证 Union Control 视频文件"
+        if (union_mode and route.get("model_profile") != ltx_union.PROFILES.get(union_mode)) or not (
+            union_reference.matches(review.get("technical_metrics") or {}, contract, digest)
+        ):
+            return "Union Control 缺少匹配的驱动视频，或成片动作时序和方向未通过校验"
+        return None
     signature = contract.get("motion_tracks")
     metrics = review.get("technical_metrics") or {}
     evidence = metrics.get("motion_track_adherence") if isinstance(metrics, dict) else None
@@ -2342,7 +2377,10 @@ def _attach_video_technical_metrics(candidate: dict) -> None:
         metrics["motion_track_adherence"] = motion_track_review.review_video(
             candidate["path"], tracks, _track_contract(candidate.get("provider_metadata")),
         )
-    if _driving_motion_expected(candidate) and "driving_motion_reference" not in metrics:
+    contract = _track_contract(candidate.get("provider_metadata"))
+    if "union_control" in contract:
+        metrics["driving_motion_reference"] = union_reference.motion_review(candidate["path"], metrics, contract)
+    elif _driving_motion_expected(candidate) and "driving_motion_reference" not in metrics:
         references = request.get("reference_videos")
         driving_video = references[0] if isinstance(references, list) and references else None
         if driving_video and Path(str(driving_video)).is_file():
@@ -2604,7 +2642,11 @@ def _review_final_video_after_postprocess(
         technical_metrics["motion_track_adherence"] = motion_track_review.review_video(
             video_path, tracks, _track_contract(provider_metadata),
         )
-    first_frame_only = bool(tracks) or (
+    contract = _track_contract(provider_metadata)
+    union_mode = ltx_union.mode(shot_plan_payload)
+    if union_mode or "union_control" in contract:
+        technical_metrics["driving_motion_reference"] = union_reference.motion_review(video_path, technical_metrics, contract)
+    first_frame_only = bool(tracks or union_mode) or (
         isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
     )
     end_frame_reference = None if first_frame_only else _scene_end_frame_path(project_id, scene.id)
@@ -2661,6 +2703,8 @@ def _review_final_video_after_postprocess(
         "provider_metadata": quality_report.get("selected_provider_metadata", {})
         if isinstance(quality_report.get("selected_provider_metadata"), dict) else {},
     }
+    if union_mode:
+        final_review["shot_plan"] = shot_plan_payload
     gate_scores = _video_gate_scores(review)
     if gate_scores:
         final_review["gate_scores"] = gate_scores
@@ -3518,6 +3562,11 @@ def _generate_quality_video_candidates(
                     "elapsed_seconds": round(time.monotonic() - started, 2),
                 }
                 metadata = generated_candidate["provider_metadata"]
+                submitted = _track_contract(metadata)
+                if (submitted.get("local_engine_route") or {}).get("model_profile") in {
+                    "wan_2_2_animate", "hunyuan_custom", *ltx_union.PROFILES.values(),
+                } and isinstance(metadata.get("reference_videos"), list):
+                    generated_candidate["request"]["reference_videos"] = list(metadata["reference_videos"])
                 if metadata.get("provider_name") == "local_omni":
                     generated_candidate["request"].update(
                         num_frames=metadata["requested_num_frames"],
@@ -3753,9 +3802,9 @@ def generate_video_task(
                 )
             num_frames = max(kwargs.get("num_frames", settings.SVD_NUM_FRAMES), shot_plan.num_frames)
             fps = kwargs.get("fps", shot_plan.fps)
-            if motion_tracks.plan_tracks(shot_plan.as_dict()):
+            if ltx_union.independent_shot(shot_plan.as_dict()):
                 if fps != shot_plan.fps or kwargs.get("num_frames", shot_plan.num_frames) != shot_plan.num_frames:
-                    raise ValueError("运动轨迹镜头的帧数和帧率必须与镜头计划一致")
+                    raise ValueError("运动控制镜头的帧数和帧率必须与镜头计划一致")
                 num_frames = shot_plan.num_frames
             motion_bucket_id = kwargs.get("motion_bucket_id", shot_plan.motion_bucket_id)
             noise_aug_strength = kwargs.get("noise_aug_strength", shot_plan.noise_aug_strength)
@@ -3794,8 +3843,8 @@ def generate_video_task(
                     available_vram_gb=float(settings.LOCAL_VIDEO_VRAM_BUDGET_GB),
                 )
                 local_route = local_routes[0] if local_routes else None
-                if motion_tracks.plan_tracks(route_plan) and not local_route:
-                    raise ValueError("运动轨迹镜头需要配置 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH")
+                if ltx_union.independent_shot(route_plan) and not local_route:
+                    raise ValueError("运动控制镜头需要配置 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH")
             local_conditioning_frames_enabled = bool(
                 not local_routes
                 or any(route.capabilities.get("temporal_keyframes") for route in local_routes)
@@ -3966,8 +4015,8 @@ def generate_video_task(
                 sequence_scenes = db.query(Scene).filter(
                     Scene.project_id == project_id,
                 ).order_by(Scene.scene_number).all()
-                if any(motion_tracks.scene_tracks(item) for item in sequence_scenes):
-                    raise ValueError("运动轨迹镜头不支持合并生成")
+                if any(ltx_union.independent_scene(item) for item in sequence_scenes):
+                    raise ValueError("运动轨迹和参考视频控制镜头不支持合并生成")
                 multimodal_refs = _multimodal_references_for_sequence(
                     sequence_scenes, project_id, db, provider_name, option("MODEL"),
                 )
@@ -4067,7 +4116,7 @@ def generate_video_task(
                 quality_report["provider_metadata_path"] = provider_metadata_path
             logger.info("Video candidate selection completed: scene_id={}, report={}", scene_id, quality_report)
         except Exception as exc:
-            if motion_tracks.scene_tracks(scene) or not _draft_fallback_allowed(exc, locals().get("video_generator")):
+            if ltx_union.independent_scene(scene) or not _draft_fallback_allowed(exc, locals().get("video_generator")):
                 raise
             duration = get_draft_media_service().estimate_dialogue_duration(scene.dialogue or "")
             logger.warning(
@@ -4120,8 +4169,8 @@ def generate_sequence_video_task(
         ).order_by(Scene.scene_number).all()
         if len(scenes) != len(scene_ids):
             raise ValueError("One or more sequence scenes are missing")
-        if any(motion_tracks.scene_tracks(scene) for scene in scenes):
-            raise ValueError("运动轨迹镜头不支持合并生成")
+        if any(ltx_union.independent_scene(scene) for scene in scenes):
+            raise ValueError("运动轨迹和参考视频控制镜头不支持合并生成")
         if any(not scene.image_path or not Path(scene.image_path).is_file() for scene in scenes):
             raise ValueError("Every sequence scene needs a generated keyframe")
         previous_video_paths = {scene.id: scene.video_path for scene in scenes}

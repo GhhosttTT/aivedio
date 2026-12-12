@@ -20,7 +20,7 @@ import httpx
 
 from src.utils.logger import logger
 from src.config import settings
-from src.services import motion_tracks
+from src.services import ltx_union, motion_tracks, union_reference
 from src.services.workflow_manager import WorkflowManager
 from src.models.workflow_config import WorkflowType
 from src.services.image_workflow_graph import ImageWorkflowGraph, ImageWorkflowGraphError, stage_seed
@@ -1145,6 +1145,32 @@ class ComfyUIService:
         route = local_engine_route if isinstance(local_engine_route, dict) else {}
         route_profile = str(route.get("model_profile") or "").strip().lower()
         route_requirements = set(route.get("requested_capabilities") or [])
+        union_mode = ltx_union.mode(plan)
+        if union_mode or route_profile in ltx_union.PROFILES.values() or ltx_union.has_graph(workflow):
+            if not union_mode or route_profile != ltx_union.PROFILES.get(union_mode):
+                raise ComfyUIError("Union Control 控制模式与已注册的引擎不匹配")
+            record = plan.get("union_reference") or {}
+            if (normalized_keyframes or end_image or reference_audios or continuity_reference_image
+                    or reference_videos != [record.get("path")] or record.get("mode") != union_mode
+                    or not union_reference.current(record)
+                    or not plan.get("motion_reference_video")
+                    or Path(plan["motion_reference_video"]).resolve() != Path(record["source"])):
+                raise ComfyUIError("Union Control 只接受本镜头的首帧和已校验的参考视频")
+            try:
+                motion_tracks.require_track_canvas(width, height)
+                num_frames = motion_tracks.track_frame_count(duration_seconds, fps, settings.GENERATION_VIDEO_MAX_FRAMES)
+                union_reference.verify_clip(record["path"], width, height, num_frames, fps)
+                active = ltx_union.inspect_graph(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(),
+                                                 expected_mode=union_mode)
+                binding = (binding_manifest.get("bindings") or {}).get("driving_video")
+                if isinstance(binding, dict):
+                    binding = [binding]
+                if (workflow[active["loader"]]["inputs"].get("file") != "{driving_video}"
+                        and not any(str(t.get("node_id")) == active["loader"] and t.get("input") == "file"
+                                    for t in binding or [])):
+                    raise ValueError("Bind driving_video to the connected LoadVideo.file")
+            except ValueError as exc:
+                raise ComfyUIError(str(exc)) from exc
         tracks = motion_tracks.plan_tracks(plan)
         payload = ""
         if tracks or route_profile == motion_tracks.PROFILE or motion_tracks.has_track_graph(workflow):
@@ -1301,8 +1327,16 @@ class ComfyUIService:
         if tracks:
             try:
                 output_node = motion_tracks.verify_resolved_tracks(
-                    workflow, payload, width, height, num_frames, fps, output_node or "", opening=uploaded_reference,
+                    workflow, payload, width, height, num_frames, fps, output_node or "", opening=uploaded_reference, controls=replacements,
                 )
+            except ValueError as exc:
+                raise ComfyUIError(str(exc)) from exc
+        if union_mode:
+            try:
+                output_node = ltx_union.verify(
+                    workflow, output_node or "", width, height, num_frames, fps, opening=uploaded_reference,
+                    driving=uploaded_reference_videos[0], expected_mode=union_mode, controls=replacements,
+                )["output"]
             except ValueError as exc:
                 raise ComfyUIError(str(exc)) from exc
         if output_node and output_node not in workflow:
