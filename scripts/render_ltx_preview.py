@@ -193,18 +193,15 @@ def render(source, prompt, destination, config, model_dir, device, *, scene=None
     return report
 
 
-def read_image(path: Path) -> bytes:
-    with path.open("rb") as stream:
-        source = stream.read(32 * 1024**2 + 1)
-    if len(source) > 32 * 1024**2:
-        raise ValueError("Keyframe exceeds 32 MiB")
-    return source
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--first-frame", type=Path, required=True)
-    parser.add_argument("--prompt", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--first-frame", type=Path)
+    source.add_argument("--project-id", type=int)
+    parser.add_argument("--scene-id", type=int, help="Database scene ID within the project")
+    parser.add_argument(
+        "--prompt", help="Required for files, optional override for reviewed scenes"
+    )
     parser.add_argument(
         "--output-dir", type=Path, required=True, help="A new directory outside storage/projects"
     )
@@ -215,15 +212,28 @@ def main(argv=None):
     parser.add_argument("--frames", type=int, choices=(25, 49, 73), default=49)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+    if (args.project_id is None) != (args.scene_id is None):
+        parser.error("Pass --project-id and --scene-id together")
+    if args.first_frame is not None and not args.prompt:
+        parser.error("--first-frame requires --prompt")
+    from src.services.ltx_preview_scene import project_inputs, read_image
+
     try:
         config = PreviewSettings(args.width, args.height, args.frames, args.seed)
+        if args.first_frame is not None:
+            data, prompt, scene = read_image(args.first_frame), args.prompt, None
+        else:
+            data, direction, scene = project_inputs(args.project_id, args.scene_id)
+            prompt = args.prompt if args.prompt is not None else direction
+            scene["prompt_override"] = args.prompt is not None
         report = render(
-            read_image(args.first_frame),
-            args.prompt,
+            data,
+            prompt,
             args.output_dir,
             config,
             args.model_dir,
             args.device,
+            scene=scene,
         )
     except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

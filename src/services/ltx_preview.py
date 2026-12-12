@@ -85,7 +85,10 @@ def _encode_text(root: Path, prompt: str):
     import torch
     from transformers import T5Config, T5EncoderModel, T5Tokenizer
 
-    tokenizer = T5Tokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
+    # Match the Diffusers LTX conditioning window. T5 uses relative positions.
+    tokenizer = T5Tokenizer.from_pretrained(
+        root / "tokenizer", local_files_only=True, model_max_length=256
+    )
     tokens = tokenizer(prompt, return_tensors="pt")
     if tokens.input_ids.shape[1] > 256:
         raise ValueError("Shorten the prompt to at most 256 T5 tokens")

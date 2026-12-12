@@ -40,3 +40,16 @@ python3 -m scripts.render_ltx_preview --first-frame frame.png \
 - 逐层展开 FP8 文本编码器，分阶段加载图像编码器、视频模型和解码器。按 [Lightricks 的蒸馏配置](https://github.com/Lightricks/LTX-Video/blob/main/configs/ltxv-2b-0.9.6-distilled.yaml) 采用 8 步随机采样和解码参数。固定种子方便复测，不保证跨设备逐像素相同。
 - 输出目录必须是新目录，并位于项目的 `storage/projects` 之外。得到 `keyframe.png`、`preview.mp4`、`preview.json`。报告包含提示词、输入与输出哈希、模型哈希、推理设置、全帧技术指标和首帧对比。分享报告前请检查提示词和场景信息。
 - 黑屏、零运动、帧数错误或无法读取全部帧会导致生成失败。首帧评分仅衡量颜色分布和像素差异。试片没有音频、口型驱动或正式审核记录，不能据此判断角色一致性或成片达标。
+
+## 从已有分镜读取试片输入
+
+在项目后端使用的同一工作目录和环境中执行。以下示例选择项目 12 中数据库 ID 为 9 的分镜。请把两处 ID 换成目标记录的实际值。
+
+```bash
+python3 -m scripts.render_ltx_preview --project-id 12 --scene-id 9 \
+  --output-dir storage/ltx-previews/12/9/take-01
+```
+
+命令查询项目和分镜的组合，读取 `Scene.image_path` 及对应的 `.quality.json`。两者都需在本项目目录内，图片审核状态须为 `passed`，哈希须与本次读取的图片字节一致。校验后即使用内存中的该份图片，推理前释放数据库连接。不会写回正式路径或生成正式审核报告。图片技术审核与人工批准是独立环节。
+
+默认使用分镜的图像描述和导演规划中的景别、运镜、表演提示。可以用 `--prompt` 覆盖试片描述。试片只演示指定帧数的动作，不做对白同步。若镜头明确要求参考视频、参考音频、轨迹、Union Control 或其他引擎能力，命令会拒绝执行。此时请使用项目的正式工作流。

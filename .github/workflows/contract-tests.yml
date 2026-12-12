@@ -46,6 +46,7 @@ jobs:
             tests/test_startup_service.py \
             tests/test_scripts/test_shell_scripts.py \
             tests/test_utils/test_storage_cleanup.py \
+            tests/test_services/test_ltx_preview_scene.py \
             tests/test_scripts/test_setup_ltx_preview.py \
             tests/test_scripts/test_script_help.py \
             tests/test_docs/test_markdown_links.py \
