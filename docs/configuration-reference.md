@@ -7,7 +7,7 @@
 
 另有少量由脚本或适配器直接读取、不属于 `Settings` 的变量（如 `DEFAULT_ADMIN_*`、`ENCRYPTION_KEY`），见 `.env.example`。
 
-共 309 项，按变量前缀分组。
+共 315 项，按变量前缀分组。
 
 ## 目录
 
@@ -54,7 +54,7 @@
 - [JWT](#jwt)（4 项）
 - [KLING](#kling)（2 项）
 - [LLM](#llm)（4 项）
-- [LOCAL](#local)（10 项）
+- [LOCAL](#local)（16 项）
 - [LOCALIZATION](#localization)（3 项）
 - [LOG](#log)（2 项）
 - [MAX](#max)（1 项）
@@ -516,6 +516,12 @@
 | `LOCAL_IMAGE_EDIT_ALLOW_CPU_OFFLOAD` | `bool` | `True` |
 | `LOCAL_IMAGE_EDIT_VRAM_BUDGET_GB` | `float` | `12.0` |
 | `LOCAL_MOTION_REFERENCE_LIBRARY_PATH` | `str` | `""` |
+| `LOCAL_OMNI_API_KEY` | `str` | 通过环境变量设置，勿提交 |
+| `LOCAL_OMNI_ENDPOINT` | `str` | `""` |
+| `LOCAL_OMNI_MAX_POLLS` | `int` | `900` |
+| `LOCAL_OMNI_NATIVE_AUDIO` | `bool` | `True` |
+| `LOCAL_OMNI_POLL_INTERVAL_SECONDS` | `float` | `2.0` |
+| `LOCAL_OMNI_TIMEOUT_SECONDS` | `int` | `1800` |
 | `LOCAL_REVIEW_BACKEND` | `str` | `llama_cpp` |
 | `LOCAL_REVIEW_BASE_URL` | `str` | `http://127.0.0.1:8080/v1` |
 | `LOCAL_REVIEW_MODEL` | `str` | `local-vlm` |

@@ -40,6 +40,10 @@ pip install -e ".[metrics]"  # GPUtil GPU 指标
 - **API 文档**: http://localhost:8000/docs
 - **ComfyUI**: http://localhost:8188
 
+### 自托管 LTX-2.5 视频
+
+工作台的「视频引擎」可按项目本次制作选择 **vLLM-Omni / LTX-2.5**。它使用已审核的分镜首帧生成 24 fps MP4，可保留模型原声。默认引擎仍是本地 ComfyUI。使用前请按[部署和验证说明](docs/local-omni.md)配置独立 GPU 服务，先验证一个短镜头。
+
 ### Seedance 生产视频
 
 项目支持把本地 SVD/ComfyUI 替换为 Seedance-compatible 视频网关。先复制配置并填写真实网关信息：

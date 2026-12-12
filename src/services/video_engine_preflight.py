@@ -8,6 +8,7 @@ import ipaddress
 import os
 import shutil
 import hashlib
+import httpx
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -31,6 +32,7 @@ from src.services.video_workflow_binding import (
     validate_video_workflow_bindings,
 )
 from src.services.generation_provider import (
+    GenerationProviderError,
     _seedance_model,
     _seedance_model_is_10,
     _seedance_model_is_25,
@@ -39,6 +41,9 @@ from src.services.generation_provider import (
     _seedance_model_supports_reference_audio,
     _seedance_duration_bounds,
     _seedance_supported_resolutions,
+)
+from src.services.local_omni_provider import (
+    LTX_MODEL, SHORT_EDGES, LocalOmniProvider, check_omni_options,
 )
 
 
@@ -796,6 +801,9 @@ def preflight_end_frame_workflow(provider: str | None = None) -> dict:
         "checks": {},
         "action_items": [],
     }
+    if provider_name == "local_omni":
+        report.update(enabled=False, message="LTX-2.5 uses only the approved first frame.")
+        return report
     if not enabled or provider_name == "local_comfyui":
         report["message"] = "End-frame generation is disabled or the run uses the local video path."
         return report
@@ -1123,7 +1131,6 @@ def preflight_production_video_engine(
     output_format_override: str | None = None,
     duration_override: float | None = None,
 ) -> dict:
-    workflow_report = preflight_video_workflow(base_url, workflow_path)
     if any(
         value is not None and value != ""
         for value in (
@@ -1148,6 +1155,11 @@ def preflight_production_video_engine(
         provider_report = preflight_video_provider(**provider_kwargs)
     else:
         provider_report = preflight_video_provider()
+    workflow_report = (
+        {"status": "skipped", "message": "LTX-2.5 uses the vLLM-Omni server."}
+        if provider_report.get("provider") == "local_omni" or provider_report.get("unsupported_hybrid")
+        else preflight_video_workflow(base_url, workflow_path)
+    )
     report = {
         "status": "production_not_ready",
         "engine": "director_pipeline",
@@ -1274,6 +1286,41 @@ def preflight_video_provider(
     provider = str(provider_override or os.getenv("GENERATION_PROVIDER") or settings.GENERATION_PROVIDER).strip().lower()
     if provider == "hybrid":
         provider = os.getenv("GENERATION_PRIMARY_PROVIDER") or settings.GENERATION_PRIMARY_PROVIDER
+        if provider == "local_omni":
+            return {
+                "provider": "hybrid", "status": "blocked", "checks": {}, "unsupported_hybrid": True,
+                "action_items": ["Choose local_omni directly. Hybrid fallback is unsupported for LTX-2.5."],
+            }
+    if provider == "local_omni":
+        report = {
+            "provider": provider,
+            "status": "blocked",
+            "checks": {"model_served": False},
+            "configuration": {
+                "api_format": "vllm_omni", "model": LTX_MODEL,
+                "resolution": resolution_override or "480p", "output_format": "mp4",
+                "request_mode": request_mode_override or "first_frame",
+            },
+            "capabilities": {
+                "first_frame": True, "first_last_frame": False, "native_audio": True,
+                "multi_shot": False, "supports_draft": False, "output_artifact_validation": True,
+                "supported_resolutions": list(SHORT_EDGES), "reference_audio_supported": False,
+            },
+            "action_items": [],
+        }
+        try:
+            check_omni_options(model=model_override, mode=request_mode_override,
+                               resolution=resolution_override, output_format=output_format_override,
+                               duration=duration_override)
+            LocalOmniProvider().check_model()
+        except GenerationProviderError as exc:
+            report["action_items"].append(str(exc))
+        except (httpx.HTTPError, ValueError):
+            report["action_items"].append("Check LOCAL_OMNI_ENDPOINT, credentials and /v1/models.")
+        else:
+            report["checks"]["model_served"] = True
+            report["status"] = "configured"
+        return report
     prefix_by_provider = {
         "jimeng_api": "JIMENG",
         "kling_api": "KLING",

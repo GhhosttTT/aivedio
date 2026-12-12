@@ -55,6 +55,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoShotPlan, get_video_director_service
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
+from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
 from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
 from src.services.continuity_asset_pack import ContinuityAssetPackService
@@ -112,6 +113,8 @@ def _sequence_level_multi_shot_enabled(provider_name: str, kwargs: dict | None =
     an end-frame asset or load only one scene's references while the provider
     is actually receiving a sequence-level multi-shot request.
     """
+    if provider_name == "local_omni":
+        return False
     options = kwargs or {}
     explicit_sequence = options.get("sequence_level_multi_shot")
     if explicit_sequence is None:
@@ -359,6 +362,10 @@ def _video_request_contract(request: VideoGenerationRequest, *, request_mode: st
 
 def _native_audio_enabled(provider_name: str, override=None) -> bool:
     """Resolve per-run native audio without dropping it during postprocess."""
+    if provider_name == "local_omni":
+        return _setting_enabled(override if override is not None else os.getenv(
+            "LOCAL_OMNI_NATIVE_AUDIO", settings.LOCAL_OMNI_NATIVE_AUDIO
+        ))
     if provider_name not in {"seedance_api", "http_video_api"}:
         return False
     if override is not None:
@@ -617,6 +624,12 @@ def _normalization_duration_for_provider(
     source_path: str | Path | None = None,
 ) -> float:
     """Preserve provider-selected long-form duration for multi-shot/extend jobs."""
+    if provider_name == "local_omni" and isinstance(quality_report, dict):
+        metadata = quality_report.get("selected_provider_metadata")
+        if isinstance(metadata, dict):
+            seconds = metadata.get("requested_duration_seconds")
+            if isinstance(seconds, (int, float)) and 1 <= seconds <= 30:
+                return float(seconds)
     requested_mode = str(request_mode or "").strip().lower()
     long_form = bool(multi_shot) or requested_mode in {"multi_shot", "seedance_2_5", "2.5", "extend"}
     if provider_name == "seedance_api" and long_form and source_path:
@@ -1137,9 +1150,12 @@ class _ComfyVideoGenerator:
             repair_action=getattr(self, "repair_action", None),
             quality_pipeline=pipeline.as_dict(),
             local_task_id=self.provider_options.get("LOCAL_TASK_ID"),
+            resume_from_task_id=self.provider_options.get("RESUME_FROM_TASK_ID"),
             progress_callback=self.provider_options.get("PROGRESS_CALLBACK"),
             cancellation_check=self.provider_options.get("CANCELLATION_CHECK"),
         )
+        if getattr(getattr(self.provider, "name", None), "value", None) == "local_omni":
+            request = prepare_omni_shot(request)
         result = self.provider.generate_video(request)
         self.last_result_metadata = dict(result.metadata or {})
         request_contract = _video_request_contract(
@@ -1213,6 +1229,10 @@ class _ComfyVideoGenerator:
                 if key.lower() == suffix.lower():
                     return value
         provider_name = getattr(getattr(self.provider, "name", None), "value", "")
+        if provider_name == "local_omni":
+            if suffix == "NATIVE_AUDIO":
+                return _native_audio_enabled(provider_name)
+            return {"REQUEST_MODE": "first_frame", "RETURN_LAST_FRAME": False}.get(suffix, default)
         prefix = "SEEDANCE" if provider_name == "seedance_api" else "HTTP_VIDEO"
         environment_name = f"{prefix}_{suffix}"
         if environment_name in os.environ:
@@ -1323,6 +1343,9 @@ def _multimodal_references_for_scene(
     as a motion/continuity reference when available; local providers simply
     ignore the extra fields.
     """
+    if provider_name == "local_omni":
+        # The approved first frame is already passed as reference_image.
+        return {"images": [], "videos": [], "audios": [], "continuity_image": None}
     scene_payload = _scene_review_payload(scene, project_id, db)
     supports_multimodal = (
         provider_name != "seedance_api"
@@ -2532,12 +2555,15 @@ def _review_final_video_after_postprocess(
     technical_metrics["start_frame_reference"] = video_start_frame_reference_metrics(
         video_path, scene.image_path,
     )
+    provider_metadata = quality_report.get("selected_provider_metadata")
     end_frame_reference = _scene_end_frame_path(project_id, scene.id)
-    if Path(end_frame_reference).is_file():
+    first_frame_only = (
+        isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
+    )
+    if not first_frame_only and Path(end_frame_reference).is_file():
         technical_metrics["end_frame_reference"] = video_end_frame_reference_metrics(
             video_path, end_frame_reference,
         )
-    provider_metadata = quality_report.get("selected_provider_metadata")
     request_contract = provider_metadata.get("request_contract") if isinstance(provider_metadata, dict) else None
     keyframes = request_contract.get("keyframes") if isinstance(request_contract, dict) else None
     if isinstance(keyframes, list):
@@ -3340,9 +3366,17 @@ def _generate_quality_video_candidates(
                         motion_bucket_id=motion,
                         noise_aug_strength=noise,
                     )
-                except ComfyUIWaitTimeout:
+                except (ComfyUIWaitTimeout, GenerationCancelledError):
                     raise
                 except (ComfyUIError, GenerationProviderError, SVDError, OSError) as exc:
+                    provider = getattr(svd_service, "provider", None)
+                    if (
+                        getattr(getattr(provider, "name", None), "value", None) == "local_omni"
+                        and not isinstance(exc, OmniArtifactError)
+                    ):
+                        # Resume the same candidate after a transport failure. Moving
+                        # to another output path would submit a duplicate GPU job.
+                        raise
                     attempted_route = getattr(svd_service, "last_local_engine_route", None)
                     candidates.append({
                         "index": index, "pass": pass_index, "path": candidate_path,
@@ -3401,6 +3435,12 @@ def _generate_quality_video_candidates(
                     "repair_action": current_repair_action,
                     "elapsed_seconds": round(time.monotonic() - started, 2),
                 }
+                metadata = generated_candidate["provider_metadata"]
+                if metadata.get("provider_name") == "local_omni":
+                    generated_candidate["request"].update(
+                        num_frames=metadata["requested_num_frames"],
+                        fps=metadata["request_contract"]["fps"],
+                    )
                 candidate_metrics = video_candidate_metrics(generated_path)
                 duplicate_of = None
                 duplicate_distance = None
@@ -3711,6 +3751,7 @@ def generate_video_task(
                     temporal_reference = middle_path
             if (
                 settings.GENERATION_VIDEO_END_FRAME_ENABLED
+                and provider_name != "local_omni"
                 and _uses_configured_video_provider(provider_name)
                 and not sequence_level_requested
                 and (provider_name != "local_comfyui" or local_conditioning_frames_enabled)
@@ -3740,10 +3781,11 @@ def generate_video_task(
                     "WATERMARK": option("WATERMARK"),
                     "MODEL": option("MODEL"),
                     "LOCAL_TASK_ID": task_id,
-                "DURATION_SECONDS": option("DURATION_SECONDS"),
-                "SEQUENCE_TIMELINE": option("SEQUENCE_TIMELINE"),
-                "SPATIAL_ASSET_PACK": spatial_contract,
-                "CONTINUITY_ASSET_PACK": continuity_contract,
+                    "RESUME_FROM_TASK_ID": option("RESUME_FROM_TASK_ID"),
+                    "DURATION_SECONDS": option("DURATION_SECONDS"),
+                    "SEQUENCE_TIMELINE": option("SEQUENCE_TIMELINE"),
+                    "SPATIAL_ASSET_PACK": spatial_contract,
+                    "CONTINUITY_ASSET_PACK": continuity_contract,
                 }.items() if value is not None
             }
             if local_route is not None:
@@ -3888,7 +3930,7 @@ def generate_video_task(
                     kwargs.get("native_audio"),
                     multimodal_refs,
                 ),
-                preserve_provider_quality=provider_name == "seedance_api",
+                preserve_provider_quality=provider_name in {"seedance_api", "local_omni"},
             )
             quality_report = _review_final_video_after_postprocess(
                 normalized,

@@ -311,6 +311,12 @@ class Settings(BaseSettings):
     # Hard routing budget for the ComfyUI worker. Engines that declare a
     # higher minimum in the registry are excluded before a GPU job starts.
     LOCAL_VIDEO_VRAM_BUDGET_GB: float = 12.0
+    LOCAL_OMNI_ENDPOINT: str = ""
+    LOCAL_OMNI_API_KEY: str = ""
+    LOCAL_OMNI_NATIVE_AUDIO: bool = True
+    LOCAL_OMNI_TIMEOUT_SECONDS: int = 1800
+    LOCAL_OMNI_POLL_INTERVAL_SECONDS: float = 2.0
+    LOCAL_OMNI_MAX_POLLS: int = 900
     JIMENG_ENDPOINT: str = ""
     JIMENG_API_KEY: str = ""
     KLING_ENDPOINT: str = ""

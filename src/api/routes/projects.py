@@ -239,6 +239,18 @@ def _normalized_production_options(options: ProductionOptions) -> dict:
         else str(os.getenv("GENERATION_PROVIDER") or getattr(settings, "GENERATION_PROVIDER", "") or "").strip().lower()
     )
     configured_model = _seedance_model(model=options.model).strip().lower()
+    if configured_provider == "local_omni":
+        from src.services.local_omni_provider import check_omni_options
+        from src.services.generation_provider import GenerationProviderError
+
+        try:
+            check_omni_options(model=options.model, mode=request_mode, resolution=resolution,
+                               output_format=output_format, duration=options.duration_seconds)
+        except GenerationProviderError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if any((options.multi_shot, options.sequence_level_multi_shot, options.draft,
+                options.draft_task_id, options.camera_fixed, options.watermark, options.return_last_frame)):
+            raise HTTPException(status_code=422, detail="local_omni supports single first-frame shots only")
     configured_endpoint = str(
         os.getenv("SEEDANCE_ENDPOINT")
         or getattr(settings, "SEEDANCE_ENDPOINT", "")

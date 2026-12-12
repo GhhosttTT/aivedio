@@ -254,6 +254,7 @@ class GenerationCancelledError(GenerationProviderError):
 
 class GenerationProviderName(str, Enum):
     LOCAL_COMFYUI = "local_comfyui"
+    LOCAL_OMNI = "local_omni"
     JIMENG_API = "jimeng_api"
     KLING_API = "kling_api"
     HAILUO_API = "hailuo_api"
@@ -330,6 +331,7 @@ class VideoGenerationRequest:
     repair_action: Optional[str] = None
     quality_pipeline: Optional[dict] = None
     local_task_id: Optional[int | str] = None
+    resume_from_task_id: Optional[int | str] = None
     progress_callback: Optional[Callable[[int, str], None]] = None
     cancellation_check: Optional[Callable[[], bool]] = None
 
@@ -983,7 +985,7 @@ class ApiVideoProvider:
             if require_audio and not has_audio:
                 raise ValueError("audio was requested but ffprobe found no audio stream")
             if self.name == GenerationProviderName.SEEDANCE_API:
-                self._validate_native_ark_temporal_quality(output_path, require_audio=require_audio)
+                self._validate_native_temporal_quality(output_path, require_audio=require_audio)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             try:
                 Path(output_path).unlink(missing_ok=True)
@@ -1040,10 +1042,10 @@ class ApiVideoProvider:
                 f"resolution drift: requested {resolution}, got {width}x{height}"
             )
 
-    def _validate_native_ark_temporal_quality(
+    def _validate_native_temporal_quality(
         self, output_path: str, *, require_audio: bool = False,
     ) -> None:
-        """Reject technically playable Ark output with obvious temporal failures."""
+        """Reject technically playable native output with obvious temporal failures."""
         metrics = video_candidate_metrics(output_path)
         if metrics.get("status") != "available":
             self.last_result_metadata["temporal_quality_status"] = "unavailable"
@@ -2711,6 +2713,10 @@ def get_generation_provider(provider_name: Optional[str] = None) -> GenerationPr
 
     if name == GenerationProviderName.LOCAL_COMFYUI:
         return LocalComfyUIProvider()
+    if name == GenerationProviderName.LOCAL_OMNI:
+        from src.services.local_omni_provider import LocalOmniProvider
+
+        return LocalOmniProvider()
     if name == GenerationProviderName.JIMENG_API:
         return JimengApiProvider()
     if name == GenerationProviderName.KLING_API:
@@ -2723,6 +2729,8 @@ def get_generation_provider(provider_name: Optional[str] = None) -> GenerationPr
         return SeedanceApiProvider()
     if name == GenerationProviderName.HYBRID:
         primary_name = _provider_setting("GENERATION_PRIMARY_PROVIDER", GenerationProviderName.JIMENG_API.value)
+        if primary_name == GenerationProviderName.LOCAL_OMNI.value:
+            raise GenerationProviderError("Use local_omni directly without hybrid fallback")
         return HybridGenerationProvider(
             primary=get_generation_provider(primary_name),
             fallback=LocalComfyUIProvider(),

@@ -768,6 +768,33 @@ class TestRetryFailedTask:
     @patch('src.services.task_orchestrator.load_production_video_options')
     @patch('src.services.task_orchestrator.load_pending_video_options')
     @patch('src.services.task_orchestrator.TaskOrchestrator.create_production_task', autospec=True)
+    def test_omni_retry_keeps_first_frames_and_resumes_original_candidates(
+        self, mock_create, mock_pending, mock_saved, orchestrator, sample_project, sample_scenes
+    ):
+        task = TaskModel(
+            project_id=sample_project.id,
+            status=TaskStatus.FAILED,
+            celery_task_id="pending-omni-task-id",
+            retry_count=0,
+            total_steps=10,
+        )
+        orchestrator.db.add(task)
+        orchestrator.db.commit()
+        mock_pending.return_value = {"provider": "local_omni", "request_mode": "first_frame"}
+        mock_saved.return_value = {"duration_seconds": 2, "native_audio": False}
+        mock_create.return_value = "resumed-omni"
+        assert orchestrator.retry_failed_task(task.celery_task_id) == "resumed-omni"
+        kwargs = mock_create.call_args.kwargs
+        assert kwargs["resume_from_task_id"] == task.id
+        assert kwargs["generate_images"] is False
+        assert kwargs["generate_audios"] is False
+        assert kwargs["generate_videos"] and kwargs["generate_subtitles"]
+        assert kwargs["duration_seconds"] == 2
+        assert kwargs["native_audio"] is False
+
+    @patch('src.services.task_orchestrator.load_production_video_options')
+    @patch('src.services.task_orchestrator.load_pending_video_options')
+    @patch('src.services.task_orchestrator.TaskOrchestrator.create_production_task', autospec=True)
     def test_pending_resume_preserves_composition_options_from_exact_task_snapshot(
         self, mock_create, mock_pending, mock_saved, orchestrator, sample_project, sample_scenes
     ):

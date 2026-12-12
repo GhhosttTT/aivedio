@@ -118,6 +118,7 @@ class TaskOrchestrator:
         watermark: Optional[bool] = None,
         duration_seconds: Optional[float] = None,
         sequence_output_path: Optional[str] = None,
+        resume_from_task_id: Optional[int] = None,
     ) -> str:
         """
         创建生产任务链
@@ -325,6 +326,7 @@ class TaskOrchestrator:
             return_last_frame=return_last_frame, camera_fixed=camera_fixed,
             watermark=watermark, duration_seconds=duration_seconds,
             sequence_output_path=sequence_output_path,
+            resume_from_task_id=resume_from_task_id,
             bgm_volume=bgm_volume,
         )
         result = task_chain.freeze()
@@ -638,6 +640,7 @@ class TaskOrchestrator:
         duration_seconds: Optional[float] = None,
         sequence_output_path: Optional[str] = None,
         bgm_volume: float = 0.3,
+        resume_from_task_id: Optional[int] = None,
     ) -> chain:
         """
         构建任务链
@@ -682,6 +685,7 @@ class TaskOrchestrator:
                 "WATERMARK": watermark,
                 "DURATION_SECONDS": duration_seconds,
                 "SEQUENCE_OUTPUT_PATH": sequence_output_path,
+                "RESUME_FROM_TASK_ID": resume_from_task_id,
             }.items() if value is not None
         }
         
@@ -960,9 +964,11 @@ class TaskOrchestrator:
                 retry_options.update({
                     "generate_images": False,
                     "generate_audios": False,
-                    "generate_subtitles": False,
+                    "generate_subtitles": pending_options.get("provider") == "local_omni",
                     "generate_videos": True,
                 })
+                if pending_options.get("provider") == "local_omni":
+                    retry_options["resume_from_task_id"] = task_model.id
             new_task_id = self.create_production_task(
                 project_id=task_model.project_id,
                 **retry_options,

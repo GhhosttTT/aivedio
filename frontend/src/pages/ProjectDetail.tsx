@@ -12,6 +12,7 @@ import CharacterManager from './CharacterManager';
 import type { GenerationReviewResponse, ProductionReadinessReport } from '../api/client';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { applyTaskProgress } from '../api/taskProgress';
+import { defaultOmniOptions, resolveProductionOptions } from '../utils/productionOptions';
 
 export function ProjectDetail() {
     const {id} = useParams();
@@ -34,7 +35,12 @@ export function ProjectDetail() {
     const [styleNegativePrompt, setStyleNegativePrompt] = useState('');
     const [platformExports, setPlatformExports] = useState<Record<string, {url: string; width: number; height: number; fps: number; technicalStatus?: string}>>({});
     const [options, setOptions] = useState({num_scenes: 16, num_characters: 2, style: '现代都市'});
-    const [productionOptions, setProductionOptions] = useState({provider: '', request_mode: 'reference', multi_shot: true, sequence_level_multi_shot: false, native_audio: true, draft: false, model: '', resolution: '1080p', output_format: 'mp4', return_last_frame: true, camera_fixed: false, watermark: false, duration_seconds: null as number | null, add_bgm: false, bgm_path: null as string | null, bgm_volume: 0.3});
+    const [savedOptions, setProductionOptions] = useState({provider: '', request_mode: 'reference', multi_shot: true, sequence_level_multi_shot: false, native_audio: true, draft: false, model: '', resolution: '1080p', output_format: 'mp4', return_last_frame: true, camera_fixed: false, watermark: false, duration_seconds: null as number | null, add_bgm: false, bgm_path: null as string | null, bgm_volume: 0.3});
+    const [omniOptions, setOmniOptions] = useState(defaultOmniOptions);
+    const [defaultProvider, setDefaultProvider] = useState('');
+    const {productionOptions, useOmni} = resolveProductionOptions(savedOptions, defaultProvider, omniOptions);
+    const readinessVersion = useRef(0);
+    const styleProject = useRef<string>();
     const [bgmName, setBgmName] = useState('');
     const {isConnected: progressSocketConnected, latestMessage} = useWebSocket(id || '');
     // LLM streaming emits progress every ~2s; a full reload fetches six
@@ -44,31 +50,50 @@ export function ProjectDetail() {
         && ['reference', 'reference_to_video'].includes(productionOptions.request_mode)
         ? 'multi_shot'
         : productionOptions.request_mode;
+    const refreshReadiness = useCallback(async () => {
+        if (!id) return;
+        const version = ++readinessVersion.current;
+        setReadinessLoading(true);
+        try {
+            const ready = await projectApi.productionReadiness(Number(id), true, productionOptions.provider || undefined, productionOptions.model || undefined, readinessRequestMode || undefined, productionOptions.resolution || undefined, productionOptions.output_format || undefined, productionOptions.duration_seconds);
+            if (version !== readinessVersion.current) return;
+            if (!productionOptions.provider) {
+                setDefaultProvider(ready.checks?.video_engine?.provider?.provider || '');
+            }
+            setReadiness(ready);
+            const visualStyleManifest = (ready.checks as any)?.visual_style?.manifest;
+            if (styleProject.current !== id) {
+                // Engine changes must not discard unsaved style notes.
+                setStylePrompt(String(visualStyleManifest?.style_prompt || ''));
+                setStyleNegativePrompt(String(visualStyleManifest?.negative_prompt || ''));
+                setAssetNotes(String(visualStyleManifest?.notes || ''));
+                styleProject.current = id;
+            }
+        } catch(e) {
+            if (version === readinessVersion.current) {
+                setReadiness(null);
+                setError(errorText(e));
+            }
+        } finally {
+            if (version === readinessVersion.current) setReadinessLoading(false);
+        }
+    }, [id, productionOptions.provider, productionOptions.model, readinessRequestMode, productionOptions.resolution, productionOptions.output_format, productionOptions.duration_seconds]);
     const reload = useCallback(async () => {
         try {
             const projectId = Number(id);
-            const [data, latest, ready, brief, signals, review] = await Promise.all([
+            const [data, latest, brief, signals, review] = await Promise.all([
                 projectApi.getProject(projectId),
                 projectApi.latestTask(projectId),
-                // The production button and model restrictions must use the same
-                // engine preflight that the backend enforces on task creation.
-                projectApi.productionReadiness(projectId, true, productionOptions.provider || undefined, productionOptions.model || undefined, readinessRequestMode || undefined, productionOptions.resolution || undefined, productionOptions.output_format || undefined, productionOptions.duration_seconds),
                 projectApi.topicBrief(projectId),
                 projectApi.marketSignals(projectId),
                 projectApi.reviews(projectId),
             ]);
-            setProject(data); setTask(latest); setReadiness(ready); setReviewSummary(review); setTopicBrief(current => ({...current, ...(brief.brief || {})}));
-            const visualStyleManifest = (ready.checks as any)?.visual_style?.manifest;
-            if (visualStyleManifest) {
-                setStylePrompt(String(visualStyleManifest.style_prompt || ''));
-                setStyleNegativePrompt(String(visualStyleManifest.negative_prompt || ''));
-                setAssetNotes(String(visualStyleManifest.notes || ''));
-            }
+            setProject(data); setTask(latest); setReviewSummary(review); setTopicBrief(current => ({...current, ...(brief.brief || {})}));
             setMarketScore(signals); setMarketEvidence(current => ({...current, comparables: (signals.evidence?.comparables || []).map((item: any) => [item.title, item.platform, item.genre, item.signal].filter(Boolean).join(' | ')).join('\n'), differentiation: signals.evidence?.differentiation || '', success_metric: signals.evidence?.success_metric || '', notes: signals.evidence?.notes || ''})); setError('');
         } catch(e) { setError(errorText(e)); }
         finally { setLoading(false); }
-    }, [id, productionOptions.provider, productionOptions.model, readinessRequestMode, productionOptions.resolution, productionOptions.output_format, productionOptions.duration_seconds]);
-    useEffect(() => { reload(); }, [reload]);
+    }, [id]);
+    useEffect(() => { void reload(); }, [reload]);
     useEffect(() => {
         if (!latestMessage) return;
         if (latestMessage.type === 'status_update' || latestMessage.type === 'progress_update') {
@@ -237,22 +262,12 @@ export function ProjectDetail() {
         } catch(e) { setError(errorText(e)); }
         finally { setBusy(''); }
     };
-    const refreshReadiness = useCallback(async () => {
-        if (!id) return;
-        setReadinessLoading(true);
-        try {
-        setReadiness(await projectApi.productionReadiness(Number(id), true, productionOptions.provider || undefined, productionOptions.model || undefined, readinessRequestMode || undefined, productionOptions.resolution || undefined, productionOptions.output_format || undefined, productionOptions.duration_seconds));
-        } catch(e) { setError(errorText(e)); }
-        finally { setReadinessLoading(false); }
-    }, [id, productionOptions.provider, productionOptions.model, readinessRequestMode, productionOptions.resolution, productionOptions.output_format, productionOptions.duration_seconds]);
     useEffect(() => {
-        if (productionOptions.provider || productionOptions.model || productionOptions.request_mode || productionOptions.resolution || productionOptions.output_format || productionOptions.duration_seconds !== null) {
-            // Never let a report for the previous engine/model authorize a new
-            // paid generation request while the replacement preflight is running.
-            setReadiness(null);
-            void refreshReadiness();
-        }
-    }, [productionOptions.provider, productionOptions.model, productionOptions.request_mode, readinessRequestMode, productionOptions.resolution, productionOptions.output_format, productionOptions.duration_seconds, refreshReadiness]);
+        // Ignore slow replies from the previous engine and re-check after a project reload.
+        setReadiness(null);
+        if (project && project.id === Number(id)) void refreshReadiness();
+        return () => { readinessVersion.current++; };
+    }, [project, id, refreshReadiness]);
     if (loading) return <main className="workbench" role="status">项目加载中</main>;
     if (!project) return <main className="workbench"><Link to="/projects">返回项目</Link><p role="alert" className="wb-alert">{error || '项目不存在'}</p><button className="wb-button" onClick={reload}>重试</button></main>;
     const productionBlocked = !readiness || readiness.status !== 'ready';
@@ -462,7 +477,7 @@ export function ProjectDetail() {
         </section>}
         {error && <p role="alert" className="wb-alert">{error}</p>}
         {busy && <p role="status" className="wb-alert"><RefreshCw size={15} className="inline animate-spin"/> {busy}进行中</p>}
-        <VideoEngineStatus/>
+        <VideoEngineStatus report={readiness?.checks?.video_engine} loading={readinessLoading} onRefresh={refreshReadiness}/>
         <ProductionReadinessPanel report={readiness} loading={readinessLoading} onRefresh={refreshReadiness} onRepairAction={executeReadinessAction} onApproveStoryRoom={() => run('审批当前故事房版本')} onDecomposeScene={decomposeScene}/>
         <section className="wb-item" aria-label="连续性资产锁">
             <div className="wb-row wb-between">
@@ -540,7 +555,19 @@ export function ProjectDetail() {
             <div className="wb-fields">
                 <label>视频引擎<select disabled={locked} value={productionOptions.provider} onChange={e => setProvider(e.target.value)}>
                     <option value="">环境默认</option><option value="seedance_api">Seedance / Ark</option><option value="http_video_api">兼容视频网关</option><option value="local_comfyui">本地 ComfyUI</option>
+                    <option value="local_omni">vLLM-Omni / LTX-2.5</option>
                 </select></label>
+                {useOmni ? <>
+                    <span className="wb-muted">LTX-2.5 · 分镜首帧图生视频 · 24 fps · MP4</span>
+                    <label>输出分辨率<select disabled={locked} value={omniOptions.resolution} onChange={e => setOmniOptions({...omniOptions, resolution: e.target.value})}>
+                        <option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option>
+                    </select></label>
+                    <label>单镜头时长<select disabled={locked} value={omniOptions.duration_seconds ?? ''} onChange={e => setOmniOptions({...omniOptions, duration_seconds: e.target.value ? Number(e.target.value) : null})}>
+                        <option value="">自动按分镜/对白</option>
+                        {durationChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} 秒</option>)}
+                    </select></label>
+                    <label className="wb-check"><input type="checkbox" disabled={locked} checked={omniOptions.native_audio} onChange={e => setOmniOptions({...omniOptions, native_audio: e.target.checked})}/>保留模型原声</label>
+                </> : <>
                 <label>任务模式<select disabled={locked} value={productionOptions.request_mode} onChange={e => setRequestMode(e.target.value)}>
                     <option value="reference">参考生视频 / Ark</option><option value="first_frame" disabled={nativeArk && !supportsFirstFrame}>显式首帧 Draft{nativeArk && !supportsFirstFrame ? '（当前模型不支持）' : ''}</option><option value="first_last_frame" disabled={nativeArk && !supportsFirstLastFrame}>显式首尾帧{nativeArk && !supportsFirstLastFrame ? '（当前模型不支持）' : ''}</option><option value="auto" disabled={nativeArk && !supportsAutoMode}>自动识别任务类型 / Ark 2.5</option><option value="reference_to_video">参考生视频 / 兼容网关</option><option value="multi_shot">多镜头 2.5</option><option value="edit" disabled={nativeArk && !supportsEdit}>视频编辑{nativeArk && !supportsEdit ? '（当前模型不支持）' : ''}</option><option value="extend" disabled={nativeArk && !supportsExtend}>视频延长{nativeArk && !supportsExtend ? '（当前模型不支持）' : ''}</option>
                 </select></label>
@@ -557,12 +584,13 @@ export function ProjectDetail() {
                 <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.return_last_frame} onChange={e => setProductionOptions({...productionOptions, return_last_frame: e.target.checked})}/>返回末帧</label>
                 <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.camera_fixed} onChange={e => setProductionOptions({...productionOptions, camera_fixed: e.target.checked})}/>固定镜头</label>
                 <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.watermark} onChange={e => setProductionOptions({...productionOptions, watermark: e.target.checked})}/>添加水印</label>
-                <label className="wb-check"><input type="checkbox" disabled={locked || !productionOptions.bgm_path} checked={productionOptions.add_bgm} onChange={e => setProductionOptions({...productionOptions, add_bgm: e.target.checked})}/>添加背景音乐{!productionOptions.bgm_path ? '（先上传）' : ''}</label>
+                </>}
+                <label className="wb-check"><input type="checkbox" disabled={locked || !productionOptions.bgm_path} checked={productionOptions.add_bgm} onChange={e => setProductionOptions({...savedOptions, add_bgm: e.target.checked})}/>添加背景音乐{!productionOptions.bgm_path ? '（先上传）' : ''}</label>
                 <label>背景音乐<input type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg" disabled={locked || Boolean(busy)} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void uploadBgm(file); }}/>{bgmName && <span className="wb-muted">已上传：{bgmName}</span>}</label>
-                {productionOptions.add_bgm && <label>音乐底噪音量<input type="range" min="0" max="1" step="0.05" disabled={locked} value={productionOptions.bgm_volume} onChange={e => setProductionOptions({...productionOptions, bgm_volume: Number(e.target.value)})}/><span className="wb-muted">{Math.round(productionOptions.bgm_volume * 100)}%（对白自动 ducking）</span></label>}
+                {productionOptions.add_bgm && <label>音乐底噪音量<input type="range" min="0" max="1" step="0.05" disabled={locked} value={productionOptions.bgm_volume} onChange={e => setProductionOptions({...savedOptions, bgm_volume: Number(e.target.value)})}/><span className="wb-muted">{Math.round(productionOptions.bgm_volume * 100)}%（对白自动 ducking）</span></label>}
             </div>
             {productionOptionIssue && <p role="alert" className="wb-alert">{productionOptionIssue}</p>}
-            <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>将已生成 Draft 提升为正式片</button>
+            {!useOmni && <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>将已生成 Draft 提升为正式片</button>}
         </section>
         <nav className="wb-tabs" role="tablist" aria-label="项目工作区">
             {[['script', '剧本分镜', FileText], ['characters', '角色参考', Users], ['production', '制作进度', Activity], ['review', '质量审核', ShieldCheck]].map(([key, label, Icon]) => <button key={String(key)} role="tab" aria-selected={tab === key} onClick={() => setTab(String(key))}><Icon size={17}/>{String(label)}</button>)}

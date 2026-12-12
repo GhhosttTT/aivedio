@@ -1,32 +1,20 @@
-import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react';
-import { errorText, projectApi, VideoEnginePreflight } from '../api/client';
+import type { VideoEnginePreflight } from '../api/client';
 
-export function VideoEngineStatus() {
-    const [report, setReport] = useState<VideoEnginePreflight | null>(null);
-    const [error, setError] = useState('');
-    const [loading, setLoading] = useState(false);
+export function VideoEngineStatus({report, loading, onRefresh}: {
+    report?: VideoEnginePreflight;
+    loading: boolean;
+    onRefresh: () => void;
+}) {
     const provider = report?.provider;
     const ready = report?.status === 'ready_for_production_video_test';
-    const load = async () => {
-        setLoading(true);
-        setError('');
-        try {
-            setReport(await projectApi.videoEnginePreflight());
-        } catch (e) {
-            setError(errorText(e));
-        } finally {
-            setLoading(false);
-        }
-    };
-    useEffect(() => { load(); }, []);
     return <section className={`wb-item ${ready ? '' : 'wb-alert'}`} aria-label="视频引擎状态">
         <div className="wb-row wb-between">
             <div className="wb-row">
                 {ready ? <CheckCircle2 size={18} color="#82d6af"/> : <AlertTriangle size={18}/>}
-                <strong>{ready ? '成品视频引擎已就绪' : '成品视频引擎未就绪'}</strong>
+                <strong>{loading ? '正在检查本次视频引擎' : ready ? '成品视频引擎已就绪' : '成品视频引擎未就绪'}</strong>
             </div>
-            <button className="wb-icon" type="button" aria-label="刷新视频引擎状态" disabled={loading} onClick={load}>
+            <button className="wb-icon" type="button" aria-label="刷新视频引擎状态" disabled={loading} onClick={onRefresh}>
                 <RefreshCw size={16} className={loading ? 'animate-spin' : ''}/>
             </button>
         </div>
@@ -35,7 +23,7 @@ export function VideoEngineStatus() {
                 ? '当前已配置可接受导演提示词的视频工作流，可以进入生产测试。'
                 : '当前会被生产门槛拦截，避免把 SVD 保底结果误当成 Seed Dance 级成片。'}
         </p>}
-        {report?.workflow && <p className="wb-muted">
+        {report?.workflow && report.workflow.status !== 'skipped' && <p className="wb-muted">
             workflow: {report.workflow.workflow_path || '未配置'} · {report.workflow.status}
         </p>}
         {provider && provider.provider !== 'local_comfyui' && <p className="wb-muted">
@@ -51,11 +39,10 @@ export function VideoEngineStatus() {
             多镜头 {provider.capabilities.multi_shot ? '✓' : '—'}
         </p>}
         {provider?.capabilities?.output_artifact_validation !== undefined && <p className="wb-muted">
-            Ark 输出文件校验 {provider.capabilities.output_artifact_validation ? '✓ 已启用' : '— 未启用'}
+            {provider.provider === 'local_omni' ? 'LTX-2.5' : 'Ark'} 输出文件校验 {provider.capabilities.output_artifact_validation ? '✓ 已启用' : '— 未启用'}
         </p>}
         {report?.action_items?.map((item) => <p key={item} className="wb-muted">{item}</p>)}
         {provider?.warnings?.map((item) => <p key={`provider-warning-${item}`} className="wb-muted">{item}</p>)}
         {provider?.action_items?.map((item) => <p key={`provider-action-${item}`} className="wb-muted">{item}</p>)}
-        {error && <p role="alert" className="wb-alert">{error}</p>}
     </section>;
 }

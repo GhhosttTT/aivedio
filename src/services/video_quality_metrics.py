@@ -143,6 +143,8 @@ def _compute_video_candidate_metrics(
             "status": "available",
             "path": str(video_path),
             "duration_seconds": round(float(probe["duration_seconds"]), 3),
+            "video_duration_seconds": probe.get("video_duration_seconds"),
+            "video_frame_count": probe.get("video_frame_count"),
             "width": int(probe["width"]),
             "height": int(probe["height"]),
             "fps": round(float(probe["fps"]), 3),
@@ -181,6 +183,7 @@ def _compute_video_candidate_metrics(
             ) if black_frame_flags else 0.0,
             "max_black_run_seconds": round(max_black_run * sample_interval, 3),
             "audio_present": bool(probe.get("audio_present")),
+            "audio_video_start_delta_seconds": probe.get("audio_video_start_delta_seconds"),
             "audio_duration_seconds": (
                 round(float(probe["audio_duration_seconds"]), 3)
                 if probe.get("audio_duration_seconds") is not None else None
@@ -197,7 +200,8 @@ def _compute_video_candidate_metrics(
             )
         if metrics["audio_present"] and metrics["audio_duration_seconds"] is not None:
             metrics["audio_duration_delta_seconds"] = round(
-                abs(metrics["duration_seconds"] - metrics["audio_duration_seconds"]), 3
+                abs((metrics["video_duration_seconds"] or metrics["duration_seconds"])
+                    - metrics["audio_duration_seconds"]), 3
             )
         if metrics["audio_present"] and metrics.get("audio_video_start_delta_seconds") is not None:
             metrics["audio_video_start_delta_seconds"] = round(
@@ -594,7 +598,7 @@ def _probe(path: Path) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,channels,sample_rate,duration,start_time:format=duration",
+            "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,channels,sample_rate,duration,start_time:format=duration",
             "-of",
             "json",
             str(path),
@@ -610,6 +614,13 @@ def _probe(path: Path) -> dict[str, Any]:
     if not isinstance(stream, dict) or not stream:
         raise ValueError("ffprobe found no video stream")
     duration = float((data.get("format") or {}).get("duration") or 0)
+    try:
+        video_duration = float(stream.get("duration"))
+        if not math.isfinite(video_duration) or video_duration <= 0:
+            video_duration = None
+    except (ValueError, TypeError):
+        video_duration = None
+    frames = str(stream.get("nb_frames") or "")
     width = int(stream.get("width") or 0)
     height = int(stream.get("height") or 0)
     fps = _parse_fps(str(stream.get("r_frame_rate") or "0/1"))
@@ -635,6 +646,8 @@ def _probe(path: Path) -> dict[str, Any]:
                 audio_duration = None
     return {
         "duration_seconds": duration,
+        "video_duration_seconds": video_duration,
+        "video_frame_count": int(frames) if frames.isdigit() else None,
         "width": width,
         "height": height,
         "fps": fps,

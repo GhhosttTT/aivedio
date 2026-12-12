@@ -172,6 +172,10 @@ def load_pending_video_options(
     for scene_id in scene_ids:
         output = Path(get_scene_video_path(project_id, int(scene_id)))
         pending_paths.append((output.with_suffix(".provider.pending.json"), None))
+        pending_paths.extend(
+            (path, None)
+            for path in sorted(output.parent.glob(f"{output.stem}.candidate_*.provider.pending.json"))
+        )
     if scene_ids:
         video_dir = Path(get_scene_video_path(project_id, int(scene_ids[0]))).parent
         pending_paths.extend(
@@ -193,6 +197,12 @@ def load_pending_video_options(
         if not isinstance(options, dict) or not options.get("provider"):
             continue
         normalized = dict(options)
+        if ".candidate_" in sidecar.name:
+            if normalized["provider"] != "local_omni":
+                continue
+            # A planned duration is specific to this scene. Only the original
+            # run snapshot can specify an override for the entire episode.
+            normalized.pop("duration_seconds", None)
         if sequence_output_path:
             normalized["sequence_level_multi_shot"] = True
             normalized["sequence_output_path"] = str(sidecar.parent / sequence_output_path)
