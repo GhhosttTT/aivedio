@@ -76,16 +76,22 @@ jobs:
       - name: Install media test dependencies
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-            # The apt mirror on hosted runners is occasionally unreachable;
-            # use the static build instead of blocking on apt-get update.
-            curl -fsSL --retry 3 --max-time 300 \
-              -o /tmp/ffmpeg-static.tar.xz \
-              https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
-            mkdir -p /tmp/ffmpeg-static
-            tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static --strip-components=1
-            sudo install -m 755 /tmp/ffmpeg-static/ffmpeg /usr/local/bin/ffmpeg
-            sudo install -m 755 /tmp/ffmpeg-static/ffprobe /usr/local/bin/ffprobe
+            archive="$RUNNER_TEMP/ffmpeg-7.0.2-amd64-static.tar.xz"
+            digest=abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
+            if curl -fsSL --retry 3 --max-time 120 -o "$archive" \
+              "https://johnvansickle.com/ffmpeg/releases/$(basename "$archive")" && \
+              echo "$digest  $archive" | sha256sum --check -; then
+              mkdir -p "$RUNNER_TEMP/ffmpeg-static"
+              tar -xJf "$archive" -C "$RUNNER_TEMP/ffmpeg-static" --strip-components=1
+              sudo install -m 755 "$RUNNER_TEMP/ffmpeg-static"/{ffmpeg,ffprobe} /usr/local/bin/
+            else
+              echo "::warning::Static FFmpeg archive unavailable or invalid. Installing Ubuntu package."
+              sudo apt-get -o Acquire::Retries=2 update
+              sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends ffmpeg
+            fi
           fi
+          ffmpeg -version | sed -n '1p'
+          ffprobe -version | sed -n '1p'
           python -m pip install --timeout 30 --retries 3 --upgrade pip
           python -m pip install --timeout 30 --retries 3 -r requirements-media-tests.txt -r requirements-contract-tests.txt
       - name: Check LTX motion workflows and sample verification
