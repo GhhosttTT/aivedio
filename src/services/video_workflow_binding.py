@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from src.services import motion_tracks
+from src.services import ltx_union, motion_tracks
 
 
 class VideoWorkflowBindingError(ValueError):
@@ -173,11 +173,12 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
         return found
 
     tracked = motion_tracks.has_track_graph(workflow)
+    union = ltx_union.has_graph(workflow)
     text_nodes = candidates(
         lambda node: "textencode" in str(node.get("class_type") or "").lower(),
         ("text",),
     )
-    if tracked:
+    if tracked or union:
         text_nodes += candidates(
             lambda n: n.get("class_type") in {"PrimitiveStringMultiline", "PrimitiveString"}, ("value",),
         )
@@ -322,8 +323,8 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
         evidence[control] = found
 
     raw_workflow = json.dumps(workflow, ensure_ascii=False).lower()
-    if tracked:
-        model_profile = motion_tracks.PROFILE
+    if tracked or union:
+        model_profile = motion_tracks.PROFILE if tracked else "unknown"
         for control, kinds, names in [
             (motion_tracks.CONTROL, {"LTXVDrawTracks"}, ("tracks",)),
             ("width", {"LTXVDrawTracks", "EmptyLTXVLatentVideo"}, ("width",)),
@@ -338,7 +339,14 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
                 bindings[control] = [{k: item[k] for k in ("node_id", "input")} for item in found]
         bindings.pop("output_prefix", None)
         try:
-            saved = motion_tracks.tracked_output(workflow)
+            if union:
+                active = ltx_union.inspect_graph(workflow)
+                model_profile = ltx_union.PROFILES[active["mode"]]
+                saved = active["output"]
+                if "file" in workflow[active["loader"]]["inputs"]:
+                    bindings["driving_video"] = {"node_id": active["loader"], "input": "file"}
+            else:
+                saved = motion_tracks.tracked_output(workflow)
         except ValueError:
             saved = None
         for item in evidence["output_prefix"]:
@@ -373,6 +381,8 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
     )
     if tracked:
         required.add(motion_tracks.CONTROL)
+    elif union:
+        required.add("driving_video")
     elif not has_temporal_keyframes:
         required.add("end_image")
     unresolved = sorted(required - set(bindings))
@@ -382,13 +392,14 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
             "model_profile": model_profile,
             "capabilities": {
                 "temporal_keyframes": has_temporal_keyframes,
-                **({"motion_tracks": True, "motion_control": True, "identity_reference": True} if tracked else {}),
+                **({"motion_tracks": True} if tracked else {}),
+                **({"motion_control": True, "identity_reference": True} if tracked or union else {}),
             },
             "bindings": bindings,
             "derived_controls": [
                 "quality_mode", "repair_action", "quality_pipeline",
                 "spatial_plan_json",
-                *(["spatial_control_references_json", "spatial_asset_pack_json"] if tracked else []),
+                *(["spatial_control_references_json", "spatial_asset_pack_json"] if tracked or union else []),
             ],
         },
         "unresolved": unresolved,

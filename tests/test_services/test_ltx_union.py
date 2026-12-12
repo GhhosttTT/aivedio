@@ -1,0 +1,130 @@
+"""LTX-2.5 Union Control uses the active image branch, including two-stage exports."""
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.config import settings
+from src.services import ltx_union as union, video_engine_preflight as preflight
+from src.services.comfyui_service import ComfyUIService
+from src.services.local_video_engine_router import (
+    LocalVideoEngineRoutingError, evaluate_local_video_engine_fleet,
+    load_local_video_engine_registry, select_local_video_engine,
+)
+from src.services.video_workflow_binding import discover_video_workflow_bindings
+from tests.test_services.test_motion_tracks import workflow
+
+
+def graph_for(mode, *, refine=True):
+    def node(kind, **inputs):
+        return {"class_type": kind, "inputs": inputs}
+
+    graph = workflow()
+    del graph["draw"]
+    graph["lora"]["inputs"]["lora_name"] = "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+    graph.update({
+        "driver": node("LoadVideo", file="example.mp4"),
+        "frames": node("GetVideoComponents", video=["driver", 0]),
+        "resize": node("ResizeImageMaskNode", input=["frames", 0]),
+        "pose": node("DWPreprocessor", image=["resize", 0]),
+        "canny": node("CannyEdgePreprocessor", image=["resize", 0]),
+        "depths": node("VideoDepthAnythingProcess", images=["resize", 0]),
+        "depth": node("VideoDepthAnythingOutput", depths=["depths", 0]),
+        "guide_size": node("ResizeImageMaskNode", input=[mode, 0]),
+    })
+    graph["preview"]["inputs"]["images"] = ["resize", 0]
+    graph["guide"]["inputs"]["image"] = ["guide_size", 0]
+    if refine:
+        graph.update({
+            "up": node("LTXVLatentUpsampler", samples=["crop", 2]),
+            "still": node("LTXVImgToVideoInplace", latent=["up", 0], image=["start", 0]),
+            "refine_input": node("LTXVConcatAVLatent", video_latent=["still", 0], audio_latent=["split", 1]),
+            "refine": node("SamplerCustomAdvanced", latent_image=["refine_input", 0], guider=["cfg", 0]),
+            "final": node("LTXVSeparateAVLatent", av_latent=["refine", 0]),
+        })
+        graph["decode"]["inputs"]["samples"] = ["final", 0]
+    return graph
+
+
+@pytest.fixture
+def registry(monkeypatch, tmp_path):
+    for key, value in dict(GENERATION_VIDEO_MODEL_FPS=24, GENERATION_VIDEO_MAX_FRAMES=121,
+                           GENERATION_VIDEO_TARGET_SECONDS=2, GENERATION_WIDTH=320, GENERATION_HEIGHT=192,
+                           COMFYUI_VIDEO_OUTPUT_NODE="", GENERATION_VIDEO_MID_KEYFRAME_ENABLED=True,
+                           GENERATION_VIDEO_END_FRAME_ENABLED=True).items():
+        monkeypatch.setattr(settings, key, value)
+    engines = []
+    for mode, profile in union.PROFILES.items():
+        graph = graph_for(mode)
+        draft = discover_video_workflow_bindings(graph)
+        assert not draft["unresolved"], draft["unresolved"]
+        manifest = draft["manifest"]
+        assert manifest["model_profile"] == profile
+        assert manifest["bindings"]["driving_video"] == {"node_id": "driver", "input": "file"}
+        assert manifest["bindings"]["output_prefix"]["node_id"] == "save"
+        path = tmp_path / f"{mode}.json"
+        path.write_text(json.dumps(graph))
+        path.with_suffix(".bindings.json").write_text(json.dumps(manifest))
+        engines.append({"id": mode, "model_profile": profile, "workflow_path": path.name,
+                        "capabilities": manifest["capabilities"]})
+    registry = tmp_path / "engines.json"
+    registry.write_text(json.dumps({"engines": engines}))
+    monkeypatch.setattr(settings, "COMFYUI_VIDEO_ENGINE_REGISTRY_PATH", str(registry))
+    return registry
+
+
+@pytest.mark.parametrize("mode", union.PROFILES)
+def test_active_branch_preflight(registry, mode, monkeypatch):
+    path = str(registry.with_name(mode + ".json"))
+    service = MagicMock()
+    service._replace_workflow_placeholders.side_effect = object.__new__(ComfyUIService)._replace_workflow_placeholders
+    service.client.get.return_value.json.return_value = {"devices": []}
+    monkeypatch.setattr(preflight, "ComfyUIService", lambda **kw: service)
+    profile = preflight.inspect_local_video_model(path, configured_profile_override="auto")
+    assert profile["status"] == "ready" and profile["required_target_frames"] == 49
+    assert profile["profile"] == union.PROFILES[mode]
+    wrong = "depth" if mode != "depth" else "pose"
+    assert preflight.inspect_local_video_model(path, configured_profile_override=union.PROFILES[wrong])["status"] == "blocked"
+    report = preflight.preflight_video_workflow(workflow_path=path)
+    assert report["status"] == "ready_for_live_test", report
+    assert report["union_control"] == {"mode": mode, "output": "save", "loader": "driver"}
+    assert union.inspect_graph(graph_for(mode, refine=False)) == report["union_control"]
+    with pytest.raises(ValueError):
+        union.inspect_graph(graph_for(mode), expected_mode=wrong)
+    with pytest.raises(ValueError):
+        union.inspect_graph(graph_for(mode), "save_preview")
+
+
+@pytest.mark.parametrize("node,key,value", [
+    ("pose", "detect_body", "disable"), ("guide", "image", ["resize", 0]), ("guide", "strength", 0),
+    ("frames", "video", ["start", 0]), ("resize", "input", ["frames", 1]), ("guide", "frame_idx", 8),
+    ("refine_input", "video_latent", ["i2v", 0]), ("up", "samples", ["latent", 0]),
+    ("cfg", "model", ["base", 0]), ("i2v", "bypass", True), ("still", "bypass", True),
+    ("guide_size", "input", ["guide_size", 0]), ("guide", "latent_downscale_factor", 1),
+])
+def test_unconnected_reference_never_validates(node, key, value):
+    graph = graph_for("pose")
+    graph[node]["inputs"][key] = value
+    with pytest.raises(ValueError):
+        union.inspect_graph(graph)
+    assert "output_prefix" in discover_video_workflow_bindings(graph)["unresolved"]
+
+
+def test_specialist_does_not_steal_ordinary_shots_or_fall_back(registry):
+    engines = load_local_video_engine_registry(registry)
+    assert "character_motion" in evaluate_local_video_engine_fleet(
+        engines, temporal_keyframes_required=False)["missing_profiles"]
+    standard = {"id": "other", "model_profile": "ltx_2_keyframes", "priority": 999,
+                "workflow_path": "standard.json", "capabilities": {"motion_control": True, "identity_reference": True}}
+    plan = {"shot_spec": {"union_control": "depth"}, "motion_reference_video": "action.mp4"}
+    for mode in union.PROFILES:
+        shot = {**plan, "shot_spec": {"union_control": mode}}
+        result = select_local_video_engine([standard, *engines], shot_plan=shot, has_temporal_keyframes=False)
+        assert result.engine_id == mode and "motion_control" in result.requested_capabilities
+    for change in [{"shot_spec": {}}, {"visible_character_count": 2}, {"motion_reference_video": ""},
+                   {"shot_role": "dialogue_reaction"}, {"shot_spec": {"union_control": "unknown"}}]:
+        with pytest.raises(LocalVideoEngineRoutingError):
+            select_local_video_engine(engines, shot_plan={**plan, **change}, has_temporal_keyframes=False)
+    with pytest.raises(LocalVideoEngineRoutingError):
+        select_local_video_engine([standard], shot_plan=plan, has_temporal_keyframes=False)

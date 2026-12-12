@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.config import settings
-from src.services import motion_tracks
+from src.services import ltx_union, motion_tracks
 from src.services.comfyui_service import ComfyUIService, COMFYUI_MODEL_ASSET_INPUTS
 from src.services.local_video_engine_router import (
     evaluate_local_video_engine_fleet,
@@ -141,6 +141,15 @@ LOCAL_VIDEO_MODEL_PROFILES = {
         "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY["hunyuanvideo_1_5_keyframes"]),
         "reason": "Keyframe-aware HunyuanVideo 1.5 candidate; the workflow must expose real frame-indexed conditioning.",
     },
+    **{profile: {
+        "label": f"LTX-2.5 Union Control ({mode})",
+        "production_ready": True,
+        "minimum_model_fps": 24,
+        "quality_tier": "specialized_candidate",
+        "supports_temporal_keyframes": False,
+        "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY[profile]),
+        "reason": "Use a first frame and the explicit driving clip with the matching annotator.",
+    } for mode, profile in ltx_union.PROFILES.items()},
     motion_tracks.PROFILE: {
         "label": "LTX-2.5 Motion Track IC-LoRA",
         "production_ready": True,
@@ -237,7 +246,14 @@ def inspect_local_video_model(
     raw = json.dumps(workflow, ensure_ascii=False).lower()
     detected = "unknown"
     wan_marker = "wan2.2" in raw or "wan_2_2" in raw or "wan2_2" in raw
-    if motion_tracks.has_track_graph(workflow):
+    if ltx_union.has_graph(workflow):
+        try:
+            active = ltx_union.inspect_graph(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
+            detected = ltx_union.PROFILES[active["mode"]]
+        except ValueError as exc:
+            report["action_items"].append(str(exc))
+            return report
+    elif motion_tracks.has_track_graph(workflow):
         detected = motion_tracks.PROFILE
     elif any(marker in raw for marker in ("wan2.2-animate", "wan2_2_animate", "wan_2_2_animate", "wan-animate", "wan_animate", "wananimate")):
         detected = "wan_2_2_animate"
@@ -319,7 +335,7 @@ def inspect_local_video_model(
         return report
     if (
         settings.GENERATION_VIDEO_MID_KEYFRAME_ENABLED
-        and requested != motion_tracks.PROFILE
+        and requested not in {motion_tracks.PROFILE, *ltx_union.PROFILES.values()}
         and not report["supports_temporal_keyframes"]
     ):
         report["action_items"].append(
@@ -335,10 +351,13 @@ def inspect_local_video_model(
         )
         return report
     required_frames = math.ceil(report["target_duration_seconds"] * report["model_fps"])
-    if requested == motion_tracks.PROFILE:
+    if requested in {motion_tracks.PROFILE, *ltx_union.PROFILES.values()}:
         try:
             motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
-            motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
+            if requested == motion_tracks.PROFILE:
+                motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
+            elif requested != detected:
+                raise ValueError("Missing LTX-2.5 Union Control graph")
             required_frames = motion_tracks.track_frame_count(
                 report["target_duration_seconds"], report["model_fps"], 10000,
             )
@@ -601,6 +620,7 @@ def preflight_video_workflow(
             return bool(names & placeholder_set) or binding_has_control(binding_manifest, names)
 
         tracked = motion_tracks.has_track_graph(workflow)
+        union = ltx_union.has_graph(workflow)
         if tracked:
             checks["has_motion_track_control"] = motion_tracks.direct_track_binding(workflow, binding_manifest)
             if not checks["has_motion_track_control"]:
@@ -669,6 +689,10 @@ def preflight_video_workflow(
         ]
         if tracked:
             contract_required.append("has_motion_track_control")
+        elif union:
+            contract_required.append("has_driving_video_control")
+            if not checks["has_driving_video_control"]:
+                report["action_items"].append("Bind driving_video to LoadVideo.file")
         else:
             if settings.GENERATION_VIDEO_END_FRAME_ENABLED:
                 contract_required.append("has_end_frame_placeholder")
@@ -690,10 +714,11 @@ def preflight_video_workflow(
             fps = settings.GENERATION_VIDEO_MODEL_FPS
             frames = math.ceil(settings.GENERATION_VIDEO_TARGET_SECONDS * fps)
             payload = ""
-            if tracked:
+            if tracked or union:
                 frames = motion_tracks.track_frame_count(
                     settings.GENERATION_VIDEO_TARGET_SECONDS, fps, settings.GENERATION_VIDEO_MAX_FRAMES,
                 )
+            if tracked:
                 payload = motion_tracks.track_payload(
                     [{"points": [{"t": 0, "x": 0.25, "y": 0.5}, {"t": 1, "x": 0.75, "y": 0.5}]}],
                     frames, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT,
@@ -766,6 +791,12 @@ def preflight_video_workflow(
                 report["motion_track_output"] = motion_tracks.verify_resolved_tracks(
                     resolved, payload, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT, frames, fps,
                     settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), opening="validation_reference.png",
+                )
+            if union:
+                report["union_control"] = ltx_union.verify(
+                    resolved, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), settings.GENERATION_WIDTH,
+                    settings.GENERATION_HEIGHT, frames, fps, opening="validation_reference.png",
+                    driving="validation_driving.mp4",
                 )
             report["comfyui_contract"] = service.preflight(resolved)
             checks["comfyui_preflight"] = True
@@ -932,6 +963,10 @@ def preflight_local_video_engine_registry(
             )
         workflow_checks = workflow_report.get("checks", {})
         profile = str(model_report.get("profile") or engine.get("model_profile") or "").strip().lower()
+        if profile in ltx_union.PROFILES.values() and (
+            ltx_union.PROFILES.get((workflow_report.get("union_control") or {}).get("mode")) != profile
+        ):
+            capability_issues.append("Union Control requires the matching connected video annotator")
         if declared.get("motion_tracks") and (
             profile != motion_tracks.PROFILE or not workflow_report.get("motion_track_output")
         ):

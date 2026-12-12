@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from src.config import settings
-from src.services import motion_tracks
+from src.services import ltx_union, motion_tracks
 from src.services.video_workflow_binding import resolve_video_binding_path
 
 
@@ -35,6 +35,7 @@ LOCAL_VIDEO_MODEL_CAPABILITY_POLICY = {
     "hunyuanvideo_1_5_keyframes": (
         "identity_reference", "motion_control", "temporal_keyframes",
     ),
+    **{profile: ("identity_reference", "motion_control") for profile in ltx_union.PROFILES.values()},
     motion_tracks.PROFILE: ("identity_reference", "motion_control", "motion_tracks"),
     "ltx_2_keyframes": (
         "identity_reference", "motion_control", "temporal_keyframes",
@@ -180,6 +181,8 @@ def load_local_video_engine_registry(path: str | Path) -> list[dict[str, Any]]:
             capabilities.get("motion_tracks") and capabilities.get("motion_control")
         ):
             raise LocalVideoEngineRoutingError(f"{engine_id} requires both motion_control and motion_tracks")
+        if model_profile in ltx_union.PROFILES.values() and not all(capabilities.get(k) for k in allowed_capabilities):
+            raise LocalVideoEngineRoutingError(f"{engine_id} requires identity_reference and motion_control")
         bindings_path = item.get("bindings_path")
         runtime = item.get("runtime") or {}
         if not isinstance(runtime, dict):
@@ -261,6 +264,9 @@ def _shot_preferences(shot_plan: dict | None) -> tuple[str, ...]:
         if capability not in preferences:
             preferences.append(capability)
 
+    if ltx_union.mode(plan):
+        require("identity_reference")
+        require("motion_control")
     if motion_tracks.plan_tracks(plan):
         require("motion_tracks")
         require("motion_control")
@@ -292,6 +298,12 @@ def _engine_missing_conditioning_inputs(
         or str(plan.get("motion_reference_video") or "").strip()
     )
     missing = []
+    union = ltx_union.mode(plan)
+    if union or profile in ltx_union.PROFILES.values():
+        if profile != ltx_union.PROFILES.get(union):
+            missing.append(f"Union Control {union or 'mode'}")
+        if not str(plan.get("motion_reference_video") or "").strip():
+            missing.append("driving_video")
     if profile == motion_tracks.PROFILE and not motion_tracks.plan_tracks(plan):
         missing.append("motion_tracks")
     if profile == "hunyuanvideo_avatar" and "performance_control" in required and not has_audio:
@@ -348,7 +360,7 @@ def evaluate_local_video_engine_fleet(
         matching = sorted(
             str(engine.get("id") or "")
             for engine in engines
-            if engine.get("model_profile") != motion_tracks.PROFILE
+            if engine.get("model_profile") not in {motion_tracks.PROFILE, *ltx_union.PROFILES.values()}
             and all(bool((engine.get("capabilities") or {}).get(name)) for name in required)
         )
         results.append({
