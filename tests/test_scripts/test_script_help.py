@@ -14,6 +14,7 @@ SCRIPTS = [
     "init_database.py",
     "ocr_subtitles.py",
     "recover_stale_tasks.py",
+    "render_ltx_preview.py",
     "serve_ui_validation.py",
     "setup_ltx_preview.py",
 ]

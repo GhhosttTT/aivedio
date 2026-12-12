@@ -1,0 +1,244 @@
+"""Render a silent, isolated LTX image-to-video draft without touching production outputs."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.services.ltx_preview import PreviewSettings, generate_frames
+from src.services.ltx_preview_assets import ASSETS, LTX_WEIGHTS, MODEL_DIR
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _keyframe(source, config):
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(source), formats=("JPEG", "PNG", "WEBP")) as image:
+        if image.width * image.height > 20_000_000 or getattr(image, "is_animated", False):
+            raise ValueError("Use a still image of up to 20 megapixels")
+        return ImageOps.fit(
+            ImageOps.exif_transpose(image).convert("RGB"),
+            (config.width, config.height),
+            method=Image.Resampling.LANCZOS,
+        )
+
+
+def _encode_video(frames, config, path):
+    if (
+        frames.shape != (config.frames, config.height, config.width, 3)
+        or str(frames.dtype) != "uint8"
+    ):
+        raise ValueError("Expected uint8 RGB frames at the requested dimensions")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{config.width}x{config.height}",
+            "-r",
+            str(config.fps),
+            "-i",
+            "pipe:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(path),
+        ],
+        input=frames.tobytes(),
+        check=True,
+        timeout=120,
+    )
+
+
+def _measure(video, keyframe, config):
+    from src.services.video_quality_metrics import (
+        video_candidate_metrics,
+        video_start_frame_reference_metrics,
+    )
+
+    metrics = video_candidate_metrics(video, max_samples=config.frames)
+    if metrics.get("status") != "available":
+        raise ValueError(f"Could not measure video: {metrics.get('error')}")
+    expected = {
+        "width": config.width,
+        "height": config.height,
+        "video_frame_count": config.frames,
+        "sampled_frames": config.frames,
+        "fps": config.fps,
+        "video_codec": "h264",
+        "audio_present": False,
+    }
+    for name, value in expected.items():
+        if metrics.get(name) != value:
+            raise ValueError(f"Unexpected {name} in encoded clip: {metrics.get(name)}")
+    if metrics["black_frame_ratio"] == 1 or metrics["motion_energy"] == 0:
+        raise ValueError("Preview is entirely black or static")
+    reference = video_start_frame_reference_metrics(video, keyframe)
+    if reference.get("status") != "available":
+        raise ValueError(f"Could not compare keyframe: {reference.get('error')}")
+    metrics.pop("path", None)
+    reference.pop("reference_image", None)
+    return metrics, reference
+
+
+def _check_runtime():
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"{tool} is required")
+    for name in ("torch", "diffusers", "transformers", "safetensors", "sentencepiece", "cv2"):
+        if importlib.util.find_spec(name) is None:
+            raise RuntimeError(
+                f"Missing {name}. Install the preview extra with pip install -e '.[preview]'"
+            )
+
+
+def _publish(directory: Path, files):
+    directory.mkdir()
+    published = []
+    try:
+        for path in files:
+            destination = directory / path.name
+            os.link(path, destination)
+            published.append(destination)
+    except BaseException:
+        for path in published:
+            path.unlink(missing_ok=True)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        raise
+
+
+def render(source, prompt, destination, config, model_dir, device, *, scene=None):
+    from src.config import settings
+
+    root = Path(settings.STORAGE_PATH).resolve()
+    if destination.resolve().is_relative_to((root / "projects").resolve()):
+        raise ValueError("Save drafts outside storage/projects")
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"Choose a new directory: {destination}")
+    image = _keyframe(source, config)
+    _check_runtime()
+    start = time.monotonic()
+
+    def progress(stage):
+        print(f"[{time.monotonic() - start:6.1f}s] {stage}", file=sys.stderr, flush=True)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+        keyframe = Path(work) / "keyframe.png"
+        image.save(keyframe)
+        frames = generate_frames(
+            model_dir,
+            image,
+            prompt,
+            config,
+            device=device,
+            progress=progress,
+        )
+        progress("encode and measure")
+        video = Path(work) / "preview.mp4"
+        _encode_video(frames, config, video)
+        metrics, reference = _measure(video, keyframe, config)
+        report = {
+            "kind": "ltx_preview",
+            "draft": True,
+            "scene": scene,
+            "model": LTX_WEIGHTS,
+            "device": device,
+            "settings": asdict(config),
+            "asset_sha256": {a.name: a.sha256 for a in ASSETS},
+            "source_sha256": _sha(source),
+            "keyframe_sha256": _sha(keyframe.read_bytes()),
+            "video_sha256": _sha(video.read_bytes()),
+            "prompt": prompt,
+            "elapsed_seconds": round(time.monotonic() - start, 2),
+            "metrics": metrics,
+            "first_frame": reference,
+        }
+        path = Path(work) / "preview.json"
+        path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
+        )
+        _publish(destination, [keyframe, video, path])
+    return report
+
+
+def read_image(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        source = stream.read(32 * 1024**2 + 1)
+    if len(source) > 32 * 1024**2:
+        raise ValueError("Keyframe exceeds 32 MiB")
+    return source
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--first-frame", type=Path, required=True)
+    parser.add_argument("--prompt", required=True)
+    parser.add_argument(
+        "--output-dir", type=Path, required=True, help="A new directory outside storage/projects"
+    )
+    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
+    parser.add_argument("--device", choices=("mps", "cpu"), default="mps")
+    parser.add_argument("--width", type=int, default=512)
+    parser.add_argument("--height", type=int, default=288)
+    parser.add_argument("--frames", type=int, choices=(25, 49, 73), default=49)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+    try:
+        config = PreviewSettings(args.width, args.height, args.frames, args.seed)
+        report = render(
+            read_image(args.first_frame),
+            args.prompt,
+            args.output_dir,
+            config,
+            args.model_dir,
+            args.device,
+        )
+    except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+    print(
+        json.dumps(
+            {
+                "draft": str(args.output_dir / "preview.mp4"),
+                "seconds": report["elapsed_seconds"],
+                "motion_energy": report["metrics"]["motion_energy"],
+                "first_frame_score": report["first_frame"]["score"],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

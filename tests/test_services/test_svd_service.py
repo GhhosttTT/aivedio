@@ -5,30 +5,9 @@ SVD 服务单元测试
 """
 
 import pytest
-import sys
 from unittest.mock import Mock, patch, MagicMock
 from pathlib import Path
 
-# 创建 Mock 模块
-mock_torch = MagicMock()
-mock_torch.float16 = MagicMock()
-mock_torch.float32 = MagicMock()
-mock_torch.cuda = MagicMock()
-mock_torch.cuda.is_available = MagicMock(return_value=False)
-mock_torch.cuda.empty_cache = MagicMock()
-
-mock_diffusers = MagicMock()
-mock_diffusers.StableVideoDiffusionPipeline = MagicMock
-mock_diffusers.utils = MagicMock()
-mock_diffusers.utils.load_image = MagicMock()
-mock_diffusers.utils.export_to_video = MagicMock()
-
-# 在导入前设置 Mock
-sys.modules['torch'] = mock_torch
-sys.modules['diffusers'] = mock_diffusers
-sys.modules['diffusers.utils'] = mock_diffusers.utils
-
-# 导入服务模块
 from src.services.svd_service import (
     SVDService,
     SVDError,
@@ -37,11 +16,19 @@ from src.services.svd_service import (
     cleanup_svd_service
 )
 
-# Patch DIFFUSERS_AVAILABLE 为 True（因为我们已经 Mock 了模块）
 import src.services.svd_service as svd_module
-svd_module.DIFFUSERS_AVAILABLE = True
-svd_module.torch = mock_torch
-svd_module.StableVideoDiffusionPipeline = mock_diffusers.StableVideoDiffusionPipeline
+
+
+@pytest.fixture(autouse=True)
+def isolate_svd_runtime(monkeypatch):
+    """Keep fake GPU backends local to these tests and restore them on teardown."""
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = False
+    monkeypatch.setattr(svd_module, "DIFFUSERS_AVAILABLE", True)
+    monkeypatch.setattr(svd_module, "torch", torch)
+    monkeypatch.setattr(svd_module, "StableVideoDiffusionPipeline", MagicMock())
+    monkeypatch.setattr(svd_module, "load_image", MagicMock(), raising=False)
+    monkeypatch.setattr(svd_module, "export_to_video", MagicMock(), raising=False)
 
 
 def test_svd_canvas_fit_preserves_portrait_geometry_without_stretching():

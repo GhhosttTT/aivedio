@@ -22,3 +22,21 @@ python3 -m scripts.setup_ltx_preview --check
 - [FP8 T5-XXL 文本编码器](https://huggingface.co/comfyanonymous/flux_text_encoders) 单独加载。
 
 [文件清单](../src/services/ltx_preview_assets.py) 固定了两套源的提交、文件大小和 SHA-256。使用或分发权重前请查看上游模型许可。
+
+## 从第一帧生成无声试片
+
+需要 Python 3.10 或 3.11、FFmpeg（含 libx264）、ffprobe、支持 BF16 的 PyTorch MPS 和上面的 8 个文件。在独立环境中安装项目和附加依赖。
+
+```bash
+python3 -m pip install -e '.[preview]'
+python3 -m scripts.render_ltx_preview --first-frame frame.png \
+  --prompt "An adult woman watches the setting sun at the coast. Wind lifts her hair. Small waves roll ashore. The camera slowly moves closer." \
+  --output-dir storage/ltx-previews/coast-01 --width 512 --height 288 --frames 49 --seed 42
+```
+
+- 默认使用 MPS。可以显式指定 `--device cpu` 使用 FP32，内存和时间开销较高。不会自动切换设备或调用云端服务。
+- 输入为 PNG、JPEG 或静态 WebP，最多 32 MiB 和 2000 万像素。按 EXIF 调整方向后居中裁切。建议用英文描述具体动作和相机移动，最多 256 个 T5 词元。
+- 宽高为 192 到 640 之间的 32 倍数，总像素不超过 640 × 352。支持横竖屏，固定 24 fps，帧数可选 25、49、73。显存不足时可先尝试 384 × 224 和 25 帧。
+- 逐层展开 FP8 文本编码器，分阶段加载图像编码器、视频模型和解码器。按 [Lightricks 的蒸馏配置](https://github.com/Lightricks/LTX-Video/blob/main/configs/ltxv-2b-0.9.6-distilled.yaml) 采用 8 步随机采样和解码参数。固定种子方便复测，不保证跨设备逐像素相同。
+- 输出目录必须是新目录，并位于项目的 `storage/projects` 之外。得到 `keyframe.png`、`preview.mp4`、`preview.json`。报告包含提示词、输入与输出哈希、模型哈希、推理设置、全帧技术指标和首帧对比。分享报告前请检查提示词和场景信息。
+- 黑屏、零运动、帧数错误或无法读取全部帧会导致生成失败。首帧评分仅衡量颜色分布和像素差异。试片没有音频、口型驱动或正式审核记录，不能据此判断角色一致性或成片达标。

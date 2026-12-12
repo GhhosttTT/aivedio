@@ -99,6 +99,7 @@ jobs:
         run: |
           pytest -q tests/test_services/test_motion_tracks.py \
             tests/test_services/test_ltx_union.py tests/test_services/test_motion_track_review.py \
+            tests/test_services/test_ltx_preview.py \
             tests/test_services/test_pose_review.py \
             tests/test_tasks/test_reviewed_video_publication.py tests/test_services/test_atomic_video_motion_audit.py
       - name: Run media metric tests

@@ -33,9 +33,11 @@ IMPORTS = {
     "pydantic": ("pydantic", "required"),
     "pydantic_settings": ("pydantic-settings", "required"),
     "redis": ("redis", "required"),
+    "safetensors": ("safetensors", "optional"),
     "sqlalchemy": ("SQLAlchemy", "required"),
     "starlette": ("starlette", "transitive"),  # fastapi dependency
     "torch": ("torch", "required"),
+    "transformers": ("transformers", "required"),
 }
 
 

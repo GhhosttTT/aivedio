@@ -45,6 +45,10 @@ asr = [
 metrics = [
     "gputil>=1.4",
 ]
+preview = [
+    "sentencepiece>=0.2,<0.3",
+    "safetensors>=0.4.5,<1",
+]
 
 [tool.black]
 line-length = 100
