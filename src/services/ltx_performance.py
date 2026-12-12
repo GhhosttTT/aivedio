@@ -77,7 +77,9 @@ def _report(directory: Path):
     guides = report.get("guidance", [])
     if not isinstance(guides, list) or not all(isinstance(row, dict) for row in guides):
         raise ValueError("Invalid draft guidance")
-    validate_reference_frames([row.get("frame_index") for row in guides], config)
+    validate_reference_frames(
+        [row.get("frame_index") for row in guides], config, report.get("guide_region")
+    )
     for guide in guides:
         if guide.get("time_seconds") != guide["frame_index"] / config.fps:
             raise ValueError("Reference timing does not match frame index")
@@ -305,6 +307,8 @@ def review(directory: Path, *, baseline: Path | None = None, model: Path = FACE_
             },
         },
     }
+    if report.get("guide_region") is not None:
+        evidence["guide_region"] = report["guide_region"]
     with mp.tasks.vision.FaceLandmarker.create_from_options(options) as detector:
 
         def measure(rgb, label):

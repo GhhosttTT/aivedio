@@ -149,7 +149,18 @@ def _measure_reference(video, path, index, config):
     return comparison
 
 
-def render(source, prompt, destination, config, model_dir, device, *, scene=None, references=None):
+def render(
+    source,
+    prompt,
+    destination,
+    config,
+    model_dir,
+    device,
+    *,
+    scene=None,
+    references=None,
+    guide_region=None,
+):
     from src.config import settings
 
     root = Path(settings.STORAGE_PATH).resolve()
@@ -158,7 +169,7 @@ def render(source, prompt, destination, config, model_dir, device, *, scene=None
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Choose a new directory: {destination}")
     references = references or {}
-    validate_reference_frames(list(references), config)
+    validate_reference_frames(list(references), config, guide_region)
     image = _keyframe(source, config)
     guides = {i: _keyframe(references[i], config) for i in sorted(references)}
     _check_runtime()
@@ -183,6 +194,7 @@ def render(source, prompt, destination, config, model_dir, device, *, scene=None
             config,
             device=device,
             references=guides,
+            guide_region=guide_region,
             progress=progress,
         )
         progress("encode and measure")
@@ -217,6 +229,8 @@ def render(source, prompt, destination, config, model_dir, device, *, scene=None
             "first_frame": reference,
             "guidance": guidance,
         }
+        if guide_region is not None:
+            report["guide_region"] = list(guide_region)
         path = Path(work) / "preview.json"
         path.write_text(
             json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
@@ -240,6 +254,13 @@ def main(argv=None):
         default=[],
         metavar=("INDEX", "IMAGE"),
         help="Zero-based frame index and reference image, up to three extra references in total",
+    )
+    parser.add_argument(
+        "--guide-region",
+        type=float,
+        nargs=4,
+        metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+        help="Use only this normalized rectangle of each fitted extra reference (0 to 1)",
     )
     parser.add_argument("--scene-id", type=int, help="Database scene ID within the project")
     parser.add_argument(
@@ -266,7 +287,7 @@ def main(argv=None):
         keys = [(int(i), Path(path)) for i, path in args.keyframe]
         if args.last_frame is not None:
             keys.append((config.frames - 1, args.last_frame))
-        validate_reference_frames([i for i, _ in keys], config)
+        validate_reference_frames([i for i, _ in keys], config, args.guide_region)
         if args.first_frame is not None:
             data, prompt, scene = read_image(args.first_frame), args.prompt, None
         else:
@@ -282,6 +303,7 @@ def main(argv=None):
             args.device,
             scene=scene,
             references={i: read_image(path) for i, path in keys},
+            guide_region=args.guide_region,
         )
     except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

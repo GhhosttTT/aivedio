@@ -176,6 +176,9 @@ def test_review_unmodified_mp4_and_guide_hashes(tmp_path):
         ],
     }
     path = tmp_path / "preview.json"
+    path.write_text(json.dumps({**report, "guide_region": [0, 0, 0.01, 0.01]}))
+    with pytest.raises(ValueError, match="Guide region"):
+        review._report(tmp_path)
     path.write_text(json.dumps(report))
     doc, validated = review._report(tmp_path)
     targets, blob = review._samples(tmp_path, doc, validated)

@@ -151,7 +151,43 @@ def _coordinates(settings: PreviewSettings):
     return torch.stack(torch.meshgrid(*axes, indexing="ij")).reshape(1, 3, -1)
 
 
-def _sample(network, first, text, settings, schedule, generator, progress, *, references=None):
+def _guide_cells(settings, region):
+    """Select token centers in fitted image coordinates, in encoder row-major order."""
+    if (
+        not isinstance(region, (tuple, list))
+        or len(region) != 4
+        or any(type(v) not in (float, int) for v in region)
+    ):
+        raise ValueError("Guide region requires four numeric coordinates")
+    left, top, right, bottom = region
+    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+        raise ValueError(
+            "Guide region must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1"
+        )
+    _, height, width = settings.grid
+    cells = [
+        y * width + x
+        for y in range(height)
+        for x in range(width)
+        if left <= (x + 0.5) / width < right and top <= (y + 0.5) / height < bottom
+    ]
+    if not cells:
+        raise ValueError("Guide region must include the center of at least one 32 x 32 cell")
+    return cells
+
+
+def _sample(
+    network,
+    first,
+    text,
+    settings,
+    schedule,
+    generator,
+    progress,
+    *,
+    references=None,
+    guide_region=None,
+):
     import torch
 
     device, dtype = network.device, network.dtype
@@ -162,13 +198,24 @@ def _sample(network, first, text, settings, schedule, generator, progress, *, re
     # The causal video grid groups eight frames per token. Replacing a grid
     # slice with a still would wrongly constrain all eight frames in the group.
     reference_count = 0
+    selection = None
     if references:
         ids = sorted(references)
         points = coords[:, :, :count].repeat(1, 1, len(ids))
         for index, frame in enumerate(ids):
             points[:, 0, index * count : (index + 1) * count] = frame / settings.fps
-        coords = torch.cat([points, coords], dim=2)
         guides = torch.cat([references[frame] for frame in ids], dim=1)
+        if guide_region is not None:
+            cells = _guide_cells(settings, guide_region)
+            selection = torch.tensor(
+                [i * count + cell for i in range(len(ids)) for cell in cells],
+                device="cpu",
+                dtype=torch.long,
+            )
+            indices = selection.to(device)
+            points = points.index_select(2, indices)
+            guides = guides.index_select(1, indices)
+        coords = torch.cat([points, coords], dim=2)
         reference_count = guides.shape[1]
         # Keep the base sampling and decode noise identical in paired runs.
         # Each time point has a separate stream, so adding an earlier point
@@ -194,8 +241,12 @@ def _sample(network, first, text, settings, schedule, generator, progress, *, re
             jitter = torch.cat(
                 [torch.randn(first.shape, generator=rng, device="cpu") for rng in guide_rngs],
                 dim=1,
-            ).to(device)
-            model_input = torch.cat([guides + jitter * scale, x], dim=1)
+            )
+            # Draw the full noise field before selecting cells so overlapping
+            # regions retain exactly the same noise across paired runs.
+            if selection is not None:
+                jitter = jitter.index_select(1, selection)
+            model_input = torch.cat([guides + jitter.to(device) * scale, x], dim=1)
         times = torch.full(model_input.shape[:2], 1000.0 * sigma, device=device)
         times[:, : reference_count + count] = 0
         velocity = network(
@@ -238,13 +289,17 @@ def _release(device):
         torch.mps.empty_cache()
 
 
-def validate_reference_frames(indices, settings: PreviewSettings):
+def validate_reference_frames(indices, settings: PreviewSettings, guide_region=None):
     if len(indices) > 3:
         raise ValueError("Use at most three additional keyframes including the end frame")
     if any(type(i) is not int or not 0 < i < settings.frames for i in indices):
         raise ValueError(f"Additional keyframe indices must be from 1 to {settings.frames - 1}")
     if len(set(indices)) != len(indices):
         raise ValueError("Duplicate keyframe index")
+    if guide_region is not None:
+        if not indices:
+            raise ValueError("Guide region requires a last frame or an intermediate keyframe")
+        _guide_cells(settings, guide_region)
 
 
 def generate_frames(
@@ -255,13 +310,14 @@ def generate_frames(
     *,
     device: str,
     references: Mapping[int, object] | None = None,
+    guide_region=None,
     progress: Callable[[str], None] = lambda _: None,
 ):
     """Generate RGB frames locally, with no database or service mutations."""
     if not prompt.strip() or len(prompt) > 3000:
         raise ValueError("Provide a nonempty caption up to 3000 characters")
     references = references or {}
-    validate_reference_frames(list(references), settings)
+    validate_reference_frames(list(references), settings, guide_region)
     for still in (image, *references.values()):
         if still.size != (settings.width, settings.height) or still.mode != "RGB":
             raise ValueError("Expected a fitted RGB keyframe")
@@ -296,6 +352,7 @@ def generate_frames(
             generator,
             progress,
             references=guides,
+            guide_region=guide_region,
         )
         _release(device)
         progress("decode frames")

@@ -158,6 +158,49 @@ def test_guide_indices_checked_before_inference(indices):
         preview.validate_reference_frames(indices, preview.PreviewSettings(frames=25))
 
 
+@pytest.mark.parametrize(
+    "region",
+    [
+        [0, 0, 1],
+        [-0.1, 0, 1, 1],
+        [0, 0, 1, 1.2],
+        [0.7, 0, 0.6, 1],
+        [0, 0, 1, 0],
+        [0, 0, 0.01, 0.01],
+        [False, 0, 1, 1],
+        [0, 0, float("nan"), 1],
+    ],
+)
+def test_invalid_guide_region(region):
+    with pytest.raises(ValueError, match="Guide region"):
+        preview.validate_reference_frames([24], preview.PreviewSettings(), region)
+
+
+def test_guide_region_requires_extra_keyframe_before_reading_files(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "--first-frame",
+                "absent.png",
+                "--prompt",
+                "test",
+                "--guide-region",
+                "0",
+                "0",
+                "0.5",
+                "0.5",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )
+    assert "Guide region requires" in capsys.readouterr().err
+
+
+def test_region_uses_fitted_grid_centers_and_half_open_bounds():
+    settings = preview.PreviewSettings(256, 192, 25)
+    assert preview._guide_cells(settings, (1 / 16, 0.25, 5 / 16, 0.75)) == [8, 9, 16, 17, 24, 25]
+
+
 def test_last_frame_and_index_cannot_collide(tmp_path, capsys):
     with pytest.raises(SystemExit) as error:
         cli.main(
@@ -202,7 +245,7 @@ def test_conditioning_coordinates_noise_and_output_alignment():
             velocity[:, : -4 * count] = float("nan")
             return (velocity,)
 
-    def run(guides):
+    def run(guides, region=None):
         model = Probe()
         rng = torch.Generator().manual_seed(cfg.seed)
         latents = preview._sample(
@@ -214,12 +257,22 @@ def test_conditioning_coordinates_noise_and_output_alignment():
             rng,
             lambda _: None,
             references=guides,
+            guide_region=region,
         )
         return model.calls, latents, rng.get_state()
 
     paired, pair_output, pair_state = run({24: end, 13: middle})
     single, single_output, single_state = run({24: end})
     plain, plain_output, plain_state = run({})
+    cropped, crop_output, crop_state = run({24: end, 13: middle}, [0.5, 0, 1, 0.5])
+    cells = [3, 4, 5, 9, 10, 11, 15, 16, 17]
+    kept = cells + [count + i for i in cells] + list(range(2 * count, 6 * count))
+    assert torch.equal(crop_state, pair_state)
+    assert torch.equal(crop_output, pair_output)
+    for whole, part in zip(paired, cropped):
+        assert torch.equal(part["hidden_states"], whole["hidden_states"][:, kept])
+        assert torch.equal(part["video_coords"], whole["video_coords"][:, :, kept])
+        assert torch.equal(part["timestep"], whole["timestep"][:, kept])
     assert torch.equal(plain_output, pair_output) and torch.equal(single_output, pair_output)
     assert torch.equal(plain_state, pair_state) and torch.equal(plain_state, single_state)
     assert pair_output.shape == (1, 128, 4, 6, 6)
@@ -255,7 +308,10 @@ def test_intermediate_and_last_frame_evidence_uses_encoded_mp4(monkeypatch, tmp_
         Image.fromarray(frames[index]).save(buf, format="PNG")
         return buf.getvalue()
 
-    def sample(*args, references, **kwargs):
+    region = [0.5, 0, 1, 0.75]
+
+    def sample(*args, references, guide_region, **kwargs):
+        assert guide_region == region
         assert list(references) == [12, 24]
         assert references[12].getpixel((0, 0)) == (120, 80, 110)
         return frames
@@ -266,8 +322,16 @@ def test_intermediate_and_last_frame_evidence_uses_encoded_mp4(monkeypatch, tmp_
     # Deliberately give the wrong target at the end to prove the report
     # measures generated frames without compositing the supplied image.
     report = cli.render(
-        png(0), "movement", out, config, tmp_path, "cpu", references={24: png(0), 12: png(12)}
+        png(0),
+        "movement",
+        out,
+        config,
+        tmp_path,
+        "cpu",
+        references={24: png(0), 12: png(12)},
+        guide_region=region,
     )
+    assert json.loads((out / "preview.json").read_text())["guide_region"] == region
     mid, tail = report["guidance"]
     assert mid["frame_index"] == 12 and mid["time_seconds"] == 0.5
     assert mid["comparison"]["pixel_delta"] < 0.02
