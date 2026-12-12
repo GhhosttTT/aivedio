@@ -839,7 +839,7 @@ export function ReviewPanel({projectId, updatedAt}: {projectId: number; updatedA
     const compareBaseline = async () => {
         const baseline = baselinePath.trim();
         if (!baselineFile && !baseline) {
-            setError('请上传 Seed Dance 基线视频，或填写服务端可访问的视频路径');
+            setError('请上传 Seed Dance 基线视频，或填写当前项目的视频路径');
             return;
         }
         setBusy(true);
@@ -956,8 +956,8 @@ export function ReviewPanel({projectId, updatedAt}: {projectId: number; updatedA
             <label style={{marginTop: 14}}>上传基线视频
                 <input type="file" accept="video/mp4,video/quicktime,video/x-matroska,video/webm" onChange={e => setBaselineFile(e.target.files?.[0] || null)}/>
             </label>
-            <label style={{marginTop: 14}}>服务端视频路径（可选）
-                <input value={baselinePath} onChange={e => setBaselinePath(e.target.value)} placeholder="例如 D:\baseline\seed-dance-reference.mp4"/>
+            <label style={{marginTop: 14}}>当前项目内的视频路径（可选）
+                <input value={baselinePath} onChange={e => setBaselinePath(e.target.value)} placeholder={`例如 storage/projects/${projectId}/reviews/baselines/reference.mp4`}/>
             </label>
         </section>
         {!Object.keys(reports).length && !error && <p className="wb-muted">暂无审核记录</p>}

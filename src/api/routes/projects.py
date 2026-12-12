@@ -442,6 +442,21 @@ def _production_error_status(message: str) -> int:
     return status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
+def _baseline_video(project_id: int, path: str | None) -> Path:
+    root = Path(storage_manager.base_path).resolve() / "projects" / str(project_id)
+    try:
+        video = Path(path or "").resolve()
+        if (
+            video.is_relative_to(root)
+            and video.suffix.lower() in {".mp4", ".mov", ".mkv", ".m4v", ".webm"}
+            and video.is_file()
+        ):
+            return video
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise HTTPException(400, "请使用当前项目内的视频文件，其他基线视频请直接上传")
+
+
 @router.post("/{project_id}/seed-dance-baseline")
 def compare_seed_dance_baseline(
     project_id: int,
@@ -457,12 +472,8 @@ def compare_seed_dance_baseline(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    candidate = Path(request.candidate_path or project.final_video_path or "")
-    baseline = Path(request.baseline_path)
-    if not candidate.is_file():
-        raise HTTPException(status_code=400, detail="Candidate video does not exist; generate the project video first")
-    if not baseline.is_file():
-        raise HTTPException(status_code=400, detail="Seed Dance baseline video does not exist")
+    candidate = _baseline_video(project_id, request.candidate_path or project.final_video_path)
+    baseline = _baseline_video(project_id, request.baseline_path)
 
     review_root = storage_manager.get_project_path(project_id) / "reviews"
     from scripts.compare_video_baseline import compare
@@ -500,9 +511,7 @@ def upload_seed_dance_baseline(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    candidate = Path(project.final_video_path or "")
-    if not candidate.is_file():
-        raise HTTPException(status_code=400, detail="Candidate video does not exist; generate the project video first")
+    candidate = _baseline_video(project_id, project.final_video_path)
 
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".mp4", ".mov", ".mkv", ".webm"}:

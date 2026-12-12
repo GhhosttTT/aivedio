@@ -879,8 +879,8 @@ def test_seed_dance_baseline_endpoint_writes_project_review(tmp_path, monkeypatc
     from scripts import compare_video_baseline
 
     monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
-    candidate = tmp_path / "candidate.mp4"
-    baseline = tmp_path / "baseline.mp4"
+    candidate = storage_manager.get_project_path(1) / "candidate.mp4"
+    baseline = storage_manager.get_project_path(1) / "baseline.mp4"
     candidate.write_bytes(b"candidate")
     baseline.write_bytes(b"baseline")
     monkeypatch.setattr(compare_video_baseline, "compare", lambda *_args, **_kwargs: {
@@ -920,7 +920,7 @@ def test_seed_dance_baseline_upload_writes_project_review(tmp_path, monkeypatch)
     from scripts import compare_video_baseline
 
     monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
-    candidate = tmp_path / "candidate.mp4"
+    candidate = storage_manager.get_project_path(1) / "candidate.mp4"
     candidate.write_bytes(b"candidate")
     monkeypatch.setattr(compare_video_baseline, "compare", lambda candidate_path, baseline_path, **_kwargs: {
         "kind": "seed_dance_baseline_comparison",
@@ -958,7 +958,7 @@ def test_seed_dance_baseline_upload_rejects_non_video(tmp_path, monkeypatch):
     from src.utils.storage import storage_manager
 
     monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
-    candidate = tmp_path / "candidate.mp4"
+    candidate = storage_manager.get_project_path(1) / "candidate.mp4"
     candidate.write_bytes(b"candidate")
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
@@ -1036,7 +1036,7 @@ def test_seed_dance_baseline_upload_failure_leaves_no_partial_file(tmp_path, mon
     from src.utils.storage import storage_manager
 
     monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
-    candidate = tmp_path / "candidate.mp4"
+    candidate = storage_manager.get_project_path(1) / "candidate.mp4"
     candidate.write_bytes(b"candidate")
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
@@ -1054,3 +1054,40 @@ def test_seed_dance_baseline_upload_failure_leaves_no_partial_file(tmp_path, mon
         upload_seed_dance_baseline(1, upload, SimpleNamespace(id=2), db)
 
     assert not (storage_manager.get_project_path(1) / "reviews" / "baselines" / "seed_dance_baseline.mp4").exists()
+
+@pytest.mark.parametrize("role", ["baseline", "candidate", "linked", "final", "private"])
+def test_comparison_never_reads_outside_project(tmp_path, monkeypatch, role):
+    from src.utils.storage import storage_manager
+    from scripts import compare_video_baseline
+
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path)
+    own = storage_manager.get_project_path(1) / "clip.mp4"
+    foreign = storage_manager.get_project_path(2) / "clip.mp4"
+    if role == "private":
+        foreign = tmp_path / "ltx-previews" / "private.mp4"
+        foreign.parent.mkdir()
+    own.write_bytes(b"own")
+    foreign.write_bytes(b"other")
+    if role == "linked":
+        link = own.with_name("link.mp4")
+        link.symlink_to(foreign)
+        foreign = link
+    db = Mock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+        final_video_path=str(foreign if role == "final" else own)
+    )
+    compare = Mock()
+    monkeypatch.setattr(compare_video_baseline, "compare", compare)
+    with pytest.raises(HTTPException) as exc:
+        if role == "final":
+            upload_seed_dance_baseline(
+                1, UploadFile(filename="baseline.mp4", file=BytesIO(b"clip")), SimpleNamespace(id=3), db
+            )
+        else:
+            request = SeedDanceBaselineRequest(
+                baseline_path=str(own if role == "candidate" else foreign),
+                candidate_path=str(foreign) if role == "candidate" else None,
+            )
+            compare_seed_dance_baseline(1, request, SimpleNamespace(id=3), db)
+    assert exc.value.status_code == 400
+    compare.assert_not_called()
