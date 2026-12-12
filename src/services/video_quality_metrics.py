@@ -591,12 +591,13 @@ def _range_score(value: float, *, low: float, high: float, soft_low: float, soft
     return max(0.0, 5.0 * (soft_high - value) / max(soft_high - high, 1e-6))
 
 
-def _probe(path: Path) -> dict[str, Any]:
+def _probe(path: Path, *, local_video_only: bool = False) -> dict[str, Any]:
     result = subprocess.run(
         [
             "ffprobe",
             "-v",
             "error",
+            *(["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm"] if local_video_only else []),
             "-show_entries",
             "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,channels,sample_rate,duration,start_time:format=duration",
             "-of",

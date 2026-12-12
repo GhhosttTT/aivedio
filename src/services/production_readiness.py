@@ -664,6 +664,7 @@ class ProductionReadinessService:
                 if ltx_union.mode(item):
                     if ltx_union.mode(plan.as_dict()) != ltx_union.mode(item):
                         raise ValueError("镜头计划缺少指定的 Union Control 模式")
+                    union_reference.require_project_source(scene.project_id, plan.motion_reference_video)
                     union_reference.inspect_source(plan.motion_reference_video, plan.target_duration_seconds, plan.fps)
                 elif not motion_tracks.plan_tracks(plan.as_dict()):
                     raise ValueError("镜头计划缺少剧本中指定的运动轨迹")

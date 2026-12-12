@@ -1029,6 +1029,8 @@ class _ComfyVideoGenerator:
         self.last_seed = seed
         shot_plan_payload = self.shot_plan.as_dict() if self.shot_plan else None
         if union_mode:
+            if getattr(self.scene, "project_id", None) is not None:
+                union_reference.require_project_source(self.scene.project_id, self.shot_plan.motion_reference_video)
             guide = union_reference.prepare(
                 self.shot_plan.motion_reference_video, Path(output_path).parent, settings.GENERATION_WIDTH,
                 settings.GENERATION_HEIGHT, self.shot_plan.num_frames, fps, duration,

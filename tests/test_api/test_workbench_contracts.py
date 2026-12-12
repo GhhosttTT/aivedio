@@ -2631,3 +2631,62 @@ def test_auto_rewrites_cannot_discard_tracks(setup):
     with pytest.raises(ValueError, match="运动轨迹"):
         generator.regenerate_scene(1, 1)
     assert scene.image_path == "old.png" and scene.shot_spec["motion_tracks"] == tracks
+
+
+def test_union_reference_upload_is_project_scoped_and_edit_preserves_media(setup):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    client, db, root = setup
+    source = root / "action.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=2",
+                    "-c:v", "libx264", str(source)], check=True)
+    url = "/api/projects/1/motion-references"
+    upload = {"file": ("../../action.mp4", source.read_bytes(), "video/mp4")}
+    result = client.post(url, files=upload)
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert (data["width"], data["height"], data["duration_seconds"]) == (160, 96, 2)
+    path = Path(data["motion_reference_video"])
+    assert path == root / "storage" / "projects" / "1" / "motion-references" / (data["sha256"] + ".mp4")
+    assert path.read_bytes() == source.read_bytes()
+    assert client.post(url, files=upload).json() == data
+    scene = db.query(Scene).one()
+    scene.audio_path = "approved.wav"
+    db.commit()
+    edit = "/api/projects/1/scenes/1"
+    payload = {"visual_description": scene.visual_description, "dialogue": scene.dialogue, "characters": [],
+               "shot_spec": {"shot_role": "action", "union_control": "pose", "motion_reference_video": str(path)}}
+    assert client.put(edit, json=payload).status_code == 200
+    db.expire_all()
+    assert scene.image_path == "old.png" and scene.audio_path == "approved.wav" and not scene.video_path
+    assert scene.shot_spec["union_control"] == "pose"
+    assert client.put(edit, json={**payload, "shot_spec": None}).status_code == 409
+    payload.update(previous_union_control="pose", previous_motion_reference_video=str(path))
+    payload["shot_spec"]["union_control"] = "depth"
+    assert client.put(edit, json=payload).status_code == 200
+    assert client.put(edit, json=payload).status_code == 409
+    payload["previous_union_control"] = "depth"
+    outside = root / path.name
+    outside.write_bytes(path.read_bytes())
+    payload["shot_spec"]["motion_reference_video"] = str(outside)
+    assert client.put(edit, json=payload).status_code == 422
+    payload["shot_spec"]["motion_reference_video"] = str(path)
+    path.write_bytes(b"changed")
+    assert client.put(edit, json=payload).status_code == 422
+    assert client.put(edit, json={**payload, "shot_spec": None}).status_code == 200
+    client.headers["Authorization"] = "Bearer " + create_access_token({"sub": "2"})
+    assert client.post(url, files=upload).status_code == 404
+
+
+@pytest.mark.parametrize("name,data", [("video.mp4", b""), ("video.mp4", b"bad"), ("video.exe", b"bad"),
+                                      ("big.mp4", b"12345")])
+def test_union_bad_upload_leaves_no_files(setup, monkeypatch, name, data):
+    client, _, root = setup
+    monkeypatch.setattr("src.services.union_reference.MAX_UPLOAD_BYTES", 4)
+    result = client.post("/api/projects/1/motion-references", files={"file": (name, data, "video/mp4")})
+    assert result.status_code == 422
+    assert not list((root / "storage/projects/1/motion-references").glob("*"))

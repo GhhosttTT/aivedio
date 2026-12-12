@@ -42,6 +42,7 @@ from src.api.schemas import (
 )
 from src.api.dependencies import get_current_user, require_project_access
 from src.services.project_manager import ProjectManager
+from src.services import union_reference
 from src.services.script_generator import ScriptGenerator, ScriptParseError
 from src.services.task_orchestrator import TaskOrchestrator
 from src.services.production_readiness import clear_production_readiness_cache, get_cached_production_readiness
@@ -2016,6 +2017,21 @@ def regenerate_scene(project_id: int, request: RegenerateSceneRequest, db_sessio
         )
 
 
+@router.post("/{project_id}/motion-references")
+def upload_motion_reference(project_id: int, file: UploadFile = File(...),
+                            db_session: Session = Depends(get_db_session)):
+    """Store a project-owned source clip independently of the scene edit."""
+    project = db_session.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(404, "项目不存在")
+    if project.status == ProjectStatus.IN_PRODUCTION:
+        raise HTTPException(409, "项目正在制作，不能修改动作参考视频")
+    try:
+        return union_reference.store_upload(project_id, file.filename, file.file)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.post("/{project_id}/bgm")
 def upload_project_bgm(
     project_id: int,
@@ -2667,6 +2683,15 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
         raise HTTPException(409, "原镜头规格无效，无法安全更新运动轨迹") from exc
     updating_spec = "shot_spec" in request.model_fields_set
     new_spec = (request.shot_spec or ShotSpecification()) if updating_spec else stored
+    if updating_spec and (stored.union_control or new_spec.union_control):
+        if (request.previous_union_control != stored.union_control
+                or (request.previous_motion_reference_video or "") != stored.motion_reference_video):
+            raise HTTPException(409, "参考视频或控制模式已更新，请刷新分镜后再编辑")
+        if new_spec.union_control:
+            try:
+                union_reference.require_project_source(project_id, new_spec.motion_reference_video)
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise HTTPException(422, "请重新上传当前项目的动作参考视频") from exc
     if request.previous_motion_tracks is not None and request.previous_motion_tracks != stored.motion_tracks:
         raise HTTPException(409, "运动轨迹已在其他窗口更新，请刷新后重新编辑")
     if stored.motion_tracks and updating_spec and (
@@ -2718,7 +2743,11 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
         and existing_visible == visible_characters
     )
     same_dialogue = (scene.dialogue or "").strip() == (request.dialogue or "").strip()
-    keep_opening = bool(stored.motion_tracks or new_spec.motion_tracks) and same_scene and (
+    if new_spec.union_control and len(visible_characters) > 1:
+        raise HTTPException(422, "Union Control 仅支持单人或空镜")
+    keep_opening = bool(
+        stored.motion_tracks or new_spec.motion_tracks or stored.union_control or new_spec.union_control
+    ) and same_scene and (
         stored.keyframe_contract() == new_spec.keyframe_contract()
     )
     opening_hash = None

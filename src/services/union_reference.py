@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -13,14 +15,64 @@ from src.services.generation_review import file_hash
 from src.services.video_quality_metrics import _probe, video_candidate_metrics, video_motion_reference_metrics
 
 
-def inspect_source(source, duration, fps):
+VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+
+
+def project_directory(project_id):
+    from src.utils.storage import storage_manager
+
+    project = storage_manager.get_project_path(project_id)
+    directory = project / "motion-references"
+    if directory.is_symlink() or project.is_symlink():
+        raise ValueError("参考视频目录无效")
+    return directory
+
+
+def require_project_source(project_id, source):
     path = Path(source)
-    if not path.is_file() or path.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm", ".m4v"}:
-        raise ValueError("Union Control 需要本地 MP4、MOV、MKV、WebM 或 M4V 参考视频")
+    if (path.suffix.lower() not in VIDEO_SUFFIXES or not re.fullmatch("[0-9a-f]{64}", path.stem)
+            or path.is_symlink() or path.resolve().parent != project_directory(project_id).resolve()
+            or not path.is_file() or file_hash(path) != path.stem):
+        raise ValueError("请上传当前项目的动作参考视频，文件缺失或已改变")
+
+
+def store_upload(project_id, filename, stream):
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in VIDEO_SUFFIXES:
+        raise ValueError("请选择 MP4、MOV、MKV、WebM 或 M4V 文件")
+    directory = project_directory(project_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        temp = Path(work) / ("input" + suffix)
+        with temp.open("wb") as output:
+            while block := stream.read(1024 * 1024):
+                if output.tell() + len(block) > MAX_UPLOAD_BYTES:
+                    raise ValueError("参考视频不能超过 256 MB")
+                output.write(block)
+        if not temp.stat().st_size:
+            raise ValueError("参考视频为空")
+        info = inspect_media(temp)
+        duration = info["video_duration_seconds"] or info["duration_seconds"]
+        digest = file_hash(temp)
+        result = directory / (digest + suffix)
+        os.replace(temp, result)
+    return {"motion_reference_video": str(result), "sha256": digest,
+            "duration_seconds": round(duration, 3), "width": info["width"], "height": info["height"]}
+
+
+def inspect_media(path):
     try:
-        info = _probe(path.resolve())
+        return _probe(path.resolve(), local_video_only=True)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError("无法解码 Union Control 参考视频") from exc
+
+
+def inspect_source(source, duration, fps):
+    path = Path(source)
+    if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES:
+        raise ValueError("Union Control 需要本地 MP4、MOV、MKV、WebM 或 M4V 参考视频")
+    info = inspect_media(path)
     available = info["video_duration_seconds"] or info["duration_seconds"]
     if available + 0.5 / fps < duration:
         raise ValueError(f"参考画面只有 {available:.3f} 秒，短于镜头所需的 {duration:.3f} 秒")
@@ -55,6 +107,7 @@ def prepare(source, directory, width, height, frames, fps, duration):
         try:
             subprocess.run([
                 "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+                "-format_whitelist", "mov,matroska,webm",
                 "-i", str(source), "-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1",
                 "-an", "-sn", "-dn", "-vf", filters, "-frames:v", str(frames),
                 "-c:v", "libx264", "-crf", "15", "-pix_fmt", "yuv420p", str(temp),

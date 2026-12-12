@@ -421,6 +421,8 @@ class RegenerateSceneRequest(BaseModel):
 
 
 class SceneUpdate(BaseModel):
+    previous_union_control: Optional[str] = Field(None, max_length=10)
+    previous_motion_reference_video: Optional[str] = Field(None, max_length=1000)
     previous_motion_tracks: Optional[List[MotionTrack]] = Field(None, max_length=8)
     shot_spec: Optional[ShotSpecification] = None
     visual_description: str = Field(..., min_length=1, max_length=1500)
