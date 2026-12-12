@@ -167,17 +167,21 @@ def test_adaptive_sampling_scales_with_duration_and_stays_bounded(monkeypatch, t
     class FakeCapture:
         def __init__(self):
             self.positions = []
+            self.position = 0
 
         def isOpened(self):
             return True
 
         def get(self, property_id):
-            return 2400
+            return 2400 if property_id == 7 else self.position
 
         def set(self, property_id, value):
             self.positions.append(value)
+            self.position = value
+            return True
 
         def read(self):
+            self.position += 1
             return True, object()
 
         def release(self):
@@ -202,7 +206,7 @@ def test_adaptive_sampling_scales_with_duration_and_stays_bounded(monkeypatch, t
     )
 
     assert len(frames) == 96
-    assert len(capture.positions) == 96
+    assert len(capture.positions) == 95  # Frame zero needs no seek.
 
 
 def test_explicit_sampling_budget_is_preserved(monkeypatch, tmp_path):
@@ -210,13 +214,17 @@ def test_explicit_sampling_budget_is_preserved(monkeypatch, tmp_path):
         def isOpened(self):
             return True
 
-        def get(self, _property_id):
-            return 2400
+        position = 0
 
-        def set(self, _property_id, _value):
-            pass
+        def get(self, property_id):
+            return 2400 if property_id == 7 else self.position
+
+        def set(self, property_id, value):
+            self.position = value
+            return True
 
         def read(self):
+            self.position += 1
             return True, object()
 
         def release(self):
@@ -618,3 +626,37 @@ def test_audio_signal_metrics_ignores_negative_inf_values(monkeypatch, tmp_path)
     assert metrics["audio_signal_status"] == "usable"
     assert metrics["audio_peak_db"] == -6.80
     assert metrics["audio_rms_db"] == -13.20
+
+@pytest.mark.parametrize("failed_at", ["set", "position", "decode"])
+def test_wrong_frame_cannot_be_reported_as_requested(monkeypatch, tmp_path, failed_at):
+    from unittest.mock import Mock
+
+    cv2 = pytest.importorskip("cv2")
+    cap = Mock()
+    cap.isOpened.return_value = True
+    positions = iter([0, 3 if failed_at == "position" else 4, 7])
+    cap.get.side_effect = lambda prop: 5 if prop == cv2.CAP_PROP_FRAME_COUNT else next(positions)
+    cap.set.return_value = failed_at != "set"
+    cap.read.return_value = True, np.full((20, 20, 3), 55, dtype=np.uint8)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: cap)
+    result = video_frame_reference_metrics(tmp_path / "test.mp4", tmp_path / "frame.png", 4)
+    assert result["status"] == "unavailable"
+    assert "frame 4" in result["error"]
+    cap.release.assert_called_once()
+    assert cap.read.call_count == int(failed_at == "decode")
+
+
+def test_reference_and_temporal_histograms_detect_red_only_change(tmp_path):
+    from src.services.video_quality_metrics import _frame_histogram_distances, _frame_reference_metrics
+
+    cv2 = pytest.importorskip("cv2")
+    black = np.zeros((64, 64, 3), np.uint8)
+    red = black.copy()
+    red[:, :, 2] = 255
+    path = tmp_path / "red.png"
+    assert cv2.imwrite(str(path), red)
+    assert _frame_reference_metrics(black, path, cv2, np)["score"] < 2.5
+    assert _frame_reference_metrics(red, path, cv2, np)["score"] == 5
+    assert _frame_histogram_distances([black, red, red], cv2) == pytest.approx([1, 0])
+    almost = np.full_like(red, 127)
+    assert _frame_histogram_distances([almost, almost + 1], cv2)[0] < 0.55

@@ -586,18 +586,36 @@ def _optical_flow_motion_profiles(gray_frames, cv2, np) -> tuple[list[list[float
     return directions, centroids
 
 
+def _color_histogram(frame):
+    """Distribute each pixel over its eight neighboring BGR bins."""
+    import numpy as np
+
+    colors = frame.reshape(-1, 3).astype(np.float32) * (15.0 / 255.0)
+    lower = np.minimum(colors.astype(np.int32), 14)
+    fraction = colors - lower
+    origin = (lower[:, 0] * 16 + lower[:, 1]) * 16 + lower[:, 2]
+    hist = np.zeros(16 ** 3, dtype=np.float64)
+    for b in (0, 1):
+        blue = fraction[:, 0] if b else 1 - fraction[:, 0]
+        for g in (0, 1):
+            weight = blue * (fraction[:, 1] if g else 1 - fraction[:, 1])
+            index = origin + b * 256 + g * 16
+            hist += np.bincount(index, weight * (1 - fraction[:, 2]), minlength=hist.size)
+            hist += np.bincount(index + 1, weight * fraction[:, 2], minlength=hist.size)
+    return hist.astype(np.float32)
+
+
+def _histogram_distance(first, second, cv2):
+    distance = float(cv2.compareHist(first, second, cv2.HISTCMP_BHATTACHARYYA))
+    return max(0.0, min(1.0, distance))
+
+
 def _frame_histogram_distances(frames, cv2) -> list[float]:
     """Measure large content resets between adjacent sampled frames."""
-    histograms = []
-    for frame in frames:
-        histogram = cv2.calcHist([frame], [0, 1], None, [16, 16], [0, 256, 0, 256])
-        cv2.normalize(histogram, histogram)
-        histograms.append(histogram)
+    histograms = [_color_histogram(frame) for frame in frames]
     return [
-        max(0.0, min(1.0, float(cv2.compareHist(
-            histograms[index], histograms[index - 1], cv2.HISTCMP_BHATTACHARYYA
-        ))))
-        for index in range(1, len(histograms))
+        _histogram_distance(before, after, cv2)
+        for before, after in zip(histograms, histograms[1:])
     ]
 
 
@@ -901,13 +919,8 @@ def video_boundary_continuity(video_paths: list[str | Path]) -> dict[str, Any]:
                 float(np.std(previous_gray)) - float(np.std(current_gray))
             ) / 255.0
             pixel_delta = float(np.mean(cv2.absdiff(previous_small, current_small))) / 255.0
-            previous_hist = cv2.calcHist([previous_small], [0, 1], None, [16, 16], [0, 256, 0, 256])
-            current_hist = cv2.calcHist([current_small], [0, 1], None, [16, 16], [0, 256, 0, 256])
-            cv2.normalize(previous_hist, previous_hist)
-            cv2.normalize(current_hist, current_hist)
-            histogram_distance = max(
-                0.0,
-                min(1.0, float(cv2.compareHist(previous_hist, current_hist, cv2.HISTCMP_BHATTACHARYYA))),
+            histogram_distance = _histogram_distance(
+                _color_histogram(previous_small), _color_histogram(current_small), cv2
             )
             severe = brightness_delta >= 0.65 and histogram_distance >= 0.7
             severe_style = (
@@ -1085,13 +1098,8 @@ def _frame_reference_metrics(frame, reference_image: str | Path, cv2, np) -> dic
         float(np.mean(boundary_gray)) - float(np.mean(reference_gray))
     ) / 255.0
     pixel_delta = float(np.mean(cv2.absdiff(frame, reference))) / 255.0
-    boundary_hist = cv2.calcHist([frame], [0, 1], None, [16, 16], [0, 256, 0, 256])
-    reference_hist = cv2.calcHist([reference], [0, 1], None, [16, 16], [0, 256, 0, 256])
-    cv2.normalize(boundary_hist, boundary_hist)
-    cv2.normalize(reference_hist, reference_hist)
-    histogram_distance = max(
-        0.0,
-        min(1.0, float(cv2.compareHist(boundary_hist, reference_hist, cv2.HISTCMP_BHATTACHARYYA))),
+    histogram_distance = _histogram_distance(
+        _color_histogram(frame), _color_histogram(reference), cv2
     )
     score = max(
         0.0,
@@ -1100,11 +1108,24 @@ def _frame_reference_metrics(frame, reference_image: str | Path, cv2, np) -> dic
     return {
         "status": "available",
         "reference_image": str(reference_image),
+        "histogram_method": "bgr-16-soft-v1",
         "brightness_delta": round(brightness_delta, 3),
         "pixel_delta": round(pixel_delta, 3),
         "histogram_distance": round(histogram_distance, 3),
         "score": round(score, 2),
     }
+
+
+def _read_position(capture, cv2, index: int):
+    """Never label a frame as a keyframe when the backend could not seek there."""
+    prop = cv2.CAP_PROP_POS_FRAMES
+    if capture.get(prop) != index:
+        if not capture.set(prop, index) or capture.get(prop) != index:
+            raise RuntimeError(f"Cannot seek to video frame {index}")
+    ok, frame = capture.read()
+    if not ok or frame is None or capture.get(prop) != index + 1:
+        raise RuntimeError(f"Cannot confirm decoded video frame {index}")
+    return frame
 
 
 def _read_boundary_frame(path: Path, cv2, np, *, from_end: bool):
@@ -1115,11 +1136,7 @@ def _read_boundary_frame(path: Path, cv2, np, *, from_end: bool):
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         if frame_count <= 0:
             raise RuntimeError(f"Video has no frames for boundary analysis: {path}")
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_count - 1 if from_end else 0)
-        ok, frame = capture.read()
-        if not ok or frame is None:
-            raise RuntimeError(f"Video boundary frame is unreadable: {path}")
-        return frame
+        return _read_position(capture, cv2, frame_count - 1 if from_end else 0)
     finally:
         capture.release()
 
@@ -1136,11 +1153,7 @@ def _read_frame_at_index(path: Path, cv2, frame_index: int):
             raise RuntimeError(
                 f"Requested frame {frame_index} exceeds video frame count {frame_count}: {path}"
             )
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = capture.read()
-        if not ok or frame is None:
-            raise RuntimeError(f"Video frame {frame_index} is unreadable: {path}")
-        return frame
+        return _read_position(capture, cv2, frame_index)
     finally:
         capture.release()
 
@@ -1185,10 +1198,8 @@ def _sample_frames(
         positions = np.linspace(0, frame_count - 1, sample_count, dtype=int)
         frames = []
         for position in positions:
-            capture.set(cv2.CAP_PROP_POS_FRAMES, int(position))
-            ok, frame = capture.read()
-            if ok and frame is not None:
-                frames.append(cv2.resize(frame, (256, 144), interpolation=cv2.INTER_AREA))
+            frame = _read_position(capture, cv2, int(position))
+            frames.append(cv2.resize(frame, (256, 144), interpolation=cv2.INTER_AREA))
     finally:
         capture.release()
     if len(frames) < 2:
