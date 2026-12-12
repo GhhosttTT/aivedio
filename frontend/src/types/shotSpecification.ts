@@ -31,7 +31,10 @@ export interface MotionTrack {
     points: MotionPoint[];
 }
 
+export type UnionMode = 'pose' | 'depth' | 'canny';
+
 export interface ShotSpecification {
+    union_control?: UnionMode | null;
     motion_tracks?: MotionTrack[];
     purpose?: string;
     emotion?: string;

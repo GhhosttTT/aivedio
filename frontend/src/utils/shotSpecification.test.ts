@@ -61,3 +61,19 @@ describe('shot specification save contract', () => {
         }, [])).toThrow('未知');
     });
 });
+
+describe('Union Control', () => {
+    it.each(['pose', 'depth', 'canny'] as const)('saves %s with its reference', union_control => {
+        expect(prepareShotSpecification({union_control, motion_reference_video: ' walk.mp4 '}, ['Alice']))
+            .toMatchObject({union_control, motion_reference_video: 'walk.mp4'});
+    });
+    it('rejects missing videos, multi-cast and incompatible controls', () => {
+        const shot = {union_control: 'pose' as const, motion_reference_video: 'clip.mp4'};
+        expect(() => prepareShotSpecification({...shot, motion_reference_video: ' '}, [])).toThrow('上传');
+        expect(() => prepareShotSpecification(shot, ['A', 'B'])).toThrow('单人');
+        expect(() => prepareShotSpecification({...shot, performance_reference_audio: 'voice.wav'}, [])).toThrow('表演音频');
+        expect(() => prepareShotSpecification({...shot, required_engine_capabilities: ['temporal_keyframes']}, [])).toThrow('关键帧');
+        expect(() => prepareShotSpecification({...shot, motion_tracks: [{points: []}]}, [])).toThrow('运动轨迹');
+        expect(() => prepareShotSpecification({...shot, shot_role: 'dialogue_reaction'}, [])).toThrow('表演要求');
+    });
+});

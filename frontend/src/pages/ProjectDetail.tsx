@@ -38,9 +38,9 @@ export function ProjectDetail() {
     const [savedOptions, setProductionOptions] = useState({provider: '', request_mode: 'reference', multi_shot: true, sequence_level_multi_shot: false, native_audio: true, draft: false, model: '', resolution: '1080p', output_format: 'mp4', return_last_frame: true, camera_fixed: false, watermark: false, duration_seconds: null as number | null, add_bgm: false, bgm_path: null as string | null, bgm_volume: 0.3});
     const [omniOptions, setOmniOptions] = useState(defaultOmniOptions);
     const [defaultProvider, setDefaultProvider] = useState('');
-    const useTracks = (savedOptions.provider || defaultProvider) === 'local_comfyui'
-        && !!project?.scenes?.some(scene => scene.shot_spec?.motion_tracks?.length);
-    const {productionOptions, useOmni} = resolveProductionOptions(savedOptions, defaultProvider, omniOptions, useTracks);
+    const useControlledShots = (savedOptions.provider || defaultProvider) === 'local_comfyui'
+        && !!project?.scenes?.some(scene => scene.shot_spec?.motion_tracks?.length || scene.shot_spec?.union_control);
+    const {productionOptions, useOmni} = resolveProductionOptions(savedOptions, defaultProvider, omniOptions, useControlledShots);
     const readinessVersion = useRef(0);
     const styleProject = useRef<string>();
     const [bgmName, setBgmName] = useState('');
@@ -565,7 +565,7 @@ export function ProjectDetail() {
                     <option value="">环境默认</option><option value="seedance_api">Seedance / Ark</option><option value="http_video_api">兼容视频网关</option><option value="local_comfyui">本地 ComfyUI</option>
                     <option value="local_omni">vLLM-Omni / LTX-2.5</option>
                 </select></label>
-                {useTracks ? <span className="wb-muted">已启用分镜运动轨迹，按镜头独立生成。画布和帧率使用本地引擎配置。</span> : useOmni ? <>
+                {useControlledShots ? <span className="wb-muted">已启用分镜运动控制，按镜头独立生成。画布和帧率使用本地引擎配置。</span> : useOmni ? <>
                     <span className="wb-muted">LTX-2.5 · 分镜首帧图生视频 · 24 fps · MP4</span>
                     <label>输出分辨率<select disabled={locked} value={omniOptions.resolution} onChange={e => setOmniOptions({...omniOptions, resolution: e.target.value})}>
                         <option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option>
@@ -598,7 +598,7 @@ export function ProjectDetail() {
                 {productionOptions.add_bgm && <label>音乐底噪音量<input type="range" min="0" max="1" step="0.05" disabled={locked} value={productionOptions.bgm_volume} onChange={e => setProductionOptions({...savedOptions, bgm_volume: Number(e.target.value)})}/><span className="wb-muted">{Math.round(productionOptions.bgm_volume * 100)}%（对白自动 ducking）</span></label>}
             </div>
             {productionOptionIssue && <p role="alert" className="wb-alert">{productionOptionIssue}</p>}
-            {!useOmni && !useTracks && <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>将已生成 Draft 提升为正式片</button>}
+            {!useOmni && !useControlledShots && <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>将已生成 Draft 提升为正式片</button>}
         </section>
         <nav className="wb-tabs" role="tablist" aria-label="项目工作区">
             {[['script', '剧本分镜', FileText], ['characters', '角色参考', Users], ['production', '制作进度', Activity], ['review', '质量审核', ShieldCheck]].map(([key, label, Icon]) => <button key={String(key)} role="tab" aria-selected={tab === key} onClick={() => setTab(String(key))}><Icon size={17}/>{String(label)}</button>)}

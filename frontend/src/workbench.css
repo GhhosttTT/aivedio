@@ -100,3 +100,13 @@
 .wb-motion-canvas { position: relative; width: fit-content; max-width: 100%; margin-inline: auto; }
 .wb-motion-canvas img { display: block; width: auto; height: auto; max-width: 100%; max-height: 58vh; user-select: none; }
 .wb-motion-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; filter: drop-shadow(0 1px 2px #000b); }
+
+.wb-union { margin-top: 14px; padding: 14px; background: #191e20; border: 1px solid #3c4847; border-radius: 8px; }
+.wb-union > * + * { margin-top: 12px; }
+.wb-union .wb-row { gap: 8px; }
+.wb-union p { font-size: 14px; line-height: 1.65; margin-bottom: 0; }
+.wb-union .wb-button { padding: 8px 12px; font-size: 14px; }
+.wb-union .wb-button[aria-pressed] { flex: 1 1 48px; padding-inline: 6px; }
+.wb-union .wb-button[aria-pressed="true"] { color: #73dfc0; border-color: #4dc7a4; background: #183b33; }
+.wb-union .wb-video { max-height: 320px; margin-bottom: 8px; border-radius: 6px; }
+.wb-union input[hidden] { display: none; }

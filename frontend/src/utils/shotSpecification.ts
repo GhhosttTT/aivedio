@@ -22,6 +22,18 @@ export function prepareShotSpecification(value: ShotSpecification | null | undef
         throw new Error('驱动素材路径不能超过 1000 字符');
     }
     const tracks = value.motion_tracks || [];
+    if (value.union_control) {
+        if (!['pose', 'depth', 'canny'].includes(value.union_control)) throw new Error('未知的参考视频控制模式');
+        if (!motionReference) throw new Error('请先上传动作参考视频');
+        if (tracks.length || performanceAudio || requiredCapabilities.includes('temporal_keyframes')) {
+            throw new Error('参考视频控制不能同时使用运动轨迹、表演音频或时序关键帧');
+        }
+        if (visible.length > 1 || requiredCapabilities.includes('multi_character')
+            || requiredCapabilities.includes('performance_control') || value.shot_role === 'dialogue_reaction'
+            || value.shot_role === 'emotion_reaction') {
+            throw new Error('参考视频控制仅支持单人动作或空镜，请检查角色和表演要求');
+        }
+    }
     if (tracks.length > 8) throw new Error('每个镜头最多支持 8 条运动轨迹');
     if (tracks.length && (motionReference || performanceAudio || requiredCapabilities.includes('temporal_keyframes'))) {
         throw new Error('使用运动轨迹时，请先移除驱动素材和时序关键帧');

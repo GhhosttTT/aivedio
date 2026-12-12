@@ -129,6 +129,13 @@ export const projectApi = {
     updateTopicBrief: (id: number, data: Record<string, string>) => apiClient.put<any, Record<string, string>>(`/projects/${id}/topic-brief`, data),
     marketSignals: (id: number) => apiClient.get<any, {status: string; score: number; score_max: number; recommendations?: string[]; evidence?: {comparables?: Array<{title?: string}>; differentiation?: string; success_metric?: string; notes?: string}}>(`/projects/${id}/topic-brief/market-signals`),
     updateMarketSignals: (id: number, data: {comparables: Array<Record<string, string> | string>; differentiation?: string; success_metric?: string; notes?: string}) => apiClient.put(`/projects/${id}/topic-brief/market-signals`, data),
+    uploadMotionReference: async (id: number, file: File) => {
+        const body = new FormData();
+        body.append('file', file);
+        return apiClient.post<any, {motion_reference_video: string; width: number; height: number; duration_seconds: number}>(
+            `/projects/${id}/motion-references`, body, {headers: {'Content-Type': 'multipart/form-data'}, timeout: 300000},
+        );
+    },
     uploadBgm: async (id: number, file: File) => {
         const formData = new FormData();
         formData.append('file', file);
