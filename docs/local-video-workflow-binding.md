@@ -353,3 +353,70 @@ python -m scripts.validate_local_generation render-motion-sample \
 光流在长边最多 640 像素的分析画面上跟踪局部纹理。最大位移不足 4 个分析像素、
 存活特征不足 3 个或明显遮挡时，无法可靠验证动作。镜头整体平移也可能产生
 相似位移，因此请结合首帧匹配、角色审核和人工看片判断表演效果。
+
+## LTX-2.5 Union Control
+
+在「分镜 → 编辑 → 镜头规格 → 参考视频控制」选择模式，点击「上传参考视频」，预览后保存。单个文件上限为 256 MiB，支持 MP4、MOV、MKV、WebM 和 M4V。使用本地 ComfyUI，先审核首帧，再生成独立的单人动作镜头或空镜。手绘轨迹、表演音频、多人表演和时序关键帧需要另设镜头。
+
+选用与目标画幅一致、主体完整可见的素材。系统只读取开头与镜头等长的画面，居中裁切，去掉原声。画面时长不足时，请换一段更长的参考视频。文件只能在上传它的项目内选用。
+
+| 工作台选项 | 适合的镜头 | 接入引导分支的节点 | 注册表中的 `model_profile` |
+| --- | --- | --- | --- |
+| 姿态 | 全身走动、转身 | `DWPreprocessor`，开启 `detect_body` | `ltx_2_5_union_pose` |
+| 深度 | 主体从远处走近 | `VideoDepthAnythingProcess` → `VideoDepthAnythingOutput` | `ltx_2_5_union_depth` |
+| 轮廓 | 形状清晰的物体移动 | `CannyEdgePreprocessor` | `ltx_2_5_union_canny` |
+
+### 连接并注册工作流
+
+1. 在 ComfyUI 中打开 [Lightricks 官方 Union Control 工作流](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/LTX-2.5_ICLoRA_Union_Control_Distilled.json)。按[模型清单](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/README.md)安装 LTX-2.5 主模型、[Union Control ref0.5 权重](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control)和对应的预处理节点。启用首帧输入，使用本地文本编码器。
+2. 从 `LoadVideo` 连接到 `GetVideoComponents`，将图像帧送入表中的一条分支，按画布调整尺寸后送到 `LTXAddVideoICLoRAGuide.image`。引导从第 0 帧开始。将 `LTXICLoRALoaderModelOnly` 的第二个输出连接到引导节点的 `latent_downscale_factor`。保留首轮采样后的 `LTXVCropGuides`，保存去除引导帧后的成片。每种模式分别导出展开的 API 工作流。
+3. 以姿态为例，保存为 `configs/ltx-pose.json`，再生成绑定文件。
+
+```sh
+python -m scripts.scaffold_video_workflow_bindings configs/ltx-pose.json
+```
+
+复核 `configs/ltx-pose.bindings.json`。将 `driving_video` 直接绑定到 [`LoadVideo.file`](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_video.py)，开场图片单独绑定。确保正负提示词、每轮采样的种子、画布尺寸、视频与音频潜变量的帧数以及输出帧率都使用本次镜头的设置。若保存多个视频，核对 `COMFYUI_VIDEO_OUTPUT_NODE` 指向成片。
+
+将下面的条目加入 `configs/video-engines.json` 的 `engines` 数组。路径相对于注册表目录。表中的其他模式使用各自的 ID、工作流和绑定文件。普通镜头要保留通用引擎。缺少匹配模式或实际接线不符时，受控镜头会停止生成。
+
+```json
+{
+  "id": "ltx-pose",
+  "model_profile": "ltx_2_5_union_pose",
+  "workflow_path": "ltx-pose.json",
+  "bindings_path": "ltx-pose.bindings.json",
+  "capabilities": {"identity_reference": true, "motion_control": true}
+}
+```
+
+### 验证一条参考视频
+
+在单独的 GPU 验证环境使用以下示例。宽高都取 64 的倍数，原生帧率至少为 24。模型帧数须符合 8k + 1 的要求，2 秒、24 fps 的镜头会准备 49 帧，额外帧使用末帧补齐。
+
+```dotenv
+GENERATION_PROVIDER=local_comfyui
+COMFYUI_VIDEO_ENGINE_REGISTRY_PATH=configs/video-engines.json
+GENERATION_WIDTH=960
+GENERATION_HEIGHT=576
+GENERATION_VIDEO_MODEL_FPS=24
+GENERATION_VIDEO_OUTPUT_FPS=24
+GENERATION_VIDEO_TARGET_SECONDS=2
+GENERATION_VIDEO_MAX_FRAMES=145
+GENERATION_REQUIRE_VIDEO_REVIEW=true
+GENERATION_VIDEO_POSTPROCESS=true
+```
+
+启动 ComfyUI 和视频审核服务。在仓库根目录准备一张与画布同宽高比的 `opening.png`，以及至少两秒的 `walk.mp4`。命令行示例允许使用本机路径，[样例规格](../examples/ltx-union-shot.json)里的相对路径以运行命令的目录为准。
+
+```sh
+python -m scripts.validate_local_generation render-motion-sample \
+  --engine-id ltx-pose --first-frame opening.png \
+  --shot-spec examples/ltx-union-shot.json \
+  --description "固定机位，单人向画面右侧行走" \
+  --output storage/validation
+```
+
+通过接线预检后会实际调用 GPU。查看 `storage/validation/motion-shot-*/` 中的 `clip.mp4` 和 `clip.quality.json`。在 `final_video_review.technical_metrics.driving_motion_reference` 中检查动作节奏和方向。保留参考原片及转换后的引导视频，后续审核会复查文件摘要。再次运行前归档旧目录或更换输出目录。
+
+光流只能估计画面运动。遮挡、弱纹理、相机平移都可能干扰判断。请结合视频审核和人工回放，核对人物身份、关节动作、背景稳定性和实际节奏。

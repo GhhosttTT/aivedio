@@ -1,0 +1,8 @@
+{
+  "shot_role": "action",
+  "duration_seconds": 2,
+  "camera_movement": "Locked camera",
+  "required_engine_capabilities": ["identity_reference", "motion_control"],
+  "union_control": "pose",
+  "motion_reference_video": "walk.mp4"
+}
