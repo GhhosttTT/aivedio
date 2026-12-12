@@ -234,6 +234,8 @@ class ProductionReadinessService:
         }
         tracked = [item for item in self._script_scene_map(project).values() if motion_tracks.plan_tracks(item)]
         if tracked:
+            if str(request_mode_override or "").lower() in {"multi_shot", "seedance_2_5", "2.5"}:
+                blockers.append(ReadinessIssue("motion_track_sequence", "运动轨迹镜头不支持合并生成"))
             checks["motion_tracks"] = self._motion_track_check(
                 tracked, scenes, provider, duration_override, blockers,
             )
@@ -665,8 +667,7 @@ class ProductionReadinessService:
                 )
                 if not route:
                     raise ValueError("请在 COMFYUI_VIDEO_ENGINE_REGISTRY_PATH 注册 LTX-2.5 Motion Track 引擎")
-                if settings.GENERATION_WIDTH % 32 or settings.GENERATION_HEIGHT % 32:
-                    raise ValueError("运动轨迹画布宽高必须为 32 的倍数")
+                motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
                 routes[number] = route.engine_id
             except ValueError as exc:
                 blockers.append(ReadinessIssue("motion_track_unavailable", f"镜头 {number} 运动轨迹不可用，{exc}"))

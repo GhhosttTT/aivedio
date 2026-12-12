@@ -1357,7 +1357,7 @@ def _multimodal_references_for_scene(
     ignore the extra fields.
     """
     if provider_name == "local_omni" or (
-        provider_name == "local_comfyui" and motion_tracks.plan_tracks({"shot_spec": getattr(scene, "shot_spec", None)})
+        provider_name == "local_comfyui" and motion_tracks.scene_tracks(scene)
     ):
         # The approved first frame is already passed as reference_image.
         return {"images": [], "videos": [], "audios": [], "continuity_image": None}
@@ -3928,6 +3928,8 @@ def generate_video_task(
                 sequence_scenes = db.query(Scene).filter(
                     Scene.project_id == project_id,
                 ).order_by(Scene.scene_number).all()
+                if any(motion_tracks.scene_tracks(item) for item in sequence_scenes):
+                    raise ValueError("运动轨迹镜头不支持合并生成")
                 multimodal_refs = _multimodal_references_for_sequence(
                     sequence_scenes, project_id, db, provider_name, option("MODEL"),
                 )
@@ -4027,7 +4029,7 @@ def generate_video_task(
                 quality_report["provider_metadata_path"] = provider_metadata_path
             logger.info("Video candidate selection completed: scene_id={}, report={}", scene_id, quality_report)
         except Exception as exc:
-            if not _draft_fallback_allowed(exc, locals().get("video_generator")):
+            if motion_tracks.scene_tracks(scene) or not _draft_fallback_allowed(exc, locals().get("video_generator")):
                 raise
             duration = get_draft_media_service().estimate_dialogue_duration(scene.dialogue or "")
             logger.warning(
@@ -4080,6 +4082,8 @@ def generate_sequence_video_task(
         ).order_by(Scene.scene_number).all()
         if len(scenes) != len(scene_ids):
             raise ValueError("One or more sequence scenes are missing")
+        if any(motion_tracks.scene_tracks(scene) for scene in scenes):
+            raise ValueError("运动轨迹镜头不支持合并生成")
         if any(not scene.image_path or not Path(scene.image_path).is_file() for scene in scenes):
             raise ValueError("Every sequence scene needs a generated keyframe")
         previous_video_paths = {scene.id: scene.video_path for scene in scenes}

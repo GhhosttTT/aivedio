@@ -299,11 +299,14 @@ An example `shot_spec` for a stationary first half followed by a rightward move
 }
 ```
 
-Select `local_comfyui`, use a multiple of 32 on each axis and set
+Select `local_comfyui`, use a multiple of 64 on each axis and set
 `GENERATION_VIDEO_MODEL_FPS` to at least 24. Set `GENERATION_VIDEO_MAX_FRAMES`
 to cover the target duration rounded up to the nearest 8k + 1 frame grid.
 At 24 fps, 2 seconds needs 49 frames and 5 seconds needs 121 frames.
-Leave `COMFYUI_VIDEO_OUTPUT_NODE` empty for automatic selection when a single
+The [ref0.5 weights](https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Motion-Track-Control)
+need a downscale factor of two on the 32x latent. Connect the second output of
+`LTXICLoRALoaderModelOnly` to `LTXAddVideoICLoRAGuide.latent_downscale_factor`.
+Use 960×576 or 576×960 for example. Leave `COMFYUI_VIDEO_OUTPUT_NODE` empty for automatic selection when a single
 sampled result and a tracks preview are saved.
 
 This specialist needs the approved opening frame. Use separate shots for

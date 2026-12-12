@@ -17,6 +17,16 @@ def plan_tracks(plan: dict | None) -> list:
     return (spec.get("motion_tracks") or []) if isinstance(spec, dict) else []
 
 
+def scene_tracks(scene) -> list:
+    return plan_tracks({"shot_spec": getattr(scene, "shot_spec", None)})
+
+
+def require_track_canvas(width: int, height: int):
+    # The official ref0.5 IC-LoRA halves the 32x VAE latent on both axes.
+    if min(width, height) < 64 or width % 64 or height % 64:
+        raise ValueError("LTX ref0.5 运动轨迹画布宽高必须为 64 的倍数")
+
+
 def track_frame_count(duration: float, fps: int, limit: int) -> int:
     if fps < 24 or not math.isfinite(duration) or duration <= 0:
         raise ValueError("LTX motion tracks require at least 24 native fps and a positive duration")
@@ -65,7 +75,7 @@ def has_track_graph(graph: dict) -> bool:
     return isinstance(graph, dict) and any(isinstance(n, dict) and n.get("class_type") == "LTXVDrawTracks" for n in graph.values())
 
 
-def tracked_output(graph: dict, requested_output: str = "") -> str:
+def tracked_output(graph: dict, requested_output: str = "", *, opening: str | None = None) -> str:
     """Find a saved sampler result driven by the tracks. Exclude the tracks preview."""
     def kind(node_id):
         return graph.get(node_id, {}).get("class_type")
@@ -96,6 +106,17 @@ def tracked_output(graph: dict, requested_output: str = "") -> str:
             value = next((inputs(i).get("value") for i in upstream(node_id, [name])), None)
         return isinstance(value, (int, float)) and value > 0
 
+    def boolean(value, seen=frozenset()):
+        if type(value) is bool:
+            return value
+        if not isinstance(value, list) or len(value) != 2 or value[1] != 0:
+            return None
+        key = str(value[0])
+        if key in seen or kind(key) not in {"PrimitiveBoolean", "ComfyNotNode"}:
+            return None
+        resolved = boolean(inputs(key).get("value"), seen | {key})
+        return not resolved if kind(key) == "ComfyNotNode" and resolved is not None else resolved
+
     def filename(node_id, name):
         value = inputs(node_id).get(name)
         if isinstance(value, list):
@@ -106,9 +127,10 @@ def tracked_output(graph: dict, requested_output: str = "") -> str:
     if len(draws) != 1:
         raise ValueError("Expected exactly one LTXVDrawTracks node")
     starts = {i for i in graph if kind(i) == "LTXVImgToVideoInplace"
-              and enabled(i, "strength") and inputs(i).get("bypass") is not True
+              and enabled(i, "strength") and boolean(inputs(i).get("bypass", False)) is False
               and any(kind(j) == "EmptyLTXVLatentVideo" for j in upstream(i, ["latent"]))
-              and any(kind(j) == "LoadImage" for j in path(i, ["image"], {
+              and any(kind(j) == "LoadImage" and (opening is None or inputs(j).get("image") == opening)
+                      for j in path(i, ["image"], {
                   "ResizeImageMaskNode": ["input"], "ImageScale": ["image"], "ImageScaleBy": ["image"],
                   "LTXVPreprocess": ["image"], "Reroute": ["input"],
               }))}
@@ -117,9 +139,9 @@ def tracked_output(graph: dict, requested_output: str = "") -> str:
               and starts.intersection(upstream(i, ["latent"]))}
     loaders = set()
     for i in graph:
-        if kind(i) not in {"LTXICLoRALoaderModelOnly", "LoraLoaderModelOnly", "LoraLoader"}:
+        if kind(i) != "LTXICLoRALoaderModelOnly":
             continue
-        if "motion-track" not in filename(i, "lora_name") or not enabled(i, "strength_model"):
+        if "motion-track-control-ref0.5" not in filename(i, "lora_name") or not enabled(i, "strength_model"):
             continue
         if any("ltx-2.5" in (filename(j, "unet_name") or filename(j, "ckpt_name"))
                for j in upstream(i, ["model"]) if kind(j) in {"UNETLoader", "CheckpointLoaderSimple"}):
@@ -133,7 +155,8 @@ def tracked_output(graph: dict, requested_output: str = "") -> str:
             "CFGGuider": ["positive"], "BasicGuider": ["conditioning"], "LTXVConditioning": ["positive"],
         })
         latent = path(i, ["latent_image"], {"LTXVConcatAVLatent": ["video_latent"]})
-        if model & loaders and conditioning & guides & latent:
+        if any(inputs(guide).get("latent_downscale_factor") == [loader, 1]
+               for loader in model & loaders for guide in conditioning & guides & latent):
             samplers.add(i)
     outputs = [i for i in graph if kind(i) in {"SaveVideo", "VHS_VideoCombine"}
                and path(i, ["video", "images"], {
@@ -148,11 +171,10 @@ def tracked_output(graph: dict, requested_output: str = "") -> str:
 
 
 def verify_resolved_tracks(graph: dict, payload: str, width: int, height: int, frames: int,
-                           fps: int, requested_output: str = "") -> str:
+                           fps: int, requested_output: str = "", *, opening: str) -> str:
     """Check actual values after resolving both sidecar bindings and placeholders."""
-    if width % 32 or height % 32:
-        raise ValueError("LTX motion track canvas dimensions must be multiples of 32")
-    output = tracked_output(graph, requested_output)
+    require_track_canvas(width, height)
+    output = tracked_output(graph, requested_output, opening=opening)
     expected = {
         "LTXVDrawTracks": {"tracks": payload, "width": width, "height": height},
         "EmptyLTXVLatentVideo": {"length": frames, "width": width, "height": height},

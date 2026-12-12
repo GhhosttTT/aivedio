@@ -1155,6 +1155,7 @@ class ComfyUIService:
             if normalized_keyframes or end_image or reference_videos or reference_audios:
                 raise ComfyUIError("LTX 轨迹镜头只支持首帧和运动轨迹")
             try:
+                motion_tracks.require_track_canvas(width, height)
                 motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
                 num_frames = motion_tracks.track_frame_count(duration_seconds, fps, settings.GENERATION_VIDEO_MAX_FRAMES)
                 payload = motion_tracks.track_payload(tracks, num_frames, width, height)
@@ -1300,7 +1301,7 @@ class ComfyUIService:
         if tracks:
             try:
                 output_node = motion_tracks.verify_resolved_tracks(
-                    workflow, payload, width, height, num_frames, fps, output_node or "",
+                    workflow, payload, width, height, num_frames, fps, output_node or "", opening=uploaded_reference,
                 )
             except ValueError as exc:
                 raise ComfyUIError(str(exc)) from exc

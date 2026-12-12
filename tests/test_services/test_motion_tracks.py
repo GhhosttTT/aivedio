@@ -38,7 +38,7 @@ def workflow():
         "latent": node("EmptyLTXVLatentVideo", width=512, height=512, length=121),
         "i2v": node("LTXVImgToVideoInplace", image=["start", 0], latent=["latent", 0]),
         "prompt": node("LTXVConditioning", positive=["positive", 0], negative=["negative", 0], frame_rate=25),
-        "guide": node("LTXAddVideoICLoRAGuide", image=["draw", 0], latent=["i2v", 0], positive=["prompt", 0]),
+        "guide": node("LTXAddVideoICLoRAGuide", latent_downscale_factor=["lora", 1], image=["draw", 0], latent=["i2v", 0], positive=["prompt", 0]),
         "audio": node("LTXVEmptyLatentAudio", frames_number=121, frame_rate=25),
         "concat": node("LTXVConcatAVLatent", video_latent=["guide", 2], audio_latent=["audio", 0]),
         "cfg": node("CFGGuider", model=["lora", 0], positive=["guide", 0]),
@@ -57,7 +57,7 @@ def workflow():
 @pytest.fixture
 def files(tmp_path, monkeypatch):
     for key, value in dict(GENERATION_VIDEO_MODEL_FPS=24, GENERATION_VIDEO_MAX_FRAMES=121,
-                           GENERATION_VIDEO_TARGET_SECONDS=2, GENERATION_WIDTH=960, GENERATION_HEIGHT=544,
+                           GENERATION_VIDEO_TARGET_SECONDS=2, GENERATION_WIDTH=960, GENERATION_HEIGHT=576,
                            COMFYUI_VIDEO_OUTPUT_NODE="", GENERATION_VIDEO_MID_KEYFRAME_ENABLED=True,
                            GENERATION_VIDEO_END_FRAME_ENABLED=True).items():
         monkeypatch.setattr(settings, key, value)
@@ -98,10 +98,10 @@ def test_conflicting_controls(change):
 
 def test_grid_holds_and_edges():
     assert tracks.track_frame_count(2, 24, 49) == 49
-    path = tracks.sample_tracks(spec()["motion_tracks"], 49, 960, 544)[0]
+    path = tracks.sample_tracks(spec()["motion_tracks"], 49, 960, 576)[0]
     assert path[0] == path[24] == {"x": 0, "y": 0}
-    assert path[36] == {"x": 479.5, "y": 271.5}
-    assert path[48] == {"x": 959, "y": 543}
+    assert path[36] == {"x": 479.5, "y": 287.5}
+    assert path[48] == {"x": 959, "y": 575}
     with pytest.raises(ValueError, match="budget"):
         tracks.track_frame_count(2, 24, 48)
     with pytest.raises(ValueError, match="24"):
@@ -111,7 +111,7 @@ def test_grid_holds_and_edges():
 @pytest.mark.parametrize("name,field,value", [
     ("lora", "strength_model", 0), ("base", "unet_name", "unrelated.safetensors"),
     ("lora", "lora_name", "style.safetensors"), ("guide", "strength", 0),
-    ("guide", "image", ["start", 0]), ("save", "video", ["preview", 0]),
+    ("guide", "latent_downscale_factor", 1), ("guide", "image", ["start", 0]), ("save", "video", ["preview", 0]),
     ("cfg", "model", ["base", 0]), ("cfg", "positive", ["prompt", 0]),
     ("concat", "video_latent", ["i2v", 0]), ("i2v", "bypass", True),
 ])
@@ -164,7 +164,7 @@ def generate(files, service, end=1):
     route = load_local_video_engine_registry(registry)[0]
     return service.generate_video(
         "rolling", "image.png", str(path.with_name("shot.mp4")), workflow_path=str(path),
-        bindings_path=str(bindings), duration_seconds=2, fps=24, width=960, height=544,
+        bindings_path=str(bindings), duration_seconds=2, fps=24, width=960, height=576,
         seed=7, shot_plan={"shot_spec": spec(end)}, local_engine_route=route,
     )
 
@@ -179,14 +179,14 @@ def test_submit_and_request_signature(files):
         graph, output = generate(files, service, end)
         assert output == "save" and graph["save"]["inputs"]["filename_prefix"] == "shot"
         assert graph["save_preview"]["inputs"]["filename_prefix"] == "preview"
-        assert graph["latent"]["inputs"] == {"width": 960, "height": 544, "length": 49}
+        assert graph["latent"]["inputs"] == {"width": 960, "height": 576, "length": 49}
         assert graph["start"]["inputs"]["image"] == "uploaded.png"
         assert graph["noise"]["inputs"]["noise_seed"] == 7
-        assert graph["draw"]["inputs"]["tracks"] == tracks.track_payload(spec(end)["motion_tracks"], 49, 960, 544)
+        assert graph["draw"]["inputs"]["tracks"] == tracks.track_payload(spec(end)["motion_tracks"], 49, 960, 576)
         request = VideoGenerationRequest(prompt="rolling", output_path="shot.mp4", duration_seconds=2, fps=24,
-                                         width=960, height=544, shot_plan={"shot_spec": spec(end)})
+                                         width=960, height=576, shot_plan={"shot_spec": spec(end)})
         contract = _video_request_contract(request, request_mode="first_frame", sequence_level=False)
-        assert contract["motion_tracks"] == tracks.track_signature(spec(end)["motion_tracks"], 49, 960, 544)
+        assert contract["motion_tracks"] == tracks.track_signature(spec(end)["motion_tracks"], 49, 960, 576)
         hashes.add(contract["contract_hash"])
     assert len(hashes) == 2
 
@@ -211,3 +211,67 @@ def test_bad_bindings_never_submit(files, bad):
     service._run_submitted_job.assert_not_called()
     if bad != "wrong_fps":
         service._upload_reference_image.assert_not_called()
+
+
+def test_invalid_canvas_fails_before_gpu(files, monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 544)
+    model = preflight.inspect_local_video_model(str(files[0]), configured_profile_override=tracks.PROFILE)
+    assert model["status"] == "blocked" and "64" in str(model["action_items"])
+
+
+def test_linked_bypass_requires_active_image_conditioning():
+    graph = workflow()
+    graph["i2v"]["inputs"]["bypass"] = ["negate", 0]
+    graph["negate"] = {"class_type": "ComfyNotNode", "inputs": {"value": ["enabled", 0]}}
+    graph["enabled"] = {"class_type": "PrimitiveBoolean", "inputs": {"value": True}}
+    assert tracks.tracked_output(graph) == "save"
+    graph["enabled"]["inputs"]["value"] = False
+    with pytest.raises(ValueError):
+        tracks.tracked_output(graph)
+
+
+def test_decoy_opening_image_fails_both_checks(files, monkeypatch):
+    path, bindings, _ = files
+    graph = workflow()
+    graph["decoy"] = {"class_type": "LoadImage", "_meta": {"title": "Input image"}, "inputs": {"image": "other.png"}}
+    path.write_text(json.dumps(graph))
+    manifest = json.loads(bindings.read_text())
+    manifest["bindings"]["reference_image"] = {"node_id": "decoy", "input": "image"}
+    bindings.write_text(json.dumps(manifest))
+    service = object.__new__(ComfyUIService)
+    service._upload_reference_image = lambda p: "uploaded.png"
+    service.client = MagicMock()
+    service.preflight = MagicMock()
+    service._run_submitted_job = MagicMock()
+    monkeypatch.setattr(preflight, "ComfyUIService", lambda **kw: service)
+    result = preflight.preflight_video_workflow(workflow_path=str(path), bindings_path=str(bindings))
+    assert result["status"] == "blocked" and "opening frame" in result["error"]
+    with pytest.raises(ComfyUIError, match="opening frame"):
+        generate(files, service)
+    service.preflight.assert_not_called()
+    service._run_submitted_job.assert_not_called()
+
+
+def test_later_track_blocks_sequence_and_early_failure_never_falls_back(files, monkeypatch):
+    from src.tasks import video_tasks
+
+    db = MagicMock()
+    scene = SimpleNamespace(id=2, project_id=1, shot_spec=spec(), image_path=str(files[0]), dialogue="")
+    db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [
+        SimpleNamespace(id=1, shot_spec=None), scene,
+    ]
+    db.query.return_value.filter.return_value.first.return_value = scene
+    monkeypatch.setattr(video_tasks, "get_db", lambda: iter([db]))
+    monkeypatch.setattr(video_tasks.generate_sequence_video_task, "update_state", MagicMock())
+    monkeypatch.setattr(video_tasks.generate_video_task, "update_state", MagicMock())
+    monkeypatch.setattr(video_tasks, "draft_fallback_enabled", lambda: True)
+    draft = MagicMock()
+    monkeypatch.setattr(video_tasks, "get_draft_media_service", draft)
+    monkeypatch.setattr(video_tasks, "_visible_characters_for_scene", MagicMock(side_effect=ValueError("early error")))
+    monkeypatch.setattr("src.services.comfyui_service.get_comfyui_service", MagicMock())
+    with pytest.raises(ValueError, match="不支持合并"):
+        video_tasks.generate_sequence_video_task.run([1, 2], 1, 7)
+    with pytest.raises(ValueError, match="early error"):
+        video_tasks.generate_video_task.run(2, 1, 7, draft=False, output_path="unused.mp4")
+    draft.assert_not_called()
+    db.commit.assert_not_called()

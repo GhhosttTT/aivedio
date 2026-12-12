@@ -337,6 +337,7 @@ def inspect_local_video_model(
     required_frames = math.ceil(report["target_duration_seconds"] * report["model_fps"])
     if requested == motion_tracks.PROFILE:
         try:
+            motion_tracks.require_track_canvas(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT)
             motion_tracks.tracked_output(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
             required_frames = motion_tracks.track_frame_count(
                 report["target_duration_seconds"], report["model_fps"], 10000,
@@ -764,7 +765,7 @@ def preflight_video_workflow(
             if tracked:
                 report["motion_track_output"] = motion_tracks.verify_resolved_tracks(
                     resolved, payload, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT, frames, fps,
-                    settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(),
+                    settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), opening="validation_reference.png",
                 )
             report["comfyui_contract"] = service.preflight(resolved)
             checks["comfyui_preflight"] = True

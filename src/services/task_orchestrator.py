@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from src.config import settings
 from src.database.models import Project, Scene, Task as TaskModel, TaskStatus, ProjectStatus
 from src.services.script_generator import MIN_PRODUCTION_SCENES
+from src.services.motion_tracks import scene_tracks
 from src.services.production_readiness import ProductionReadinessService
 from src.services.production_workflow_profile import ProductionWorkflowProfileService
 from src.services.generation_review import write_report
@@ -172,6 +173,10 @@ class TaskOrchestrator:
         # worker actually submits the Seedance multi-shot contract.
         effective_request_mode = request_mode
         normalized_mode = str(request_mode or "").strip().lower()
+        if generate_videos and (
+            sequence_level_multi_shot or multi_shot or normalized_mode in {"multi_shot", "seedance_2_5", "2.5"}
+        ) and any(scene_tracks(scene) for scene in scenes):
+            raise ValueError("运动轨迹镜头不支持合并生成")
         if multi_shot is True and normalized_mode in {"", "reference", "reference_to_video"}:
             effective_request_mode = "multi_shot"
         # SVD fallback is an explicit draft-only escape hatch. It must never
