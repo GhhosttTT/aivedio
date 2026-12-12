@@ -40,7 +40,10 @@ def graph_for(mode, *, refine=True):
             "up": node("LTXVLatentUpsampler", samples=["crop", 2]),
             "still": node("LTXVImgToVideoInplace", latent=["up", 0], image=["start", 0]),
             "refine_input": node("LTXVConcatAVLatent", video_latent=["still", 0], audio_latent=["split", 1]),
-            "refine": node("SamplerCustomAdvanced", latent_image=["refine_input", 0], guider=["cfg", 0]),
+            "second_cfg": node("CFGGuider", model=["lora", 0], positive=["crop", 0], negative=["crop", 1]),
+            "second_noise": node("RandomNoise", noise_seed=4),
+            "refine": node("SamplerCustomAdvanced", latent_image=["refine_input", 0],
+                           guider=["second_cfg", 0], noise=["second_noise", 0]),
             "final": node("LTXVSeparateAVLatent", av_latent=["refine", 0]),
         })
         graph["decode"]["inputs"]["samples"] = ["final", 0]
@@ -97,6 +100,11 @@ def test_active_branch_preflight(registry, mode, monkeypatch):
 
 
 @pytest.mark.parametrize("node,key,value", [
+    ("decode", "samples", ["final", 1]), ("crop", "latent", ["split", 1]),
+    ("cfg", "positive", ["guide", 1]), ("cfg", "negative", ["guide", 0]),
+    ("up", "samples", ["split", 0]), ("crop", "positive", ["prompt", 0]),
+    ("second_cfg", "positive", ["guide", 0]), ("second_cfg", "model", ["base", 0]),
+    ("concat", "video_latent", ["guide", 1]), ("decode", "samples", ["split", 0]),
     ("pose", "detect_body", "disable"), ("guide", "image", ["resize", 0]), ("guide", "strength", 0),
     ("frames", "video", ["start", 0]), ("resize", "input", ["frames", 1]), ("guide", "frame_idx", 8),
     ("refine_input", "video_latent", ["i2v", 0]), ("up", "samples", ["latent", 0]),
@@ -128,3 +136,53 @@ def test_specialist_does_not_steal_ordinary_shots_or_fall_back(registry):
             select_local_video_engine(engines, shot_plan={**plan, **change}, has_temporal_keyframes=False)
     with pytest.raises(LocalVideoEngineRoutingError):
         select_local_video_engine([standard], shot_plan=plan, has_temporal_keyframes=False)
+
+
+@pytest.mark.parametrize("name", ["positive_prompt", "negative_prompt", "seed", "output_prefix", "driving_video"])
+def test_metadata_cannot_replace_model_facing_bindings(registry, name, monkeypatch):
+    path = registry.with_name("depth.json")
+    sidecar = path.with_suffix(".bindings.json")
+    manifest = json.loads(sidecar.read_text())
+    manifest["bindings"].pop(name)
+    manifest["derived_controls"].append(name)
+    if name == "output_prefix":
+        manifest["bindings"][name] = {"node_id": "save_preview", "input": "filename_prefix"}
+    sidecar.write_text(json.dumps(manifest))
+    service = MagicMock()
+    service._replace_workflow_placeholders.side_effect = object.__new__(ComfyUIService)._replace_workflow_placeholders
+    monkeypatch.setattr(preflight, "ComfyUIService", lambda **kw: service)
+    report = preflight.preflight_video_workflow(workflow_path=str(path))
+    assert report["status"] == "blocked", report
+    service.preflight.assert_not_called()
+
+
+def test_official_prompt_sources_and_indirect_weights(registry, monkeypatch):
+    graph = graph_for("depth")
+    graph["weight"] = {"class_type": "PrimitiveString", "inputs": {"value": graph["lora"]["inputs"]["lora_name"]}}
+    graph["lora"]["inputs"]["lora_name"] = ["weight", 0]
+    for index, label in enumerate(("positive", "negative")):
+        graph[label + "_encoder"] = {"class_type": "CLIPTextEncode", "_meta": {"title": label + " prompt"},
+                                     "inputs": {"text": [label, 0]}}
+        graph["prompt"]["inputs"][label] = [label + "_encoder", 0]
+        graph[label + "_switch"] = {"class_type": "ComfySwitchNode", "inputs": {
+            "switch": ["api", 0], "on_false": ["prompt", index], "on_true": ["unrelated", 0],
+        }}
+        graph["guide"]["inputs"][label] = [label + "_switch", 0]
+    graph["api"] = {"class_type": "StringContains", "inputs": {"string": "", "substring": "ltxv_"}}
+    draft = discover_video_workflow_bindings(graph)
+    assert draft["unresolved"] == []
+    assert draft["manifest"]["bindings"]["positive_prompt"]["node_id"] == "positive"
+    path = registry.with_name("depth.json")
+    path.write_text(json.dumps(graph))
+    assert preflight.inspect_local_video_model(str(path))["profile"] == union.PROFILES["depth"]
+    service = MagicMock()
+    service._replace_workflow_placeholders.side_effect = object.__new__(ComfyUIService)._replace_workflow_placeholders
+    service.client.get.return_value.json.return_value = {"devices": []}
+    monkeypatch.setattr(preflight, "ComfyUIService", lambda **kw: service)
+    assert preflight.preflight_video_workflow(workflow_path=str(path))["status"] == "ready_for_live_test"
+    graph["api"]["inputs"]["string"] = "ltxv_fake"
+    path.write_text(json.dumps(graph))
+    assert preflight.preflight_video_workflow(workflow_path=str(path))["status"] == "blocked"
+    del graph["weight"]
+    path.write_text(json.dumps(graph))
+    assert preflight.inspect_local_video_model(str(path))["status"] == "blocked"

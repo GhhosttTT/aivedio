@@ -790,13 +790,13 @@ def preflight_video_workflow(
             if tracked:
                 report["motion_track_output"] = motion_tracks.verify_resolved_tracks(
                     resolved, payload, settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT, frames, fps,
-                    settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), opening="validation_reference.png",
+                    settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), opening="validation_reference.png", controls=values,
                 )
             if union:
                 report["union_control"] = ltx_union.verify(
                     resolved, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip(), settings.GENERATION_WIDTH,
                     settings.GENERATION_HEIGHT, frames, fps, opening="validation_reference.png",
-                    driving="validation_driving.mp4",
+                    driving="validation_driving.mp4", controls=values,
                 )
             report["comfyui_contract"] = service.preflight(resolved)
             checks["comfyui_preflight"] = True

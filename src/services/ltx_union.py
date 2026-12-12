@@ -23,13 +23,14 @@ def independent_scene(scene) -> bool:
 def has_graph(graph: dict) -> bool:
     return isinstance(graph, dict) and any(
         isinstance(n, dict) and n.get("class_type") == "LTXICLoRALoaderModelOnly"
-        and "union-control" in str((n.get("inputs") or {}).get("lora_name")).lower().replace("_", "-")
-        for n in graph.values()
+        and ("union-control" in motion_tracks.weight_name(graph, key, "lora_name")
+             or not motion_tracks.weight_name(graph, key, "lora_name"))
+        for key, n in graph.items()
     )
 
 
 def inspect_graph(graph: dict, output: str = "", *, opening: str | None = None,
-                  driving: str | None = None, expected_mode: str = "") -> dict:
+                  driving: str | None = None, expected_mode: str = "", controls=None) -> dict:
     """Follow image ports only. Preview branches and unconnected annotators do not count."""
     def parent(key, port):
         link = graph[key]["inputs"].get(port)
@@ -76,13 +77,13 @@ def inspect_graph(graph: dict, output: str = "", *, opening: str | None = None,
     ):
         raise ValueError("Bind driving_video directly to the connected LoadVideo.file")
     saved = motion_tracks.conditioned_output(
-        graph, output, opening=opening, weights="union-control-ref0.5", guide=guides[0],
+        graph, output, opening=opening, weights="union-control-ref0.5", guide=guides[0], controls=controls,
     )
     return {"mode": selected, "output": saved, "loader": loader}
 
 
-def verify(graph, output, width, height, frames, fps, *, opening, driving, expected_mode=""):
+def verify(graph, output, width, height, frames, fps, *, opening, driving, expected_mode="", controls=None):
     motion_tracks.require_track_canvas(width, height)
-    result = inspect_graph(graph, output, opening=opening, driving=driving, expected_mode=expected_mode)
+    result = inspect_graph(graph, output, opening=opening, driving=driving, expected_mode=expected_mode, controls=controls)
     motion_tracks.verify_timing(graph, width, height, frames, fps)
     return result

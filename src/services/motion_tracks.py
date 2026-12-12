@@ -95,16 +95,25 @@ def has_track_graph(graph: dict) -> bool:
     return isinstance(graph, dict) and any(isinstance(n, dict) and n.get("class_type") == "LTXVDrawTracks" for n in graph.values())
 
 
-def tracked_output(graph: dict, requested_output: str = "", *, opening: str | None = None) -> str:
+def weight_name(graph, key, port):
+    value = (graph[key].get("inputs") or {}).get(port)
+    if isinstance(value, list) and len(value) == 2 and value[1] == 0:
+        node = graph.get(str(value[0]), {})
+        if node.get("class_type") in {"PrimitiveString", "PrimitiveStringMultiline"}:
+            value = node.get("inputs", {}).get("value")
+    return value.lower().replace("_", "-") if isinstance(value, str) else ""
+
+
+def tracked_output(graph: dict, requested_output: str = "", *, opening: str | None = None, controls=None) -> str:
     draws = [i for i, n in graph.items() if n.get("class_type") == "LTXVDrawTracks"]
     if len(draws) != 1:
         raise ValueError("Expected exactly one LTXVDrawTracks node")
     return conditioned_output(graph, requested_output, opening=opening, weights="motion-track-control-ref0.5",
-                              draw=draws[0])
+                              draw=draws[0], controls=controls)
 
 
 def conditioned_output(graph: dict, requested_output: str, *, opening: str | None, weights: str,
-                       guide: str | None = None, draw: str | None = None) -> str:
+                       guide: str | None = None, draw: str | None = None, controls=None) -> str:
     """Follow the conditioned video latent through sampling, optional refinement and decoding."""
     def kind(node_id):
         return graph.get(node_id, {}).get("class_type")
@@ -112,27 +121,17 @@ def conditioned_output(graph: dict, requested_output: str, *, opening: str | Non
     def inputs(node_id):
         return graph[node_id].get("inputs") or {}
 
-    def upstream(node_id, ports):
-        for name in ports:
-            link = inputs(node_id).get(name)
-            if isinstance(link, list) and len(link) == 2 and isinstance(link[1], int) and str(link[0]) in graph:
-                yield str(link[0])
-
-    def path(node_id, ports, connections):
-        seen = set()
-        pending = list(upstream(node_id, ports))
-        while pending:
-            parent = pending.pop()
-            if parent in seen:
-                continue
-            seen.add(parent)
-            pending.extend(upstream(parent, connections.get(kind(parent), ())))
-        return seen
+    def parent(key, name, slot=0):
+        link = inputs(key).get(name) if key in graph else None
+        if (isinstance(link, list) and len(link) == 2 and type(link[1]) is int
+                and link[1] == slot and str(link[0]) in graph):
+            return str(link[0])
+        return None
 
     def enabled(node_id, name):
         value = inputs(node_id).get(name, 1)
         if isinstance(value, list):
-            value = next((inputs(i).get("value") for i in upstream(node_id, [name])), None)
+            value = graph.get(parent(node_id, name), {}).get("inputs", {}).get("value")
         return isinstance(value, (int, float)) and value > 0
 
     def boolean(value, seen=frozenset()):
@@ -146,65 +145,128 @@ def conditioned_output(graph: dict, requested_output: str, *, opening: str | Non
         resolved = boolean(inputs(key).get("value"), seen | {key})
         return not resolved if kind(key) == "ComfyNotNode" and resolved is not None else resolved
 
-    def filename(node_id, name):
-        value = inputs(node_id).get(name)
-        if isinstance(value, list):
-            value = next((inputs(i).get("value") for i in upstream(node_id, [name])), None)
-        return str(value or "").lower().replace("_", "-")
+    def prompt_value(i, port):
+        # Follow the official local encoder, including the prompt-enhancement
+        # and API switches. An unknown or cyclic switch is not evidence.
+        value = inputs(i).get(port)
+        seen = set()
+        while isinstance(value, list) and len(value) == 2:
+            key, slot = str(value[0]), value[1]
+            if key in seen or key not in graph or slot not in (0, 1):
+                return None
+            seen.add(key)
+            node = inputs(key)
+            if kind(key) == "LTXVConditioning":
+                if slot != int(port == "negative"):
+                    return None
+                value = node.get(port)
+            elif slot != 0:
+                return None
+            elif kind(key) == "ComfySwitchNode":
+                switch = parent(key, "switch")
+                selected = boolean(node.get("switch"))
+                if kind(switch) == "StringContains" and inputs(switch).get("string") == "":
+                    selected = False
+                if selected is None:
+                    return None
+                value = node.get("on_true" if selected else "on_false")
+            elif kind(key) in {"PrimitiveString", "PrimitiveStringMultiline", "CLIPTextEncode", "TextGenerateLTX2Prompt"}:
+                field = {"CLIPTextEncode": "text", "TextGenerateLTX2Prompt": "prompt"}.get(kind(key), "value")
+                value = node.get(field)
+            else:
+                return None
+        return value
 
     def active_image(i):
-        return (kind(i) == "LTXVImgToVideoInplace" and enabled(i, "strength")
-                and boolean(inputs(i).get("bypass", False)) is False
-                and any(kind(j) == "LoadImage" and (opening is None or inputs(j).get("image") == opening)
-                        for j in path(i, ["image"], {
-                            "ResizeImageMaskNode": ["input"], "ImageScale": ["image"], "ImageScaleBy": ["image"],
-                            "LTXVPreprocess": ["image"], "Reroute": ["input"],
-                        })))
+        if kind(i) != "LTXVImgToVideoInplace" or not enabled(i, "strength"):
+            return False
+        if boolean(inputs(i).get("bypass", False)) is not False:
+            return False
+        source = parent(i, "image")
+        transforms = {"ResizeImageMaskNode": "input", "ImageScale": "image", "ImageScaleBy": "image",
+                      "LTXVPreprocess": "image", "Reroute": "input"}
+        seen = set()
+        while kind(source) in transforms and source not in seen:
+            seen.add(source)
+            source = parent(source, transforms[kind(source)])
+        return kind(source) == "LoadImage" and (opening is None or inputs(source).get("image") == opening)
 
-    starts = {i for i in graph if active_image(i)
-              and any(kind(j) == "EmptyLTXVLatentVideo" for j in upstream(i, ["latent"]))}
-    guides = {i for i in graph if kind(i) == "LTXAddVideoICLoRAGuide" and enabled(i, "strength")
-              and (i == guide if guide else inputs(i).get("image") == [draw, 0])
-              and starts.intersection(upstream(i, ["latent"]))}
-    loaders = set()
-    for i in graph:
-        if kind(i) != "LTXICLoRALoaderModelOnly":
-            continue
-        if weights not in filename(i, "lora_name") or not enabled(i, "strength_model"):
-            continue
-        if any("ltx-2.5" in (filename(j, "unet_name") or filename(j, "ckpt_name"))
-               for j in upstream(i, ["model"]) if kind(j) in {"UNETLoader", "CheckpointLoaderSimple"}):
-            loaders.add(i)
-    samplers = set()
-    for i in graph:
-        if kind(i) not in {"SamplerCustomAdvanced", "SamplerCustom", "KSampler", "KSamplerAdvanced"}:
-            continue
-        model = path(i, ["model", "guider"], {"CFGGuider": ["model"], "BasicGuider": ["model"]})
-        conditioning = path(i, ["positive", "guider"], {
-            "CFGGuider": ["positive"], "BasicGuider": ["conditioning"], "LTXVConditioning": ["positive"],
-        })
-        latent = path(i, ["latent_image"], {"LTXVConcatAVLatent": ["video_latent"]})
-        if any(inputs(guide).get("latent_downscale_factor") == [loader, 1]
-               for loader in model & loaders for guide in conditioning & guides & latent):
-            samplers.add(i)
-    # The Union export crops the guide tokens after pass one and decodes
-    # a second sampler. Follow its video input, never its audio-only branch.
-    if guide:
-        primary = samplers.copy()
-        refinements = {i for i in graph if active_image(i)
-                       and any(kind(j) == "LTXVLatentUpsampler" and path(j, ["samples"], {
-                           "LTXVCropGuides": ["latent"], "LTXVSeparateAVLatent": ["av_latent"],
-                       }) & primary for j in upstream(i, ["latent"]))}
-        for i in graph:
-            if kind(i) in {"SamplerCustomAdvanced", "SamplerCustom", "KSampler", "KSamplerAdvanced"} and (
-                path(i, ["latent_image"], {"LTXVConcatAVLatent": ["video_latent"]}) & refinements
-            ):
-                samplers.add(i)
-    outputs = [i for i in graph if kind(i) in {"SaveVideo", "VHS_VideoCombine"}
-               and path(i, ["video", "images"], {
-                   "CreateVideo": ["images"], "VAEDecodeTiled": ["samples"], "VAEDecode": ["samples"],
-                   "LTXVCropGuides": ["latent"], "LTXVSeparateAVLatent": ["av_latent"],
-               }) & samplers]
+    def sampler(key, loader, condition, latent, slot):
+        if kind(key) not in {"SamplerCustomAdvanced", "SamplerCustom", "KSampler", "KSamplerAdvanced"}:
+            return False
+        owner = parent(key, "guider") if kind(key) == "SamplerCustomAdvanced" else key
+        if owner != key and kind(owner) not in {"CFGGuider", "BasicGuider"}:
+            return False
+        positive = "conditioning" if kind(owner) == "BasicGuider" else "positive"
+        if parent(owner, "model") != loader or parent(owner, positive) != condition:
+            return False
+        if positive == "positive" and parent(owner, "negative", 1) != condition:
+            return False
+        if controls:
+            source = parent(key, "noise") if kind(key) == "SamplerCustomAdvanced" else key
+            if source != key and kind(source) != "RandomNoise":
+                return False
+            if inputs(source).get("noise_seed", inputs(source).get("seed")) != controls["seed"]:
+                return False
+        video = parent(key, "latent_image")
+        if kind(video) == "LTXVConcatAVLatent":
+            return parent(video, "video_latent", slot) == latent
+        return parent(key, "latent_image", slot) == latent
+
+    def sampled(key):
+        return parent(key, "av_latent") if kind(key) == "LTXVSeparateAVLatent" else key
+
+    def valid_output(key):
+        prefix = inputs(key).get("filename_prefix", inputs(key).get("output_prefix"))
+        if controls and prefix != controls["output_prefix"]:
+            return False
+        stream = parent(key, "video") if kind(key) == "SaveVideo" else key
+        if kind(stream) not in {"VHS_VideoCombine", "CreateVideo"}:
+            return False
+        decode = parent(stream, "images")
+        if kind(decode) not in {"VAEDecodeTiled", "VAEDecode"}:
+            return False
+        # Both official graphs crop IC-LoRA tokens before decoding. In
+        # Union's second pass the crop precedes the latent upsampler.
+        crop = parent(decode, "samples", 2)
+        refine = None
+        if not crop and guide:
+            refine = sampled(parent(decode, "samples"))
+            concat = parent(refine, "latent_image")
+            if kind(concat) != "LTXVConcatAVLatent":
+                return False
+            still = parent(concat, "video_latent")
+            up = parent(still, "latent")
+            if not active_image(still) or kind(up) != "LTXVLatentUpsampler":
+                return False
+            crop = parent(up, "samples", 2)
+        if kind(crop) != "LTXVCropGuides":
+            return False
+        control = parent(crop, "positive")
+        if (kind(control) != "LTXAddVideoICLoRAGuide" or parent(crop, "negative", 1) != control
+                or not enabled(control, "strength") or inputs(control).get("frame_idx", 0) != 0):
+            return False
+        if (control != guide if guide else parent(control, "image") != draw):
+            return False
+        start = parent(control, "latent")
+        if not active_image(start) or kind(parent(start, "latent")) != "EmptyLTXVLatentVideo":
+            return False
+        loader = parent(control, "latent_downscale_factor", 1)
+        base = parent(loader, "model")
+        if (kind(loader) != "LTXICLoRALoaderModelOnly" or not enabled(loader, "strength_model")
+                or weights not in weight_name(graph, loader, "lora_name")
+                or kind(base) not in {"UNETLoader", "CheckpointLoaderSimple"}
+                or "ltx-2.5" not in (weight_name(graph, base, "unet_name") or weight_name(graph, base, "ckpt_name"))):
+            return False
+        if controls and any(prompt_value(control, name) != controls[name + "_prompt"]
+                            for name in ("positive", "negative")):
+            return False
+        primary = sampled(parent(crop, "latent"))
+        return sampler(primary, loader, control, control, 2) and (
+            not refine or sampler(refine, loader, crop, still, 0)
+        )
+
+    outputs = [key for key in graph if kind(key) in {"SaveVideo", "VHS_VideoCombine"} and valid_output(key)]
     if requested_output and requested_output in outputs:
         return requested_output
     if requested_output or len(outputs) != 1:
@@ -213,10 +275,10 @@ def conditioned_output(graph: dict, requested_output: str, *, opening: str | Non
 
 
 def verify_resolved_tracks(graph: dict, payload: str, width: int, height: int, frames: int,
-                           fps: int, requested_output: str = "", *, opening: str) -> str:
+                           fps: int, requested_output: str = "", *, opening: str, controls=None) -> str:
     """Check actual values after resolving both sidecar bindings and placeholders."""
     require_track_canvas(width, height)
-    output = tracked_output(graph, requested_output, opening=opening)
+    output = tracked_output(graph, requested_output, opening=opening, controls=controls)
     verify_timing(graph, width, height, frames, fps, payload=payload)
     return output
 

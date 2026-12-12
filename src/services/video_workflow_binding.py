@@ -179,9 +179,13 @@ def discover_video_workflow_bindings(workflow: dict) -> dict:
         ("text",),
     )
     if tracked or union:
-        text_nodes += candidates(
+        sources = candidates(
             lambda n: n.get("class_type") in {"PrimitiveStringMultiline", "PrimitiveString"}, ("value",),
         )
+        # Keep encoder links and the switch to prompt enhancement intact.
+        text_nodes = sources + [item for item in text_nodes if not isinstance(
+            workflow[item["node_id"]]["inputs"][item["input"]], list
+        )]
     positive = [item for item in text_nodes if any(word in item["title"] for word in ("positive", "正向"))]
     negative = [item for item in text_nodes if any(word in item["title"] for word in ("negative", "负向", "反向"))]
     if len(positive) == 1:
