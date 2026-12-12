@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -150,13 +151,34 @@ def _coordinates(settings: PreviewSettings):
     return torch.stack(torch.meshgrid(*axes, indexing="ij")).reshape(1, 3, -1)
 
 
-def _sample(network, first, text, settings, schedule, generator, progress):
+def _sample(network, first, text, settings, schedule, generator, progress, *, references=None):
     import torch
 
     device, dtype = network.device, network.dtype
     frames, height, width = settings.grid
     count = height * width
     coords = _coordinates(settings).to(device)
+    # Nonzero references have their own tokens at exact pixel-frame times.
+    # The causal video grid groups eight frames per token. Replacing a grid
+    # slice with a still would wrongly constrain all eight frames in the group.
+    reference_count = 0
+    if references:
+        ids = sorted(references)
+        points = coords[:, :, :count].repeat(1, 1, len(ids))
+        for index, frame in enumerate(ids):
+            points[:, 0, index * count : (index + 1) * count] = frame / settings.fps
+        coords = torch.cat([points, coords], dim=2)
+        guides = torch.cat([references[frame] for frame in ids], dim=1)
+        reference_count = guides.shape[1]
+        # Keep the base sampling and decode noise identical in paired runs.
+        # Each time point has a separate stream, so adding an earlier point
+        # leaves the existing tail and the ordinary video noise unchanged.
+        guide_rngs = [
+            torch.Generator(device="cpu").manual_seed(
+                settings.seed ^ 0xA511E9B3 ^ (settings.frames - 1 - frame)
+            )
+            for frame in ids
+        ]
     text = text.to(device=device, dtype=dtype)
 
     def noise(shape):
@@ -165,17 +187,25 @@ def _sample(network, first, text, settings, schedule, generator, progress):
     x = noise((1, frames * count, 128))
     for i, (sigma, following) in enumerate(zip(schedule, schedule[1:]), start=1):
         progress(f"step {i}/{len(schedule) - 1}")
-        times = torch.full(x.shape[:2], 1000.0 * sigma, device=device)
-        times[:, :count] = 0
-        x[:, :count] = first + noise(first.shape) * (0.15 * sigma**2)
+        scale = 0.15 * sigma**2
+        x[:, :count] = first + noise(first.shape) * scale
+        model_input = x
+        if reference_count:
+            jitter = torch.cat(
+                [torch.randn(first.shape, generator=rng, device="cpu") for rng in guide_rngs],
+                dim=1,
+            ).to(device)
+            model_input = torch.cat([guides + jitter * scale, x], dim=1)
+        times = torch.full(model_input.shape[:2], 1000.0 * sigma, device=device)
+        times[:, : reference_count + count] = 0
         velocity = network(
-            hidden_states=x.to(dtype),
+            hidden_states=model_input.to(dtype),
             encoder_hidden_states=text,
             encoder_attention_mask=None,
             timestep=times,
             video_coords=coords,
             return_dict=False,
-        )[0]
+        )[0][:, reference_count:]
         # Rectified-flow stochastic sampling, with the per-checkpoint sigmas.
         clean = x - velocity.float() * sigma
         x = clean * (1 - following) + noise(x.shape) * following if following else clean
@@ -208,6 +238,15 @@ def _release(device):
         torch.mps.empty_cache()
 
 
+def validate_reference_frames(indices, settings: PreviewSettings):
+    if len(indices) > 3:
+        raise ValueError("Use at most three additional keyframes including the end frame")
+    if any(type(i) is not int or not 0 < i < settings.frames for i in indices):
+        raise ValueError(f"Additional keyframe indices must be from 1 to {settings.frames - 1}")
+    if len(set(indices)) != len(indices):
+        raise ValueError("Duplicate keyframe index")
+
+
 def generate_frames(
     root: Path,
     image,
@@ -215,13 +254,17 @@ def generate_frames(
     settings: PreviewSettings,
     *,
     device: str,
+    references: Mapping[int, object] | None = None,
     progress: Callable[[str], None] = lambda _: None,
 ):
     """Generate RGB frames locally, with no database or service mutations."""
     if not prompt.strip() or len(prompt) > 3000:
         raise ValueError("Provide a nonempty caption up to 3000 characters")
-    if image.size != (settings.width, settings.height) or image.mode != "RGB":
-        raise ValueError("Expected a fitted RGB keyframe")
+    references = references or {}
+    validate_reference_frames(list(references), settings)
+    for still in (image, *references.values()):
+        if still.size != (settings.width, settings.height) or still.mode != "RGB":
+            raise ValueError("Expected a fitted RGB keyframe")
     if device not in ("cpu", "mps"):
         raise ValueError("Select cpu or mps")
     import torch
@@ -238,7 +281,10 @@ def generate_frames(
         text = _encode_text(root, prompt)
         _release(device)
         progress("encode keyframe")
-        first = _encode_frame(_load_network(root, "encoder", device, dtype), image)
+        encoder = _load_network(root, "encoder", device, dtype)
+        first = _encode_frame(encoder, image)
+        guides = {i: _encode_frame(encoder, still) for i, still in references.items()}
+        del encoder
         _release(device)
         progress("load transformer")
         latents = _sample(
@@ -249,6 +295,7 @@ def generate_frames(
             schedule,
             generator,
             progress,
+            references=guides,
         )
         _release(device)
         progress("decode frames")

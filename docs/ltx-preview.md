@@ -41,6 +41,20 @@ python3 -m scripts.render_ltx_preview --first-frame frame.png \
 - 输出目录必须是新目录，并位于项目的 `storage/projects` 之外。得到 `keyframe.png`、`preview.mp4`、`preview.json`。报告包含提示词、输入与输出哈希、模型哈希、推理设置、全帧技术指标和首帧对比。分享报告前请检查提示词和场景信息。
 - 黑屏、零运动、帧数错误或无法读取全部帧会导致生成失败。首帧评分仅衡量颜色分布和像素差异。试片没有音频、口型驱动或正式审核记录，不能据此判断角色一致性或成片达标。
 
+## 控制转头、表情和动作节奏
+
+首帧确定开场，可以再提供最多三张参考图。以下命令用最后一帧的笑脸引导转头，在 24 fps 下输出 73 帧。
+
+```bash
+python3 -m scripts.render_ltx_preview --first-frame coast.png --last-frame smile.png \
+  --prompt "She turns toward the camera, looks into the lens and smiles. The wind lifts her hair." \
+  --frames 73 --seed 2026 --output-dir storage/ltx-previews/turn-01
+```
+
+需要先转头再回望时，用 `--keyframe 24 smile.png --keyframe 48 smile.png --last-frame coast.png` 替换上例的尾帧参数，并调整提示词。帧索引从 0 开始，73 帧的最后一帧是 72。额外参考图索引不能重复，也不能覆盖 0。每张图单独编码，在指定时间参与全部采样步骤。中间帧不必对齐到 8 的倍数。所有输出帧均由模型解码，目标图只提供引导，不能保证逐像素重现。
+
+额外保存 `keyframe-NNN.png` 和 `preview.json` 中的 `guidance`。记录中包含原图及裁切图哈希、目标时间和实际 MP4 对应帧的比较结果。颜色和像素差只能衡量画面整体偏差，不能证明表演准确。对照实验请固定首帧、分辨率、帧数、提示词和种子。加入参考图时保留原始视频噪声流，各个时间点的参考图有独立噪声流。额外图片会增加计算量和内存消耗。
+
 ## 从已有分镜读取试片输入
 
 在项目后端使用的同一工作目录和环境中执行。以下示例选择项目 12 中数据库 ID 为 9 的分镜。请把两处 ID 换成目标记录的实际值。
