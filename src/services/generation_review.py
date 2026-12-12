@@ -137,7 +137,7 @@ def fingerprint(data) -> str:
 
 
 @lru_cache(maxsize=512)
-def _file_hash_cached(absolute_path: str, mtime_ns: int, size: int) -> str:
+def _file_hash_cached(absolute_path: str, mtime_ns: int, size: int, inode: int, ctime_ns: int) -> str:
     digest = hashlib.sha256()
     with open(absolute_path, "rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -146,14 +146,14 @@ def _file_hash_cached(absolute_path: str, mtime_ns: int, size: int) -> str:
 
 
 def file_hash(path: Path) -> str:
-    """Hash a file, reusing the digest while its path, mtime, and size match.
+    """Include inode and change time to detect replacements with restored mtime.
 
     Status and readiness endpoints hash every generated clip on each poll; the
     stat signature keeps that cheap without serving a stale digest after a file
     is replaced.
     """
     stat = path.stat()
-    return _file_hash_cached(os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+    return _file_hash_cached(os.path.abspath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns)
 
 
 def invalidate_quality_reports_without_current_media(reports: dict, scenes: list) -> None:

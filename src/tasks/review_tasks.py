@@ -10,6 +10,7 @@ from src.services.generation_review import (
     GenerationReviewService, ReviewError, file_hash, fingerprint, require_passed, write_report,
 )
 from src.tasks.celery_app import celery_app
+from src.services import controlled_video_review
 from src.services.task_recovery import load_production_video_options
 from src.utils.storage import storage_manager
 
@@ -39,6 +40,7 @@ def generation_signature(project, scenes):
         for s in scenes
     ], "character_assets": _character_asset_evidence(project),
         "generation_contracts": _generation_contract_evidence(scenes),
+        "motion_evidence": controlled_video_review.input_evidence(scenes),
         "image_generation_contracts": _image_generation_contract_evidence(scenes)})
 
 
@@ -413,6 +415,10 @@ def review_generation_task(self, project_id: int, task_id: int):
         from src.services.svd_service import cleanup_svd_service
         cleanup_llm_service()
         cleanup_svd_service()
+        for scene in scenes:
+            error = controlled_video_review.scene_error(scene)
+            if error:
+                raise ReviewError(f"镜头 {scene.scene_number} {error}")
         report["input_hash"] = generation_signature(project, scenes)
         production_options = load_production_video_options(project_id, task_id) or {}
         explicit_draft_run = bool(production_options.get("draft"))

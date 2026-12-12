@@ -23,6 +23,7 @@ from src.services.generation_review import (
     file_hash,
     write_report,
 )
+from src.services import controlled_video_review
 from src.services.repair_queue import attach_repair_queue
 from src.services.rhythm_audit import RhythmAuditService
 from src.services.asr_service import ASRSegment
@@ -103,6 +104,7 @@ def composition_input_signature(
         "character_assets": _character_asset_evidence(project),
         "image_generation_contracts": _image_generation_contract_evidence(scenes),
         "production_controls": _production_control_asset_evidence(project),
+        "motion_evidence": controlled_video_review.input_evidence(scenes),
         "scenes": [
             {
                 "scene_number": getattr(scene, "scene_number", None),
@@ -611,7 +613,7 @@ def _require_passed_scene_videos(scenes: list[Scene]) -> None:
         if report.get("status") != "passed":
             failed.append(f"{scene.scene_number}: video quality status={report.get('status') or 'unknown'}")
             continue
-        final_review_error = _final_video_review_error(report)
+        final_review_error = controlled_video_review.scene_error(scene, report) or _final_video_review_error(report)
         if final_review_error:
             failed.append(f"{scene.scene_number}: {final_review_error}")
             continue

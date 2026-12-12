@@ -22,7 +22,12 @@ if str(REPO_ROOT) not in sys.path:
 from src.config import settings
 from src.services.generation_provider import ImageGenerationRequest, LocalComfyUIProvider, _extract_workflow_image_metadata
 from src.services.comfyui_service import ComfyUIService
-from src.services import ltx_union, motion_track_review, motion_tracks, union_reference
+from src.services import ltx_union, motion_tracks
+from src.services.controlled_video_review import (
+    controlled_sample_passes as _controlled_sample_passes,
+    final_video_reviews_passed as _final_video_reviews_passed,
+    sample_record,
+)
 from src.services.image_quality_service import ImageQualitySelector
 from src.services.local_omni_provider import (
     LTX_FPS, LTX_MAX_SECONDS, LTX_MODEL, SHORT_EDGES, LocalOmniProvider, ltx_frames,
@@ -940,41 +945,6 @@ def _local_engine_route_from_metadata(metadata: dict | None) -> dict:
     return route if isinstance(route, dict) else {}
 
 
-def _controlled_sample_passes(report, engine):
-    review = report["final_video_review"]
-    metadata = review.get("provider_metadata")
-    metrics = review.get("technical_metrics")
-    if not isinstance(metadata, dict) or not isinstance(metrics, dict):
-        return False
-    contract = metadata.get("request_contract")
-    if not isinstance(contract, dict) or not isinstance(contract.get("local_engine_route"), dict):
-        return False
-    route = contract["local_engine_route"]
-    assets = {item.get("role"): item.get("sha256") for item in (contract.get("engine_assets") or [])
-              if isinstance(item, dict)}
-    try:
-        digest = _sha256(Path(review["path"]))
-    except (OSError, KeyError, TypeError, ValueError):
-        return False
-    union = engine.get("model_profile") in ltx_union.PROFILES.values()
-    return (
-        report.get("status") == "passed" and not review.get("error")
-        and report.get("video_sha256") == review.get("video_sha256") == digest
-        and metadata.get("provider_name") == "local_comfyui"
-        and report.get("selected_provider_metadata") == metadata
-        and route.get("model_profile") == engine.get("model_profile")
-        and route.get("engine_id") == engine.get("engine_id")
-        and (union or "motion_tracks" in (route.get("requested_capabilities") or []))
-        and bool(engine.get("workflow_sha256"))
-        and assets.get("workflow") == engine.get("workflow_sha256")
-        and assets.get("workflow_bindings", "") == engine.get("binding_sha256", "")
-        and (union_reference.matches(metrics, contract, digest, final=True) if union else (
-            engine.get("model_profile") == motion_tracks.PROFILE
-            and motion_track_review.matches(metrics.get("motion_track_adherence"), contract.get("motion_tracks"), digest)
-        ))
-    )
-
-
 def _local_engine_sample_coverage(
     local_model_fingerprint: dict | None,
     quality_reports: dict[str, dict],
@@ -1036,15 +1006,12 @@ def _local_engine_sample_coverage(
             if engines.get(engine_id, {}).get("model_profile") in ltx_union.PROFILES.values():
                 if not _controlled_sample_passes(report, engines[engine_id]):
                     continue
-                union_samples[engine_id] = {
-                    "path": review["path"], "sha256": review["video_sha256"],
-                    "union_control": metadata["request_contract"]["union_control"],
-                }
+                union_samples[engine_id] = sample_record(review, metadata["request_contract"]["union_control"])
             elif "motion_tracks" in required_capabilities.get(engine_id, []):
                 if not _controlled_sample_passes(report, engines[engine_id]):
                     continue
                 exercised_capabilities[engine_id].add("motion_tracks")
-                track_samples[engine_id] = {"path": review["path"], "sha256": review["video_sha256"]}
+                track_samples[engine_id] = sample_record(review)
             reviewed_pass_engines.add(engine_id)
             for reason in route.get("selection_reasons", []):
                 if not isinstance(reason, str) or ":" not in reason:
@@ -1117,37 +1084,6 @@ def _composition_reviews(composition_reports: dict[str, dict]) -> list[dict]:
     for source, report in composition_reports.items():
         reviews.append({"source_report": source, **report})
     return reviews
-
-
-def _final_video_reviews_passed(final_reviews: list[dict]) -> bool:
-    if not final_reviews:
-        return True
-    for review in final_reviews:
-        if review.get("status") != "passed":
-            return False
-        if float(review.get("average") or 0) < settings.GENERATION_VIDEO_MIN_SCORE:
-            return False
-        gate_scores = review.get("gate_scores") if isinstance(review.get("gate_scores"), dict) else {}
-        if gate_scores:
-            if float(gate_scores.get("facial_identity") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-                return False
-            if float(gate_scores.get("identity_consistency") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-                return False
-            if float(gate_scores.get("temporal_consistency") or 0) < settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE:
-                return False
-        platform_score = review.get("platform_score")
-        if isinstance(platform_score, (int, float)) and platform_score < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE:
-            return False
-        aesthetic_gate = review.get("video_aesthetic_gate")
-        if not isinstance(aesthetic_gate, dict) or aesthetic_gate.get("status") != "passed":
-            return False
-        distinctiveness_gate = review.get("character_distinctiveness_gate")
-        if isinstance(distinctiveness_gate, dict) and distinctiveness_gate.get("status") != "passed":
-            return False
-        performance_gate = review.get("video_performance_gate")
-        if not isinstance(performance_gate, dict) or performance_gate.get("status") != "passed":
-            return False
-    return True
 
 
 def _composition_reviews_passed(composition_reviews: list[dict]) -> bool:

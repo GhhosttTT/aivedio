@@ -28,6 +28,8 @@ def _cached_video_candidate_metrics(
     absolute_path: str,
     mtime_ns: int,
     size: int,
+    inode: int,
+    ctime_ns: int,
     max_samples: int | None,
 ) -> dict[str, Any]:
     metrics = _compute_video_candidate_metrics(Path(absolute_path), max_samples)
@@ -45,7 +47,7 @@ def clear_video_candidate_metrics_cache() -> None:
 def video_candidate_metrics(path: str | Path, max_samples: int | None = None) -> dict[str, Any]:
     """Return bounded, local technical metrics for one candidate clip.
 
-    Metrics are cached by path, mtime, and size because the provider validation
+    Metrics are cached by path, inode, change time, mtime and size because the provider validation
     and the candidate-ranking pass score the same freshly written clip. Callers
     may enrich the returned dict, so cache hits are deep-copied.
     """
@@ -61,6 +63,8 @@ def video_candidate_metrics(path: str | Path, max_samples: int | None = None) ->
                 os.path.abspath(video_path),
                 stat.st_mtime_ns,
                 stat.st_size,
+                stat.st_ino,
+                stat.st_ctime_ns,
                 max_samples,
             )
         )

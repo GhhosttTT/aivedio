@@ -89,7 +89,7 @@ def test_reject_failed_candidate_even_with_optional_editorial_review(tmp_path, m
     assert video_tasks._motion_track_error(candidate)
 
 
-def test_sample_coverage_checks_workflow_signature_and_current_video(tmp_path):
+def _track_sample(tmp_path):
     path = video(tmp_path)
     requested = paths()
     params = contract(requested)
@@ -111,6 +111,12 @@ def test_sample_coverage_checks_workflow_signature_and_current_video(tmp_path):
              "video_performance_gate": {"status": "passed"}, "technical_metrics": {"motion_track_adherence": evidence}}
     report = {"status": "passed", "selected_provider_metadata": metadata, "video_sha256": evidence["video_sha256"],
               "final_video_review": final}
+    return path, model, report, final, evidence
+
+
+def test_sample_coverage_checks_workflow_signature_and_current_video(tmp_path):
+    path, model, report, final, evidence = _track_sample(tmp_path)
+
     def passed():
         return validator._local_engine_sample_coverage(model, {"review": report})["passed"]
 
@@ -138,13 +144,11 @@ def test_readiness_rechecks_sample_bytes(tmp_path, monkeypatch):
 
     validation = tmp_path / "validation"
     validation.mkdir()
-    clip = validation / "clip.mp4"
-    clip.write_bytes(b"reviewed")
-    model = {"profile": "engine_registry", "fingerprint": "abc", "engines": [
-        {"engine_id": "track", "model_profile": motion_tracks.PROFILE},
-    ]}
-    checks = {"local_engine_sample_coverage": {"passed": True, "passed_engines": ["track"],
-              "motion_track_samples": {"track": {"path": str(clip), "sha256": hashlib.sha256(b"reviewed").hexdigest()}}}}
+    clip, model, report, _, _ = _track_sample(validation)
+    model["fingerprint"] = "abc"
+    quality = clip.with_suffix(".quality.json")
+    quality.write_text(json.dumps(report))
+    checks = {"local_engine_sample_coverage": validator._local_engine_sample_coverage(model, {"review": report})}
     (validation / "validation_summary.json").write_text(json.dumps({"local_video_model": model, "checks": checks}))
     monkeypatch.setattr(readiness.storage_manager, "base_path", tmp_path)
     monkeypatch.setattr(settings, "COMFYUI_VIDEO_ENGINE_REGISTRY_PATH", "engines.json")
@@ -156,6 +160,10 @@ def test_readiness_rechecks_sample_bytes(tmp_path, monkeypatch):
         service._sample_validation_check(issues, "local_comfyui")
         return any(i.code == "sample_validation_motion_track_missing" for i in issues)
 
+    assert not invalid()
+    quality.unlink()
+    assert invalid()
+    quality.write_text(json.dumps(report))
     assert not invalid()
     clip.write_bytes(b"other")
     assert invalid()

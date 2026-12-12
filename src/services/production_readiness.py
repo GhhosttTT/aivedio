@@ -40,7 +40,7 @@ from src.services.topic_brief import TopicBriefService
 from src.services.rhythm_audit import RhythmAuditService
 from src.services.video_director_service import VideoDirectorService
 from src.services.local_video_engine_router import resolve_local_video_engine_route
-from src.services import ltx_union, motion_tracks, union_reference
+from src.services import controlled_video_review, ltx_union, motion_tracks, union_reference
 from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
@@ -1360,20 +1360,11 @@ class ProductionReadinessService:
                     continue
                 engine_id = engine.get("engine_id")
                 sample = samples.get(engine_id) if isinstance(samples, dict) else None
-                try:
-                    clip = Path(sample["path"]).resolve()
-                    valid = (
-                        clip.is_relative_to(path.parent.resolve()) and clip.is_file()
-                        and coverage.get("passed") is True
-                        and engine_id in (coverage.get("passed_engines") or [])
-                        and file_hash(clip) == sample["sha256"]
-                        and (not union or (
-                            union_reference.current(sample["union_control"])
-                            and ltx_union.PROFILES.get(sample["union_control"]["mode"]) == engine["model_profile"]
-                        ))
-                    )
-                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                    valid = False
+                valid = (
+                    coverage.get("passed") is True
+                    and engine_id in (coverage.get("passed_engines") or [])
+                    and controlled_video_review.sample_current(sample, engine, path.parent)
+                )
                 if not valid:
                     warnings.append(ReadinessIssue(
                         "sample_validation_union_missing" if union else "sample_validation_motion_track_missing",

@@ -394,6 +394,18 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
     reports = validator._quality_reports(root)
     coverage = validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)
     assert coverage["passed"], coverage
+    from src.services import controlled_video_review as checks
+    from src.tasks import composition_tasks, review_tasks
+    from types import SimpleNamespace
+
+    validation_engine = preflight.local_video_configuration_fingerprint()["engines"][0]
+    entry = coverage["motion_track_samples" if engine == "tracks" else "union_samples"][engine]
+    assert checks.sample_current(entry, validation_engine, root)
+    scene = SimpleNamespace(scene_number=1, shot_spec=spec_data, video_path=result["video"],
+                            image_path=str(first), dialogue="", character_name="", visual_description="walk")
+    project = SimpleNamespace(script=None, id=7, outline="", theme="", characters=[])
+    composition_tasks._require_passed_scene_videos([scene])
+    assert not checks.scene_error(scene)
     if engine == "tracks":
         assert coverage["motion_track_samples"]["tracks"]["sha256"] == result["video_sha256"]
     else:
@@ -411,7 +423,23 @@ def test_motion_sample_runs_real_media_pipeline_with_fake_worker(files, tmp_path
             assert not validator._local_engine_sample_coverage(
                 preflight.local_video_configuration_fingerprint(), reports)["passed"]
             metrics["driving_motion_reference"]["pose"] = pose
+        with monkeypatch.context() as local:
+            local.setattr(settings, "GENERATION_VIDEO_DRIVING_MOTION_MIN_SCORE", 5.1)
+            assert not checks.sample_current(entry, validation_engine, root)
+            with pytest.raises(ValueError, match="运动控制审核"):
+                composition_tasks._require_passed_scene_videos([scene])
+        initial = review_tasks.generation_signature(project, [scene])
+        fingerprint = composition_tasks.composition_input_signature(project, [scene])
+        scene.shot_spec = {**spec_data, "union_control": "pose" if engine != "pose" else "canny"}
+        assert checks.scene_error(scene)
+        scene.shot_spec = spec_data
         Path(evidence["union_control"]["path"]).write_bytes(b"replaced")
+        assert initial != review_tasks.generation_signature(project, [scene])
+        assert fingerprint != composition_tasks.composition_input_signature(project, [scene])
+        with monkeypatch.context() as local:
+            local.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+            with pytest.raises(ValueError, match="运动控制审核"):
+                composition_tasks._require_passed_scene_videos([scene])
         assert not validator._local_engine_sample_coverage(preflight.local_video_configuration_fingerprint(), reports)["passed"]
     with pytest.raises(FileExistsError):
         validator.render_motion_sample(root, first, "她向右移动", spec_data)

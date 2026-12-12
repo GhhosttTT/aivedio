@@ -648,7 +648,9 @@ def _build_generation_review(
     from src.services.task_recovery import load_production_video_options
     from src.services.generation_review import fingerprint, write_report
     audit_scenes = sorted(getattr(project, "scenes", []) or [], key=lambda scene: scene.scene_number)
+    from src.services.controlled_video_review import input_evidence
     audit_input_hash = fingerprint({
+        "motion_evidence": input_evidence(audit_scenes),
         "project_id": project_id,
         # Quality reports are evidence of both the media and the gate policy
         # that evaluated it. Changing a threshold must invalidate old audits.

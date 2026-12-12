@@ -29,7 +29,7 @@ def model_path():
 
 
 @lru_cache(maxsize=1)
-def _load_session(path, mtime_ns, size, process):
+def _load_session(path, mtime_ns, size, inode, ctime_ns, process):
     import onnxruntime as ort
 
     data = Path(path).read_bytes()
@@ -44,7 +44,7 @@ def session():
     try:
         path = model_path()
         stat = path.stat()
-        return _load_session(path, stat.st_mtime_ns, stat.st_size, os.getpid())
+        return _load_session(path, stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns, os.getpid())
     except Exception as exc:
         raise ValueError(
             "请运行 python -m scripts.setup_pose_review 安装并检查 RTMO-S 姿态模型。"

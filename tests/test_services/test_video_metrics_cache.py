@@ -112,3 +112,20 @@ def test_unavailable_results_are_not_cached(tmp_path, monkeypatch):
     assert len(calls) == 2
     assert first["status"] == "unavailable"
     assert second["error"] == "decode failed"
+
+
+def test_replaced_media_with_same_size_and_mtime_is_reanalyzed(tmp_path, fake_compute):
+    from src.services.generation_review import file_hash
+
+    clip, staged = tmp_path / "clip.mp4", tmp_path / "staged.mp4"
+    clip.write_bytes(b"video old")
+    original = file_hash(clip)
+    video_candidate_metrics(clip)
+    stat = clip.stat()
+    staged.write_bytes(b"video new")
+    os.utime(staged, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    staged.replace(clip)
+    assert clip.stat().st_mtime_ns == stat.st_mtime_ns
+    assert file_hash(clip) != original
+    video_candidate_metrics(clip)
+    assert len(fake_compute) == 2
