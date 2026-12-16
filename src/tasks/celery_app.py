@@ -16,7 +16,7 @@ from src.database.production_state import (
 from src.services.comfyui_service import ComfyUIWaitTimeout
 from src.services.generation_review import ReviewError
 from src.services.image_postprocess import ImagePostprocessError
-from src.services.generation_provider import GenerationCancelledError, GenerationProviderError
+from src.services.generation_contracts import GenerationCancelledError, GenerationProviderError
 
 
 logger = logging.getLogger(__name__)

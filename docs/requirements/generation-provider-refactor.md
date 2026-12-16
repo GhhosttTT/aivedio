@@ -54,3 +54,8 @@ generate_image_task
 - 草稿、低价值镜头：`local_comfyui`
 - 主角特写、高潮镜头、关键动作：`jimeng_api` / `kling_api` / `hailuo_api`
 - 失败或超预算时：回退本地生成
+
+## 代码边界
+
+`generation_contracts` 保存模型请求、结果和异常，不加载 HTTP 客户端或项目配置。
+`generation_provider` 继续负责选择并调用 ComfyUI 或外部服务，现有导入兼容。
