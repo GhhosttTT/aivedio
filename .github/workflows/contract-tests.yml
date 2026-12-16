@@ -69,12 +69,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: "3.10"
+          # Share the base pip cache with the contracts job.
           cache: pip
-          cache-dependency-path: |
-            requirements-media-tests.txt
-            requirements-contract-tests.txt
+          cache-dependency-path: requirements-contract-tests.txt
+      - name: Cache media-only downloads separately
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/media-pip
+          key: media-pip-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('requirements-media-tests.txt') }}
       - name: Install media test dependencies
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
@@ -95,7 +100,11 @@ jobs:
           ffmpeg -version | sed -n '1p'
           ffprobe -version | sed -n '1p'
           python -m pip install --timeout 30 --retries 3 --upgrade pip
-          python -m pip install --timeout 30 --retries 3 -r requirements-media-tests.txt -r requirements-contract-tests.txt
+          python -m pip install --timeout 30 --retries 3 -r requirements-contract-tests.txt
+          # Keep both sets of constraints in the resolver without caching the base packages twice.
+          python -m pip install --timeout 30 --retries 3 --cache-dir "$RUNNER_TEMP/media-pip" \
+            -r requirements-media-tests.txt -r requirements-contract-tests.txt
+          python -m pip check
       - name: Check LTX motion workflows and sample verification
         run: |
           pytest -q tests/test_services/test_motion_tracks.py \
