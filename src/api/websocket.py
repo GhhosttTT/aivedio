@@ -280,6 +280,7 @@ async def redis_event_listener(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         client = None
         pubsub = None
+        retry = False
         try:
             client = redis_async.from_url(
                 getattr(settings, "REDIS_URL", "redis://localhost:6379/0"),
@@ -310,10 +311,7 @@ async def redis_event_listener(stop_event: asyncio.Event) -> None:
             raise
         except Exception as exc:
             logger.debug(f"Redis WebSocket 事件桥接暂不可用: {exc}")
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                pass
+            retry = True
         finally:
             if pubsub is not None:
                 try:
@@ -327,6 +325,13 @@ async def redis_event_listener(stop_event: asyncio.Event) -> None:
                         await close()
                 except Exception:
                     pass
+
+        # Release failed connection resources before waiting to reconnect.
+        if retry:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
 
 
 async def send_status_update(project_id: int, status: str, progress: float = None, current_step: str = None):

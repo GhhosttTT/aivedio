@@ -37,26 +37,24 @@ async def lifespan(app: FastAPI):
     logger.info("FastAPI 应用启动中...")
     validate_auth_configuration()
     from src.api.websocket import redis_event_listener
-    event_stop = asyncio.Event()
-    event_listener = asyncio.create_task(redis_event_listener(event_stop))
-    
-    # 创建必要的目录
+    # Do not start a background task before storage initialization succeeds.
     storage_path = os.getenv("STORAGE_PATH", "./storage")
     os.makedirs(storage_path, exist_ok=True)
-    
-    logger.info("FastAPI 应用启动完成")
-    
-    yield
-    
-    # 关闭时执行
-    logger.info("FastAPI 应用关闭中...")
-    event_stop.set()
-    event_listener.cancel()
+
+    event_stop = asyncio.Event()
+    event_listener = asyncio.create_task(redis_event_listener(event_stop))
     try:
-        await event_listener
-    except asyncio.CancelledError:
-        pass
-    logger.info("FastAPI 应用已关闭")
+        logger.info("FastAPI 应用启动完成")
+        yield
+    finally:
+        logger.info("FastAPI 应用关闭中...")
+        event_stop.set()
+        event_listener.cancel()
+        try:
+            await event_listener
+        except asyncio.CancelledError:
+            pass
+        logger.info("FastAPI 应用已关闭")
 
 
 def create_app() -> FastAPI:

@@ -27,7 +27,8 @@ from src.services.task_recovery import (
     load_production_video_options,
     save_production_video_options,
 )
-from src.tasks.celery_app import celery_app, _broadcast_task_event, _update_current_project_state
+from src.database.production_state import update_current_project_state
+from src.tasks.celery_app import celery_app, _broadcast_task_event
 from src.tasks.image_tasks import generate_image_task, prepare_generation_task
 from src.tasks.review_tasks import review_generation_task
 from src.tasks.video_tasks import generate_video_task, generate_sequence_video_task
@@ -894,7 +895,7 @@ class TaskOrchestrator:
                 return False
         self.db.refresh(task_model)
         if was_pending:
-            _update_current_project_state(self.db, task_model, ProjectStatus.SCRIPT_GENERATED)
+            update_current_project_state(self.db, task_model, ProjectStatus.SCRIPT_GENERATED)
         event = {
             "type": "status_update", "project_id": task_model.project_id,
             "task_id": str(task_model.celery_task_id), "status": "cancelled",

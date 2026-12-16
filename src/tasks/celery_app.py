@@ -9,6 +9,10 @@ from celery import Celery
 from dotenv import load_dotenv
 from kombu import Exchange, Queue
 from sqlalchemy import case
+from src.database.production_state import (
+    reserve_task_completion,
+    update_current_project_state as _update_current_project_state,
+)
 from src.services.comfyui_service import ComfyUIWaitTimeout
 from src.services.generation_review import ReviewError
 from src.services.image_postprocess import ImagePostprocessError
@@ -31,49 +35,12 @@ PRODUCTION_TASK_NAMES = frozenset({
 })
 
 
-def _update_current_project_state(db, record, project_status, *, require_missing_final=False):
-    """An old task callback must never release or fail a newer project run."""
-    from src.database.models import Project, ProjectStatus, Task as TaskModel
-
-    newer_task = db.query(TaskModel.id).filter(
-        TaskModel.project_id == record.project_id,
-        TaskModel.id > record.id,
-    ).exists()
-    query = db.query(Project).filter(
-        Project.id == record.project_id,
-        Project.status == ProjectStatus.IN_PRODUCTION,
-        ~newer_task,
-    )
-    if require_missing_final:
-        query = query.filter((Project.final_video_path.is_(None)) | (Project.final_video_path == ""))
-    query.update({Project.status: project_status}, synchronize_session=False)
-
-
 def _claim_task_completion(db, project_id, task_id):
-    """Reserve publication in the same transaction that completes the task.
-
-    Do not commit here: a concurrent cancellation must wait for publication to
-    finish, or win before this conditional update and prevent publication.
-    """
+    """Translate a rejected publication reservation into a Celery Ignore."""
     from celery.exceptions import Ignore
-    from src.database.models import Project, ProjectStatus, Task as TaskModel, TaskStatus
+    from src.database.models import ProjectStatus, TaskStatus
 
-    newer_task = db.query(TaskModel.id).filter(
-        TaskModel.project_id == project_id, TaskModel.id > task_id,
-    ).exists()
-    producing_project = db.query(Project.id).filter(
-        Project.id == project_id, Project.status == ProjectStatus.IN_PRODUCTION,
-    ).exists()
-    claimed = db.query(TaskModel).filter(
-        TaskModel.id == task_id, TaskModel.project_id == project_id,
-        TaskModel.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
-        ~newer_task, producing_project,
-    ).update({TaskModel.status: TaskStatus.COMPLETED}, synchronize_session=False)
-    record = db.query(TaskModel).filter(
-        TaskModel.id == task_id, TaskModel.project_id == project_id,
-    ).populate_existing().first()
-    if record is None:
-        raise ValueError("Finalization requires the exact project task record")
+    record, claimed = reserve_task_completion(db, project_id, task_id)
     if not claimed:
         db.rollback()
         if record.status == TaskStatus.CANCELLED:
