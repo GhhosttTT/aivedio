@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Play, RefreshCw, Upload } from 'lucide-react';
 import { errorText, localizationApi, projectApi } from '../api/client';
 import type { LocalizationJob, Project, SourceVideo } from '../types';
@@ -30,29 +30,64 @@ export function LocalizationDashboard() {
     const report = useMediaUrl(projectId, job?.moderation_report_path);
     const jobId = job?.id;
     const jobStatus = job?.status;
-    useEffect(() => {projectApi.listProjects({page_size: 100}).then(data => {setProjects(data.projects); setProjectId(Number(data.projects[0]?.id) || 0);}).catch(e => setError(errorText(e)));}, []);
+    const selection = useRef(0);
+    const requestInFlight = useRef<number | null>(null);
+    const selectJob = useCallback((next: LocalizationJob | null) => {
+        selection.current++;
+        setQuality(null);
+        setReviewNote('');
+        setJob(next);
+    }, []);
+    const refreshJob = useCallback(async (id: number) => {
+        const generation = selection.current;
+        if (requestInFlight.current === generation) return;
+        requestInFlight.current = generation;
+        try {
+            const data = await localizationApi.getJob(id);
+            if (selection.current !== generation) return;
+            setJob(data);
+            setJobs(previous => previous.map(item => item.id === id ? data : item));
+        } catch (e) {
+            if (selection.current === generation) setError(errorText(e));
+        } finally {
+            if (requestInFlight.current === generation) requestInFlight.current = null;
+        }
+    }, []);
     useEffect(() => {
         let active = true;
-        setSources([]); setSourceId(0); setJobs([]); setJob(null); setError(''); setFile(null);
+        projectApi.listProjects({page_size: 100}).then(data => {
+            if (!active) return;
+            setProjects(data.projects);
+            setProjectId(Number(data.projects[0]?.id) || 0);
+        }).catch(e => { if (active) setError(errorText(e)); });
+        return () => { active = false; selection.current++; };
+    }, []);
+    useEffect(() => {
+        let active = true;
+        setSources([]); setSourceId(0); setJobs([]); selectJob(null); setError(''); setFile(null);
         if (projectId) Promise.all([localizationApi.listSourceVideos(projectId), localizationApi.listProjectJobs(projectId)]).then(([videos, data]) => {
             if (!active) return;
-            setSources(videos); setSourceId(videos[0]?.id || 0); setJobs(data); setJob(data[0] || null);
+            setSources(videos); setSourceId(videos[0]?.id || 0); setJobs(data); selectJob(data[0] || null);
         }).catch(e => {if (active) setError(errorText(e));});
         return () => {active = false;};
-    }, [projectId]);
+    }, [projectId, selectJob]);
+    const moderationReportPath = job?.moderation_report_path;
     useEffect(() => {
+        let active = true;
         setQuality(null); setReviewNote('');
-        if (job?.moderation_report_path) localizationApi.quality(job.id).then(setQuality).catch(() => setQuality(null));
-    }, [job?.id, job?.moderation_report_path]);
+        if (jobId && moderationReportPath) {
+            localizationApi.quality(jobId).then(data => { if (active) setQuality(data); })
+                .catch(() => { if (active) setQuality(null); });
+        }
+        return () => { active = false; };
+    }, [jobId, moderationReportPath]);
     useEffect(() => {
         if (!jobId || !['queued','running'].includes(jobStatus || '')) return;
-        let active = true;
         const timer = window.setInterval(() => {
-            if (document.visibilityState === 'hidden') return;
-            localizationApi.getJob(jobId).then(data => {if(active) setJob(data);}).catch(e => {if(active) setError(errorText(e));});
+            if (document.visibilityState !== 'hidden') void refreshJob(jobId);
         }, 3000);
-        return () => {active = false; window.clearInterval(timer);};
-    }, [jobId, jobStatus]);
+        return () => window.clearInterval(timer);
+    }, [jobId, jobStatus, refreshJob]);
     const run = async (upload: boolean) => {
         setBusy(upload ? '上传中' : '提交中'); setError('');
         try {
@@ -61,7 +96,7 @@ export function LocalizationDashboard() {
                 setSources(prev => [data, ...prev]); setSourceId(data.id); setFile(null);
             } else {
                 const data = await localizationApi.createJob({source_video_id: sourceId, target_languages: selected, auto_start: true});
-                setJob(data); setJobs(prev => [data, ...prev]);
+                selectJob(data); setJobs(prev => [data, ...prev]);
             }
         } catch(e) {setError(errorText(e));} finally {setBusy('');}
     };
@@ -69,16 +104,18 @@ export function LocalizationDashboard() {
     const reviewQuality = async (decision: 'approved' | 'rejected') => {
         if (!job) return;
         setBusy(decision === 'approved' ? '提交通过' : '提交退回');
+        const generation = selection.current;
         try {
             await localizationApi.qualityReview(job.id, {decision, note: reviewNote});
-            setQuality(await localizationApi.quality(job.id));
+            const refreshed = await localizationApi.quality(job.id);
+            if (selection.current === generation) setQuality(refreshed);
         } catch(e) { setError(errorText(e)); }
         finally { setBusy(''); }
     };
     return <main className="workbench"><h1>源片出海译制</h1>
         {error && <p role="alert" className="wb-alert">{error}</p>}
         <div className="wb-fields">
-            <label>项目<select value={projectId} disabled={Boolean(busy)} onChange={e => setProjectId(Number(e.target.value))}><option value={0}>选择项目</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+            <label>项目<select value={projectId} disabled={Boolean(busy)} onChange={e => { selectJob(null); setProjectId(Number(e.target.value)); }}><option value={0}>选择项目</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
             <label>中文源片<input type="file" accept="video/mp4,video/quicktime,video/x-matroska,video/webm" disabled={Boolean(busy) || !projectId} onChange={e => setFile(e.target.files?.[0] || null)}/></label>
             <div className="wb-row"><button className="wb-button" disabled={Boolean(busy) || !projectId || !file} onClick={() => run(true)}><Upload size={16}/>上传源片</button></div>
         </div>
@@ -86,8 +123,8 @@ export function LocalizationDashboard() {
         <fieldset style={{margin: '24px 0'}}><legend>目标语种</legend><div className="wb-row" style={{marginTop: 12}}>{languages.map(([code, name]) => <label key={code} style={{flexDirection: 'row', alignItems: 'center'}}><input type="checkbox" checked={selected.includes(code)} disabled={Boolean(busy)} onChange={e => setSelected(prev => e.target.checked ? [...prev, code] : prev.filter(x => x !== code))}/>{name}</label>)}</div></fieldset>
         <button className="wb-button primary" disabled={Boolean(busy) || !sourceId || !selected.length || Boolean(running)} onClick={() => run(false)}><Play size={16}/>{busy || '开始译制'}</button>
         {busy && <p role="status" className="wb-muted">{busy}</p>}
-        <section style={{marginTop: 32}}><div className="wb-row wb-between"><h2>译制任务</h2>{job && <button className="wb-icon" aria-label="刷新译制任务" title="刷新译制任务" onClick={() => localizationApi.getJob(job.id).then(setJob).catch(e => setError(errorText(e)))}><RefreshCw size={16}/></button>}</div>
-            <label>任务记录<select value={job?.id || 0} onChange={e => setJob(jobs.find(x => x.id === Number(e.target.value)) || null)}><option value={0}>选择任务</option>{jobs.map(x => <option key={x.id} value={x.id}>#{x.id} · {x.target_languages.join(', ')} · {x.status}</option>)}</select></label>
+        <section style={{marginTop: 32}}><div className="wb-row wb-between"><h2>译制任务</h2>{job && <button className="wb-icon" aria-label="刷新译制任务" title="刷新译制任务" onClick={() => void refreshJob(job.id)}><RefreshCw size={16}/></button>}</div>
+            <label>任务记录<select value={job?.id || 0} disabled={Boolean(busy)} onChange={e => selectJob(jobs.find(x => x.id === Number(e.target.value)) || null)}><option value={0}>选择任务</option>{jobs.map(x => <option key={x.id} value={x.id}>#{x.id} · {x.target_languages.join(', ')} · {x.status}</option>)}</select></label>
             {job && <><p className="wb-item">{stages[job.current_stage] || job.current_stage} · {job.status} · {job.progress.toFixed(0)}%</p><progress aria-label="译制进度" value={job.progress} max={100}/>
                 <div className="wb-row" style={{marginTop: 12}}>{Object.entries(stages).map(([key,label]) => <span className={`wb-score ${key === job.current_stage ? 'passed' : ''}`} key={key}>{label}</span>)}</div>
                 {job.error_message && <p role="alert" className="wb-alert">{job.error_message}</p>}
