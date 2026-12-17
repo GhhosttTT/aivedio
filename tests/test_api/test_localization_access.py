@@ -46,3 +46,44 @@ def test_localization_job_access_hides_unowned_job():
         require_localization_job_access(_request("7"), SimpleNamespace(id=3), db)
 
     assert exc.value.status_code == 404
+
+
+def test_localization_media_only_resolves_within_its_project(tmp_path, monkeypatch):
+    from src.api.routes import media
+
+    monkeypatch.setattr(media.settings, "STORAGE_PATH", str(tmp_path))
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    other_project = tmp_path / "project_8" / "localization"
+    other_project.mkdir(parents=True)
+    other_file = other_project / "video.mp4"
+    other_file.touch()
+    owned_dir = tmp_path / "project_7" / "localization" / "job_1"
+    owned_dir.mkdir(parents=True)
+    for name in ("video.mp4", "subtitle.srt", "moderation_report.json"):
+        owned_file = owned_dir / name
+        owned_file.touch()
+        assert media.project_file(7, str(owned_file)) == owned_file.resolve()
+
+    escaped = owned_dir / "escape.mp4"
+    escaped.symlink_to(other_file)
+    for denied in (other_file, escaped):
+        with pytest.raises(HTTPException) as exc:
+            media.project_file(7, str(denied))
+        assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize("source", [None, SimpleNamespace(project_id=9)])
+def test_create_localization_hides_missing_and_unowned_sources(source):
+    from src.api.routes.localization import CreateLocalizationJobRequest, create_localization_job
+
+    def query(model):
+        value = source if model.__name__ == "SourceVideo" else None
+        return SimpleNamespace(filter=lambda *args: SimpleNamespace(first=lambda: value))
+
+    with pytest.raises(HTTPException) as exc:
+        create_localization_job(
+            CreateLocalizationJobRequest(source_video_id=7),
+            current_user=SimpleNamespace(id=3),
+            db_session=SimpleNamespace(query=query),
+        )
+    assert exc.value.status_code == 404

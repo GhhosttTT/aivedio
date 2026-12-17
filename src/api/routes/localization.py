@@ -120,7 +120,7 @@ def create_localization_job(
     try:
         source = db_session.query(SourceVideo).filter(SourceVideo.id == request.source_video_id).first()
         if not source:
-            raise ValueError("source video does not exist")
+            raise HTTPException(status_code=404, detail="源片不存在")
         from src.database.models import Project
         owned = db_session.query(Project).filter(Project.id == source.project_id, Project.user_id == current_user.id).first()
         if not owned:
@@ -133,6 +133,8 @@ def create_localization_job(
             db_session.commit()
             db_session.refresh(job)
         return _job_response(job)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:

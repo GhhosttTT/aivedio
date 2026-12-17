@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from src.api.auth import create_access_token, decode_access_token
 from src.api.dependencies import get_current_user
+from src.config import settings
 from src.database.models import Project
 from src.database.session import get_db_session
 from src.utils.storage import storage_manager
@@ -17,11 +18,22 @@ ALLOWED = {".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".w
 
 
 def project_file(project_id: int, path: str) -> Path:
-    root = storage_manager.get_project_path(project_id).resolve()
-    reference_root = (storage_manager.base_path / "characters" / str(project_id)).resolve()
-    candidate = Path(path).resolve()
-    if not (candidate.is_relative_to(root) or candidate.is_relative_to(reference_root)) or candidate.suffix.lower() not in ALLOWED or not candidate.is_file():
-        raise HTTPException(404, "文件不存在")
+    storage_root = storage_manager.base_path.resolve()
+    localization_root = Path(settings.STORAGE_PATH).resolve()
+    roots = (
+        storage_root / "projects" / str(project_id),
+        storage_root / "characters" / str(project_id),
+        localization_root / f"project_{project_id}" / "localization",
+    )
+    try:
+        candidate = Path(path).resolve()
+        # Resolve the file, but keep the project directories fixed so a
+        # symlink cannot move the allowed boundary into another project.
+        if (not any(candidate.is_relative_to(root) for root in roots)
+                or candidate.suffix.lower() not in ALLOWED or not candidate.is_file()):
+            raise HTTPException(404, "文件不存在")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(404, "文件不存在") from exc
     return candidate
 
 
