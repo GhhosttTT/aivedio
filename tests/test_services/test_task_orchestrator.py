@@ -775,6 +775,23 @@ class TestRetryFailedTask:
         assert old.retry_count == 0
         mock_create.assert_not_called()
 
+    def test_retry_never_returns_another_active_task_as_its_replacement(
+        self, orchestrator, sample_project, sample_scenes,
+    ):
+        sample_project.status = ProjectStatus.IN_PRODUCTION
+        old = TaskModel(project_id=sample_project.id, celery_task_id="previous-failure",
+                        status=TaskStatus.FAILED, total_steps=1)
+        orchestrator.db.add(old)
+        orchestrator.db.flush()
+        orchestrator.db.add(TaskModel(
+            project_id=sample_project.id, celery_task_id="different-active-run",
+            status=TaskStatus.RUNNING, total_steps=1,
+        ))
+        orchestrator.db.commit()
+
+        with pytest.raises(ValueError, match="不能重试旧任务"):
+            orchestrator.create_production_task(sample_project.id, retry_of_task_id=old.id)
+
     def test_retry_persists_count_before_publishing(
         self, orchestrator, sample_project, sample_scenes, monkeypatch
     ):

@@ -158,6 +158,8 @@ class TaskOrchestrator:
         logger.info(f"创建生产任务链: project_id={project_id}, scenes={len(scenes)}")
         
         if project.status == ProjectStatus.IN_PRODUCTION:
+            if retry_of_task_id is not None:
+                raise ValueError("项目正在制作，不能重试旧任务")
             active_task = self.db.query(TaskModel).filter(
                 TaskModel.project_id == project_id,
                 TaskModel.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
