@@ -31,28 +31,32 @@ export function LocalizationDashboard() {
     const jobId = job?.id;
     const jobStatus = job?.status;
     const selection = useRef(0);
+    const selectedJobId = useRef<number | null>(null);
+    const isCurrentJob = useCallback((id: number, generation: number) =>
+        selectedJobId.current === id && selection.current === generation, []);
     const requestInFlight = useRef<number | null>(null);
     const selectJob = useCallback((next: LocalizationJob | null) => {
         selection.current++;
+        selectedJobId.current = next?.id ?? null;
         setQuality(null);
         setReviewNote('');
         setJob(next);
     }, []);
     const refreshJob = useCallback(async (id: number) => {
         const generation = selection.current;
-        if (requestInFlight.current === generation) return;
+        if (!isCurrentJob(id, generation) || requestInFlight.current === generation) return;
         requestInFlight.current = generation;
         try {
             const data = await localizationApi.getJob(id);
-            if (selection.current !== generation) return;
+            if (!isCurrentJob(id, generation)) return;
             setJob(data);
             setJobs(previous => previous.map(item => item.id === id ? data : item));
         } catch (e) {
-            if (selection.current === generation) setError(errorText(e));
+            if (isCurrentJob(id, generation)) setError(errorText(e));
         } finally {
             if (requestInFlight.current === generation) requestInFlight.current = null;
         }
-    }, []);
+    }, [isCurrentJob]);
     useEffect(() => {
         let active = true;
         projectApi.listProjects({page_size: 100}).then(data => {
@@ -75,12 +79,16 @@ export function LocalizationDashboard() {
     useEffect(() => {
         let active = true;
         setQuality(null); setReviewNote('');
-        if (jobId && moderationReportPath) {
-            localizationApi.quality(jobId).then(data => { if (active) setQuality(data); })
-                .catch(() => { if (active) setQuality(null); });
+        const generation = selection.current;
+        if (jobId && moderationReportPath && isCurrentJob(jobId, generation)) {
+            localizationApi.quality(jobId).then(data => {
+                if (active && isCurrentJob(jobId, generation)) setQuality(data);
+            }).catch(() => {
+                if (active && isCurrentJob(jobId, generation)) setQuality(null);
+            });
         }
         return () => { active = false; };
-    }, [jobId, moderationReportPath]);
+    }, [jobId, moderationReportPath, isCurrentJob]);
     useEffect(() => {
         if (!jobId || !['queued','running'].includes(jobStatus || '')) return;
         const timer = window.setInterval(() => {
@@ -103,13 +111,18 @@ export function LocalizationDashboard() {
     const running = job && ['queued','running'].includes(job.status);
     const reviewQuality = async (decision: 'approved' | 'rejected') => {
         if (!job) return;
-        setBusy(decision === 'approved' ? '提交通过' : '提交退回');
         const generation = selection.current;
+        const id = job.id;
+        if (!isCurrentJob(id, generation)) return;
+        setBusy(decision === 'approved' ? '提交通过' : '提交退回');
         try {
-            await localizationApi.qualityReview(job.id, {decision, note: reviewNote});
-            const refreshed = await localizationApi.quality(job.id);
-            if (selection.current === generation) setQuality(refreshed);
-        } catch(e) { setError(errorText(e)); }
+            await localizationApi.qualityReview(id, {decision, note: reviewNote});
+            if (!isCurrentJob(id, generation)) return;
+            const refreshed = await localizationApi.quality(id);
+            if (isCurrentJob(id, generation)) setQuality(refreshed);
+        } catch(e) {
+            if (isCurrentJob(id, generation)) setError(errorText(e));
+        }
         finally { setBusy(''); }
     };
     return <main className="workbench"><h1>源片出海译制</h1>
