@@ -710,9 +710,60 @@ class TestRetryFailedTask:
         
         # 验证
         assert new_task_id == "new-task-id"
-        orchestrator.db.refresh(task)
-        assert task.retry_count == 1
+        assert mock_create.call_args.kwargs["retry_of_task_id"] == task.id
     
+    @pytest.mark.parametrize("new_status", [TaskStatus.COMPLETED, TaskStatus.FAILED])
+    @patch('src.services.task_orchestrator.TaskOrchestrator.create_production_task')
+    def test_retry_old_failure_does_not_replace_newer_task(
+        self, mock_create, new_status, orchestrator, sample_project
+    ):
+        old = TaskModel(
+            project_id=sample_project.id, status=TaskStatus.FAILED,
+            celery_task_id="older-failure", total_steps=1,
+        )
+        orchestrator.db.add(old)
+        orchestrator.db.flush()
+        orchestrator.db.add(TaskModel(
+            project_id=sample_project.id, status=new_status,
+            celery_task_id="newer-run", total_steps=1,
+        ))
+        orchestrator.db.commit()
+
+        assert orchestrator.retry_failed_task(old.celery_task_id) is None
+        assert old.retry_count == 0
+        mock_create.assert_not_called()
+
+    def test_retry_persists_count_before_publishing(
+        self, orchestrator, sample_project, sample_scenes, monkeypatch
+    ):
+        old = TaskModel(
+            project_id=sample_project.id, status=TaskStatus.FAILED,
+            celery_task_id="retry-count-source", retry_count=2, total_steps=1,
+        )
+        orchestrator.db.add(old)
+        orchestrator.db.commit()
+        old_id = old.id
+        workflow = Mock()
+        workflow.freeze.return_value.id = "retry-count-replacement"
+        monkeypatch.setattr(orchestrator, "_build_task_chain", Mock(return_value=workflow))
+        monkeypatch.setattr("src.services.task_orchestrator.save_production_video_options", Mock())
+
+        def broker_failure():
+            replacement = orchestrator.db.query(TaskModel).filter_by(
+                celery_task_id="retry-count-replacement",
+            ).one()
+            assert replacement.retry_count == 3
+            assert orchestrator.db.get(TaskModel, old_id).retry_count == 3
+            assert not orchestrator.db.new and not orchestrator.db.dirty
+            raise ConnectionError("broker offline")
+
+        workflow.apply_async.side_effect = broker_failure
+        with pytest.raises(ConnectionError, match="broker offline"):
+            orchestrator.create_production_task(
+                sample_project.id, generate_images=False, generate_videos=False,
+                generate_audios=False, generate_subtitles=False, retry_of_task_id=old_id,
+            )
+
     def test_retry_task_max_retries_exceeded(self, orchestrator, sample_project):
         """测试重试次数超过上限"""
         task = TaskModel(

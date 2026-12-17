@@ -121,6 +121,8 @@ class TaskOrchestrator:
         duration_seconds: Optional[float] = None,
         sequence_output_path: Optional[str] = None,
         resume_from_task_id: Optional[int] = None,
+        *,
+        retry_of_task_id: Optional[int] = None,
     ) -> str:
         """
         创建生产任务链
@@ -276,9 +278,26 @@ class TaskOrchestrator:
                 })
         # Persist the real task ID before a worker can consume the first step.
         self._reserve_project(project_id)
+        retry_count = 0
+        if retry_of_task_id is not None:
+            # Recheck under the same project reservation as all submissions.
+            # Another generation may have completed while this retry ran preflight.
+            retry_source = self.db.query(TaskModel).filter(
+                TaskModel.project_id == project_id, TaskModel.id == retry_of_task_id,
+            ).populate_existing().first()
+            if (
+                retry_source is None
+                or retry_source.status != TaskStatus.FAILED
+                or retry_source.retry_count >= 3
+                or self._has_newer_task(project_id, retry_of_task_id)
+            ):
+                self.db.rollback()
+                raise ValueError("原制作任务已不能重试")
+            retry_count = retry_source.retry_count + 1
+            retry_source.retry_count = retry_count
         task_model = TaskModel(
             project_id=project_id, celery_task_id=str(uuid4()),
-            status=TaskStatus.PENDING, progress=0.0,
+            status=TaskStatus.PENDING, progress=0.0, retry_count=retry_count,
             total_steps=self._calculate_total_steps(
                 len(scenes), generate_images, generate_videos,
                 generate_audios, generate_subtitles,
@@ -572,6 +591,12 @@ class TaskOrchestrator:
             self.db.commit()
             raise
         return result.id
+
+    def _has_newer_task(self, project_id: int, task_id: int) -> bool:
+        return self.db.query(TaskModel.id).filter(
+            TaskModel.project_id == project_id,
+            TaskModel.id > task_id,
+        ).first() is not None
 
     def _reserve_project(self, project_id: int) -> None:
         reserved = self.db.query(Project).filter(
@@ -940,6 +965,10 @@ class TaskOrchestrator:
             logger.warning(f"任务未失败，无法重试: {celery_task_id}, status={task_model.status}")
             return None
         
+        if self._has_newer_task(task_model.project_id, task_model.id):
+            logger.warning("已有更新的制作任务，不能重试旧任务: {}", celery_task_id)
+            return None
+
         # 检查重试次数
         if task_model.retry_count >= 3:
             logger.warning(f"任务重试次数已达上限: {celery_task_id}, retry_count={task_model.retry_count}")
@@ -966,6 +995,7 @@ class TaskOrchestrator:
             # does not accept these internal metadata fields as arguments.
             retry_options.pop("readiness_snapshot_path", None)
             retry_options.pop("readiness_task_record_id", None)
+            retry_options.pop("retry_of_task_id", None)
             if pending_options:
                 # The remote task is already paid/accepted. Re-run only the
                 # video stage so the original image/audio mtimes and request
@@ -991,19 +1021,11 @@ class TaskOrchestrator:
                 })
                 if pending_options.get("provider") == "local_omni":
                     retry_options["resume_from_task_id"] = task_model.id
-            new_task_id = self.create_production_task(
+            return self.create_production_task(
                 project_id=task_model.project_id,
+                retry_of_task_id=task_model.id,
                 **retry_options,
             )
-            
-            # 更新原任务的重试次数
-            task_model.retry_count += 1
-            replacement = self.db.query(TaskModel).filter(TaskModel.celery_task_id == new_task_id).first()
-            if replacement:
-                replacement.retry_count = task_model.retry_count
-            self.db.commit()
-            
-            return new_task_id
         except Exception as e:
             logger.error(f"重试任务失败: {celery_task_id}, error={e}")
             return None
