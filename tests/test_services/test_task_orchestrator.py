@@ -476,9 +476,9 @@ class TestCalculateTotalSteps:
 class TestGetTaskStatus:
     """测试获取任务状态"""
     
-    @patch('src.services.task_orchestrator.AsyncResult')
+    @patch('src.services.task_orchestrator.celery_app')
     def test_get_task_status_success(
-        self, mock_async_result, orchestrator, sample_project
+        self, mock_celery_app, orchestrator, sample_project
     ):
         """测试成功获取任务状态"""
         # 创建任务记录
@@ -492,16 +492,15 @@ class TestGetTaskStatus:
         orchestrator.db.add(task)
         orchestrator.db.commit()
         
-        # Mock AsyncResult
-        mock_result = Mock()
-        mock_result.state = "PROGRESS"
-        mock_result.info = {
-            "current": 42,
-            "step": "provider_processing",
-            "provider_task_id": "ark-task-42",
-            "provider_status": "running",
+        mock_celery_app.backend.get_task_meta.return_value = {
+            "status": "PROGRESS",
+            "result": {
+                "current": 42,
+                "step": "provider_processing",
+                "provider_task_id": "ark-task-42",
+                "provider_status": "running",
+            },
         }
-        mock_async_result.return_value = mock_result
         
         # 获取任务状态
         status = orchestrator.get_task_status("test-task-id")
@@ -510,6 +509,8 @@ class TestGetTaskStatus:
         assert status["task_id"] == task.id
         assert status["status"] == TaskStatus.RUNNING.value
         assert status["progress"] == 50
+        mock_celery_app.backend.get_task_meta.assert_called_once_with(task.celery_task_id)
+        assert status["provider_state"] == "PROGRESS"
         assert status["provider_progress"] == 42
         assert status["provider_stage"] == "provider_processing"
         assert status["provider_task_id"] == "ark-task-42"
@@ -520,9 +521,9 @@ class TestGetTaskStatus:
         status = orchestrator.get_task_status("non-existent-task-id")
         assert status["status"] == "unknown"
 
-    @patch('src.services.task_orchestrator.AsyncResult')
+    @patch('src.services.task_orchestrator.celery_app')
     def test_get_task_status_keeps_provider_trace_after_celery_failure(
-        self, mock_async_result, orchestrator, sample_project
+        self, mock_celery_app, orchestrator, sample_project
     ):
         task = TaskModel(
             project_id=sample_project.id,
@@ -532,15 +533,15 @@ class TestGetTaskStatus:
         )
         orchestrator.db.add(task)
         orchestrator.db.commit()
-        mock_result = Mock()
-        mock_result.state = "FAILURE"
-        mock_result.info = {
-            "step": "provider_failed",
-            "provider_task_id": "ark-failed-42",
-            "provider_status": "expired",
-            "provider_error": "task retention window exceeded",
+        mock_celery_app.backend.get_task_meta.return_value = {
+            "status": "FAILURE",
+            "result": {
+                "step": "provider_failed",
+                "provider_task_id": "ark-failed-42",
+                "provider_status": "expired",
+                "provider_error": "task retention window exceeded",
+            },
         }
-        mock_async_result.return_value = mock_result
 
         status = orchestrator.get_task_status(task.celery_task_id)
 

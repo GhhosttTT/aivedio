@@ -10,7 +10,6 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime, timezone
 from uuid import uuid4
 from celery import chain, group
-from celery.result import AsyncResult
 from sqlalchemy.orm import Session
 
 from src.config import settings
@@ -831,15 +830,17 @@ class TaskOrchestrator:
         # workbench can show a live Seedance stage without corrupting the
         # overall completed-step counter.
         try:
-            async_result = AsyncResult(celery_task_id, app=celery_app)
-            info = async_result.info
+            meta = celery_app.backend.get_task_meta(celery_task_id)
+            info = meta.get("result")
             if isinstance(info, dict):
-                if async_result.state == "PROGRESS" and isinstance(info.get("current"), (int, float)):
+                # State and detail must come from the same backend read.
+                provider_state = meta.get("status")
+                if provider_state == "PROGRESS" and isinstance(info.get("current"), (int, float)):
                     result["provider_progress"] = max(0, min(99, float(info["current"])))
                 stage = info.get("step") or info.get("stage")
                 if stage:
                     result["provider_stage"] = str(stage)
-                result["provider_state"] = async_result.state
+                result["provider_state"] = provider_state
                 if info.get("provider_task_id"):
                     result["provider_task_id"] = str(info["provider_task_id"])
                 if info.get("provider_request_submitted") is True:
