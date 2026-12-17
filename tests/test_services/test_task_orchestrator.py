@@ -683,6 +683,48 @@ class TestCancelTask:
         assert result is False
 
 
+@pytest.mark.parametrize(("status", "accepted"), [
+    (TaskStatus.RUNNING, True),
+    (TaskStatus.COMPLETED, True),
+    (TaskStatus.CANCELLED, False),
+])
+def test_dispatch_error_preserves_latest_task_state(orchestrator, sample_project, status, accepted):
+    sample_project.final_video_path = "current.mp4"
+    task = TaskModel(project_id=sample_project.id, celery_task_id="dispatch-race",
+                     status=status, total_steps=1)
+    orchestrator.db.add(task)
+    orchestrator.db.commit()
+    project_status = sample_project.status
+
+    assert orchestrator._record_dispatch_error(
+        task, "connection reset", restore_project=(ProjectStatus.COMPLETED, "old.mp4"),
+    ) is accepted
+    assert task.status == status
+    assert task.error_message is None
+    assert sample_project.status == project_status
+    assert sample_project.final_video_path == "current.mp4"
+
+
+def test_dispatch_error_restores_pending_repair(orchestrator, sample_project, sample_scenes):
+    sample_project.status = ProjectStatus.IN_PRODUCTION
+    task = TaskModel(project_id=sample_project.id, celery_task_id="pending-repair",
+                     status=TaskStatus.PENDING, total_steps=1)
+    scene = sample_scenes[0]
+    scene.video_path = None
+    orchestrator.db.add(task)
+    orchestrator.db.commit()
+
+    assert not orchestrator._record_dispatch_error(
+        task, "connection reset", restore_project=(ProjectStatus.COMPLETED, "old.mp4"),
+        restore_assets={scene.id: (scene, {"video_path": "old-scene.mp4"})},
+    )
+    assert task.status == TaskStatus.FAILED
+    assert task.error_message == "connection reset"
+    assert sample_project.status == ProjectStatus.COMPLETED
+    assert sample_project.final_video_path == "old.mp4"
+    assert scene.video_path == "old-scene.mp4"
+
+
 class TestRetryFailedTask:
     """测试重试失败任务"""
     

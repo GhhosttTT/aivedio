@@ -369,10 +369,10 @@ class TaskOrchestrator:
         try:
             task_chain.apply_async()
         except Exception as exc:
-            task_model.status = TaskStatus.FAILED
-            task_model.error_message = f"任务投递失败: {exc}"
-            project.status = ProjectStatus.FAILED
-            self.db.commit()
+            if self._record_dispatch_error(
+                task_model, f"任务投递失败: {exc}",
+            ):
+                return result.id
             raise
         return result.id
 
@@ -423,10 +423,10 @@ class TaskOrchestrator:
         try:
             task.apply_async()
         except Exception as exc:
-            task_model.status = TaskStatus.FAILED
-            task_model.error_message = f"最终合成返工投递失败: {exc}"
-            project.status, project.final_video_path = previous_status, previous_final
-            self.db.commit()
+            if self._record_dispatch_error(
+                task_model, f"最终合成返工投递失败: {exc}", restore_project=(previous_status, previous_final),
+            ):
+                return result.id
             raise
         return result.id
 
@@ -582,15 +582,50 @@ class TaskOrchestrator:
         try:
             task.apply_async()
         except Exception as exc:
-            task_model.status = TaskStatus.FAILED
-            task_model.error_message = f"返工任务投递失败: {exc}"
-            project.status, project.final_video_path = previous_status, previous_final
-            for scene, values in previous_assets.values():
-                for key, value in values.items():
-                    setattr(scene, key, value)
-            self.db.commit()
+            if self._record_dispatch_error(
+                task_model, f"返工任务投递失败: {exc}", restore_project=(previous_status, previous_final), restore_assets=previous_assets,
+            ):
+                return result.id
             raise
         return result.id
+
+    def _record_dispatch_error(
+        self, task_model: TaskModel, message: str, *,
+        restore_project: Optional[tuple[ProjectStatus, Optional[str]]] = None,
+        restore_assets: Optional[dict] = None,
+    ) -> bool:
+        """Return whether the worker accepted the run despite the dispatch error."""
+        task_id, project_id = task_model.id, task_model.project_id
+        claim = self.db.query(TaskModel).filter(
+            TaskModel.id == task_id, TaskModel.status == TaskStatus.PENDING,
+        ).update({
+            TaskModel.status: TaskStatus.FAILED,
+            TaskModel.error_message: message,
+        }, synchronize_session=False)
+        if not claim:
+            self.db.refresh(task_model)
+            accepted = task_model.status in {TaskStatus.RUNNING, TaskStatus.COMPLETED}
+            self.db.rollback()
+            if accepted:
+                logger.warning("Worker accepted task {} despite a dispatch error: {}", task_id, message)
+            return accepted
+
+        newer = self.db.query(TaskModel.id).filter(
+            TaskModel.project_id == project_id, TaskModel.id > task_id,
+        ).exists()
+        values = {Project.status: ProjectStatus.FAILED}
+        if restore_project is not None:
+            prior_status, prior_path = restore_project
+            values = {Project.status: prior_status, Project.final_video_path: prior_path}
+        updated = self.db.query(Project).filter(
+            Project.id == project_id, Project.status == ProjectStatus.IN_PRODUCTION, ~newer,
+        ).update(values, synchronize_session=False)
+        if updated and restore_assets:
+            for scene, assets in restore_assets.values():
+                for key, value in assets.items():
+                    setattr(scene, key, value)
+        self.db.commit()
+        return False
 
     def _has_newer_task(self, project_id: int, task_id: int) -> bool:
         return self.db.query(TaskModel.id).filter(
