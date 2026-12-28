@@ -101,10 +101,19 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/projects", tags=["项目管理"], dependencies=[Depends(require_project_access)])
 
 
+class TrialSubmission(BaseModel):
+    signature_version: int
+    revision: str = Field(min_length=64, max_length=64)
+    only_missing: bool = True
+
+
 @router.post("/{project_id}/scenes/{scene_number}/local-preview", status_code=202)
 def start_local_scene_preview(project_id: int, scene_number: int,
-                              db_session: Session = Depends(get_db_session)):
+                              db_session: Session = Depends(get_db_session),
+                              request: TrialSubmission | None = None):
     from src.api.auth import create_access_token
+    from src.services import preview_jobs
+    from src.services.local_previews import PREVIEW_SIGNATURE_VERSION
     from src.tasks.video_tasks import preview_scene_video_task, _preview_scene_signature
 
     scene = db_session.query(Scene).filter(Scene.project_id == project_id, Scene.scene_number == scene_number).first()
@@ -112,19 +121,28 @@ def start_local_scene_preview(project_id: int, scene_number: int,
         raise HTTPException(404, "分镜不存在")
     try:
         scene_signature = _preview_scene_signature(scene)
+        if request and (request.signature_version != PREVIEW_SIGNATURE_VERSION or request.revision != scene_signature):
+            raise HTTPException(409, "分镜、首帧或服务版本已变化，请刷新后重新选择")
+        job_id, submit = preview_jobs.reserve(project_id, scene.id, scene_signature,
+                                              only_missing=bool(request and request.only_missing))
     except (OSError, ValueError) as exc:
         raise HTTPException(409, str(exc)) from exc
-    job_id = str(uuid4())
-    token = create_access_token({"kind": "scene_preview", "project_id": project_id,
-                                 "scene_number": scene_number, "scene_id": scene.id,
-                                 "scene_signature": scene_signature, "job_id": job_id}, timedelta(hours=6))
     try:
-        preview_scene_video_task.apply_async(args=[project_id, scene.id, scene_signature],
-                                             task_id=job_id, queue="video")
+        token = create_access_token({"kind": "scene_preview", "project_id": project_id,
+                                     "scene_number": scene_number, "scene_id": scene.id,
+                                     "scene_signature": scene_signature, "job_id": job_id,
+                                     "managed": True}, timedelta(hours=6))
+        if submit:
+            preview_scene_video_task.apply_async(
+                args=[project_id, scene.id, scene_signature], kwargs={"managed": True},
+                task_id=job_id, queue="video", expires=preview_jobs.QUEUE_SECONDS,
+            )
     except Exception as exc:
+        if submit:
+            preview_jobs.finish(project_id, scene.id, job_id, "failed", queued_only=True)
         logger.error("Local scene preview submission failed: {}", exc)
         raise HTTPException(503, "预览任务提交失败，请检查任务队列") from exc
-    return {"preview_token": token, "status": "queued"}
+    return {"preview_token": token, "status": "queued", "reused": not submit}
 
 
 @router.get("/{project_id}/scenes/{scene_number}/local-preview")
@@ -148,25 +166,36 @@ def get_local_scene_preview(project_id: int, scene_number: int, preview_token: s
         current = False
     if not current:
         return {"status": "failed", "error": "分镜或关键帧已更新，本次预览已过期"}
-    result = AsyncResult(payload["job_id"], app=celery_app)
+    from src.services import preview_jobs
+    import time
+
+    job_id = payload["job_id"]
+    try:
+        completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
+        if completed:
+            return completed
+        if payload.get("managed"):
+            job = preview_jobs.read_receipt(preview_jobs.receipt(project_id, scene.id))
+            if job.get("job_id") != job_id:
+                return {"status": "failed", "error": "试拍任务已被替换，请刷新分镜记录"}
+            if job["state"] == "completed":
+                return {"status": "failed", "error": "试拍文件或检查记录已失效，请刷新核对"}
+            if job["state"] == "failed":
+                return {"status": "failed", "error": "试拍中断，请检查工作进程和生成配置后重试"}
+            if job["until"] <= time.time():
+                return {"status": "failed", "error": "试拍任务超时，请核对队列后重试"}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, "无法核对试拍任务和素材，请刷新后重试") from exc
+    result = AsyncResult(job_id, app=celery_app)
     if result.state == "SUCCESS":
-        value = result.result
-        if (not isinstance(value, dict) or value.get("scene_id") != scene.id
-                or not isinstance(value.get("video_path"), str)):
-            raise HTTPException(500, "预览结果无效")
-        path = Path(value["video_path"]).resolve()
-        preview_root = (storage_manager.get_project_path(project_id) / "previews").resolve()
-        expected = preview_root / f"scene_{scene.id}_{payload['job_id']}.mp4"
-        if path != expected or not path.is_file():
-            raise HTTPException(404, "预览文件不存在或与任务不匹配")
-        from src.services.local_previews import preview_take_status
-        state, reason = preview_take_status(path, payload["scene_signature"])
-        if state != "ready":
-            return {"status": "failed", "error": reason, "take_rejected": state in {"trimmable", "rejected"}}
-        return {"status": "completed", "video_path": str(path), "reviewed": False}
+        # The worker publishes its receipt before returning to Celery.
+        completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
+        return completed or {"status": "failed", "error": "找不到与本次任务匹配的试拍记录"}
     if result.state in {"FAILURE", "REVOKED"}:
         from src.services.local_previews import TrialVideoRejected
         error = result.result
+        if payload.get("managed"):
+            preview_jobs.finish(project_id, scene.id, job_id, "failed")
         return {"status": "failed", "error": str(error)[:500] or "预览生成失败",
                 "take_rejected": isinstance(error, TrialVideoRejected)}
     return {"status": "running" if result.state in {"STARTED", "PROGRESS"} else "queued"}
