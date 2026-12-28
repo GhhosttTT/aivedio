@@ -9,6 +9,7 @@ import PreviewEditor, {type Cut, type Take} from './PreviewEditor';
 import { TrialBoard, type SceneStatus } from './TrialBoard';
 
 interface PreviewCatalog {
+    signature_version?: number;
     device: {name: string; vram_gb: number; remaining?: number} | null;
     takes: Take[];
     scene_count: number;
@@ -86,6 +87,10 @@ export function LocalPreviews() {
     const clip = data?.clips.find(c => c.path === active) || data?.clips[0];
     const canTrim = data?.takes?.some(t=>!!t.trim_warning);
     const coverage = data?.inventory?.filter(s=>s.versions>0).length || 0;
+    // A pre-upgrade API can mark every current take as old. Don't auto-resume a saved
+    // batch against this inventory, or report that the user has no footage.
+    const stale = !!data && data.signature_version !== 2 && !coverage &&
+        data.inventory?.some(s=>s.keyframe && s.older > 0);
     return <main className="workbench local-preview">
         <Link to={`/projects/${id}`} className="wb-row wb-muted"><ArrowLeft size={16}/>返回项目</Link>
         <header className="wb-row wb-between">
@@ -97,7 +102,7 @@ export function LocalPreviews() {
             {data?.device?.remaining !== undefined && <span className="local-queue" role="status">
                 {data.device.remaining ? `本机队列 · ${data.device.remaining} 个任务未完成` : '本机队列空闲'}
             </span>}
-            {!editing && data && <button className="wb-button" disabled={!coverage && !canTrim} onClick={()=>setEditing('script')}>
+            {!editing && data && !stale && <button className="wb-button" disabled={!coverage && !canTrim} onClick={()=>setEditing('script')}>
                 {!coverage && canTrim ? '手动裁剪' : coverage < data.scene_count ? '剪辑片段' : '按剧本剪辑'}（{coverage}/{data.scene_count}）</button>}
             {!editing && data?.takes?.some(t=>!t.take.startsWith('scene/')) &&
                 <button className="wb-button" onClick={()=>setEditing('takes')}>素材剪辑</button>}
@@ -107,7 +112,10 @@ export function LocalPreviews() {
             </button>
         </header>
         {error && <p className="wb-alert" role="alert">{error}</p>}
-        <div hidden={!!editing}>{data?.inventory && <TrialBoard key={id} id={Number(id)}
+        {stale && <p className="wb-alert" role="alert">
+            已找到试拍视频，服务版本不一致，暂时无法核对分镜。请重启后端和试拍服务后刷新，无需立即重拍。
+        </p>}
+        <div hidden={!!editing}>{!stale && data?.inventory && <TrialBoard key={id} id={Number(id)}
             online={!!data.device} inventory={data.inventory} refresh={path=>{
                 if (path) setActive(path);
                 refresh(x=>x+1);

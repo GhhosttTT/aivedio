@@ -7,6 +7,10 @@ from urllib.parse import urlsplit
 import httpx
 
 
+# Bump when the set of inputs to scene_signature changes.
+PREVIEW_SIGNATURE_VERSION = 2
+
+
 def local_device(base_url: str) -> dict | None:
     """Report live device evidence only for a loopback ComfyUI server."""
     try:

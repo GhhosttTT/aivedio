@@ -15,7 +15,7 @@ from src.api.auth import create_access_token, decode_access_token
 from src.api.dependencies import get_current_user
 from src.config import settings
 from src.database.models import Project, Scene
-from src.services.local_previews import local_device, preview_catalog, scene_inventory
+from src.services.local_previews import PREVIEW_SIGNATURE_VERSION, local_device, preview_catalog, scene_inventory
 from src.database.session import get_db_session
 from src.utils.storage import storage_manager
 
@@ -52,7 +52,7 @@ def local_previews(project_id: int, user=Depends(get_current_user), db: Session 
     clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
     available, inventory = scene_inventory(root, scenes, clips, allow_trimming=True)
     attach_edits(clips)
-    return {"clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
+    return {"signature_version": PREVIEW_SIGNATURE_VERSION, "clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
             "takes": available, "inventory": inventory, "scene_count": len(scenes),
             "preview_scene_count": sum(item["versions"] > 0 for item in inventory)}
 

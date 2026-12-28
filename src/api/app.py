@@ -226,6 +226,8 @@ def register_routes(app: FastAPI):
     app.include_router(websocket_router)
     
     # 健康检查端点
+    from src.services.local_previews import PREVIEW_SIGNATURE_VERSION
+
     @app.get("/health", tags=["健康检查"])
     def health_check():
         """
@@ -238,6 +240,7 @@ def register_routes(app: FastAPI):
         """
         return {
             "status": "healthy",
+            "preview_signature_version": PREVIEW_SIGNATURE_VERSION,
             "service": "AI 短剧自动化生产平台",
             "version": "1.0.0"
         }
