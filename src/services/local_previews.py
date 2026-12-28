@@ -130,6 +130,75 @@ def scene_signature(scene) -> str:
     })
 
 
+def record_preview(path: Path, signature: str, *, rejection: str = "",
+                   trimmable: bool = False, trim_frames: tuple[int, int] | None = None):
+    """Bind the worker's outcome to these exact bytes and signature rules."""
+    from src.services.generation_review import file_hash
+    from src.utils.atomic_json import write_json_atomic
+
+    data = {"signature_version": PREVIEW_SIGNATURE_VERSION, "video_sha256": file_hash(path)}
+    if rejection:
+        data.update(rejected=rejection[:500], rejected_signature=signature)
+        if trimmable:
+            data["trim_signature"] = signature
+            if trim_frames is not None:
+                data["trim_frames"] = trim_frames
+    else:
+        data["signature"] = signature
+    write_json_atomic(path.with_suffix(".source.json"), data)
+
+
+def preview_take_status(path: Path, signature: str | None, *, take: dict | None = None) -> tuple[str, str]:
+    """Old, unversioned receipts still require an exact match with today's inputs."""
+    from src.services.generation_review import file_hash
+
+    sidecar = path.with_suffix(".source.json")
+    try:
+        if sidecar.resolve() != sidecar or sidecar.stat().st_size >= 4096:
+            return "unverified", "试拍记录不完整"
+        stored = json.loads(sidecar.read_text("utf8"))
+        if not isinstance(stored, dict):
+            return "unverified", "试拍记录无效"
+        if "signature_version" in stored:
+            if stored["signature_version"] != PREVIEW_SIGNATURE_VERSION:
+                return "incompatible", "试拍服务签名版本不一致"
+            if not stored.get("video_sha256"):
+                return "unverified", "缺少试拍文件摘要"
+        if "video_sha256" in stored and stored["video_sha256"] != file_hash(path):
+            return "unverified", "视频已替换，原检查结果失效"
+    except (ValueError, OSError, RuntimeError):
+        return "unverified", "试拍记录缺失或暂时不可读"
+    reason = str(stored.get("rejected") or "")[:100]
+    if reason:
+        recorded = stored.get("trim_signature") or stored.get("rejected_signature")
+        if recorded and recorded != signature:
+            return "outdated", "试拍所用分镜或配置已变化"
+        if signature and stored.get("trim_signature") == signature:
+            suggestion = stored.get("trim_frames")
+            if (take is not None and isinstance(suggestion, list) and len(suggestion) == 2
+                    and all(type(n) is int for n in suggestion)
+                    and 0 <= suggestion[0] <= suggestion[1] - 10 <= 740):
+                take["trim_frames"] = suggestion
+            return "trimmable", reason
+        return "rejected", reason
+    if not stored.get("signature"):
+        return "unverified", "缺少分镜签名"
+    if not signature or stored["signature"] != signature:
+        return "outdated", "分镜、首帧或生成配置已变化"
+    return "ready", ""
+
+
+def preview_state(record: dict) -> str:
+    if record["versions"]:
+        return "ready"
+    if not record["keyframe"]:
+        return "missing_frame"
+    for state in ("incompatible", "unverified", "trimmable", "rejected", "outdated"):
+        if record["counts"].get(state):
+            return state
+    return "missing"
+
+
 def scene_inventory(root, scenes, clips, *, allow_trimming=False):
     from src.services.launch_story import trial_prompt
     from src.services.preview_editor import sources
@@ -150,12 +219,13 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
         except (ValueError, OSError, RuntimeError):
             signature = None
         stats[scene.id] = {"number": scene.scene_number, "keyframe": bool(signature),
-                           "signature": signature, "versions": 0, "older": 0,
+                           "signature": signature, "versions": 0, "older": 0, "counts": {},
                            "frame": frame if signature else None,
                            "trial": not bool(scene.image_path),
                            "prompt": prompts.get(scene.scene_number) or getattr(scene, "image_prompt", "") or "",
                            "action": (scene.visual_description or "")[:120]}
     available = []
+    by_path = {clip["path"]: clip for clip in clips}
     for take in sources(root / "previews", clips):
         if take["take"].startswith("scene/"):
             path = Path(take["path"])
@@ -163,32 +233,22 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             if sid not in by_id:
                 continue
             record = stats[sid]
-            sidecar = path.with_suffix(".source.json")
-            stored = None
-            try:
-                if sidecar.resolve() == sidecar and sidecar.stat().st_size < 4096:
-                    stored = json.loads(sidecar.read_text("utf8"))
-            except (ValueError, OSError, RuntimeError):
-                pass
-            if isinstance(stored, dict) and stored.get("rejected"):
-                for clip in clips:
-                    if clip["path"] == str(path):
-                        clip["note"] = "试拍未通过 · " + str(stored["rejected"])[:100]
-                if not allow_trimming or not stored.get("trim_signature"):
-                    continue
-                take["trim_warning"] = str(stored["rejected"])[:100]
-            if not (record["signature"] and isinstance(stored, dict)
-                    and stored.get("trim_signature" if stored.get("rejected") else "signature") == record["signature"]):
-                record["older"] += 1
-                continue
-            if not take.get("trim_warning"):
+            state, reason = preview_take_status(path, record["signature"], take=take)
+            counts = record["counts"]
+            counts[state] = counts.get(state, 0) + 1
+            if state == "ready":
                 record["versions"] += 1
             else:
-                suggestion = stored.get("trim_frames")
-                if (isinstance(suggestion, list) and len(suggestion) == 2
-                        and all(type(n) is int for n in suggestion)
-                        and 0 <= suggestion[0] <= suggestion[1] - 10 <= 740):
-                    take["trim_frames"] = suggestion
+                clip = by_path[str(path)]
+                clip["take_status"] = state
+                if state in {"trimmable", "rejected"}:
+                    clip["note"] = "试拍未通过 · " + reason
+                else:
+                    record["older"] += 1
+                    clip["note"] = reason
+                if state != "trimmable" or not allow_trimming:
+                    continue
+                take["trim_warning"] = reason
             line = (by_id[sid].dialogue or "").strip()
             take["line"] = "" if line.lower() in {"无", "无对白", "没有对白", "none", "null", "-", "n/a"} else line
             speaker = getattr(by_id[sid], "character_name", None) or ""
@@ -198,7 +258,8 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             take["number"] = record["number"]
         available.append(take)
     for item in stats.values():
-        del item["signature"]
+        item["state"] = preview_state(item)
+        item["revision"] = item.pop("signature")
     return available, list(stats.values())
 
 

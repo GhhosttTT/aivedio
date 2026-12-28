@@ -176,3 +176,27 @@ def test_trial_frame_owner_and_concurrent_render_guard(monkeypatch):
     with pytest.raises(HTTPException) as error:
         media.make_trial_frame(7, 4, body, SimpleNamespace(id=1), db)
     assert error.value.status_code == 409
+
+
+def test_worker_receipts_identify_version_mismatch_and_changed_media(tmp_path):
+    from src.services.local_previews import record_preview, preview_take_status, PREVIEW_SIGNATURE_VERSION
+
+    path = tmp_path / "trial.mp4"
+    path.write_bytes(b"first")
+    record_preview(path, "scene")
+    sidecar = path.with_suffix(".source.json")
+    assert preview_take_status(path, "scene")[0] == "ready"
+    assert preview_take_status(path, "modified")[0] == "outdated"
+    path.write_bytes(b"other")
+    assert preview_take_status(path, "scene")[0] == "unverified"
+    record_preview(path, "scene", rejection="flash", trimmable=True)
+    assert preview_take_status(path, "scene") == ("trimmable", "flash")
+    assert preview_take_status(path, "modified")[0] == "outdated"
+    data = json.loads(sidecar.read_text())
+    data["signature_version"] = PREVIEW_SIGNATURE_VERSION + 1
+    sidecar.write_text(json.dumps(data))
+    assert preview_take_status(path, "scene")[0] == "incompatible"
+    sidecar.write_text('{"signature":"scene"}')
+    assert preview_take_status(path, "scene")[0] == "ready"
+    sidecar.write_text('{"signature":"scene","rejected":"bad"}')
+    assert preview_take_status(path, "scene")[0] == "rejected"

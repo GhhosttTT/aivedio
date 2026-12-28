@@ -2729,3 +2729,54 @@ def test_diagnostic_scene_reports_not_scored(setup):
     payload=response.json()
     assert any(item['code']=='diagnostic_keyframes_preview_only' for item in payload['warnings'])
     assert payload['checks']['project_generation_quality']['repair_queue_total']==0
+
+
+def test_trial_inventory_distinguishes_eight_ready_scenes_from_eight_other_states(setup, monkeypatch):
+    from src.services.local_previews import scene_signature, record_preview
+
+    client, db, _ = setup
+    monkeypatch.setattr("src.api.routes.media.local_device", lambda _: None)
+    root = storage_manager.get_project_path(1).resolve()
+    folder = root / "previews"
+    folder.mkdir()
+    original = db.query(Scene).one()
+    for n in range(1, 17):
+        scene = original if n == 1 else Scene(project_id=1, scene_number=n, visual_description=f"shot {n}")
+        db.add(scene)
+        db.flush()
+        if n == 16:
+            continue
+        frame = root / f"{n}.png"
+        frame.write_bytes(f"frame {n}".encode())
+        scene.image_path = str(frame)
+        if n == 15:
+            continue
+        path = folder / f"scene_{scene.id}_{uuid4()}.mp4"
+        path.write_bytes(f"take {n}".encode())
+        signature = scene_signature(scene)
+        if n == 1:
+            path.with_suffix(".source.json").write_text(json.dumps({"signature": signature}))
+        elif n == 9:
+            record_preview(path, "other")
+        elif n == 10:
+            record_preview(path, signature, rejection="flash", trimmable=True, trim_frames=(6, 30))
+        elif n == 11:
+            record_preview(path, signature, rejection="tearing")
+        elif n == 12:
+            path.with_suffix(".source.json").write_text(json.dumps({"signature_version": 1, "signature": signature}))
+        elif n == 13:
+            continue
+        else:
+            record_preview(path, signature)
+            if n == 14:
+                path.write_bytes(b"replacement")
+    db.commit()
+    result = client.get("/api/projects/1/local-previews")
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["preview_scene_count"] == 8 and data["scene_count"] == 16
+    assert [row["state"] for row in data["inventory"]] == ["ready"] * 8 + [
+        "outdated", "trimmable", "rejected", "incompatible", "unverified", "unverified", "missing", "missing_frame",
+    ]
+    assert len(data["takes"]) == 9
+    assert [(t["number"], t["trim_frames"]) for t in data["takes"] if t.get("trim_warning")] == [(10, [6, 30])]
