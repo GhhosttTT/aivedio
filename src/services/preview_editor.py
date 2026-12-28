@@ -105,7 +105,10 @@ def subtitle_lines(text: str, width: int = 14) -> str:
 
 
 def render(folder, takes, cut, *, expected_scenes=()):
+    from src.services.generation_review import file_hash
+
     files = {row["take"]: Path(row["path"]) for row in takes}
+    hashes = {row["take"]: row.get("video_sha256") for row in takes}
     selected = {shot.take for shot in cut.shots}
     covered = {row.get("number") for row in takes if row["take"] in selected}
     expected = set(expected_scenes)
@@ -114,10 +117,23 @@ def render(folder, takes, cut, *, expected_scenes=()):
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         work = Path(temp)
         lengths = []
+        # Check and render the very same bytes, even if the original path is replaced
+        # during a long edit. Copy each distinct take once into the private work dir.
+        snapshots = {}
         for i, shot in enumerate(cut.shots, 1):
             path = files.get(shot.take)
             if not path or path.resolve() != path or not path.is_file() or not path.is_relative_to(folder):
                 raise ValueError(f"第 {i} 镜素材已失效，请重新选择")
+            if shot.take not in snapshots:
+                import shutil
+
+                snapshot = work / f"input-{i}.mp4"
+                digest = hashes[shot.take] or file_hash(path)
+                shutil.copyfile(path, snapshot)
+                if file_hash(snapshot) != digest:
+                    raise ValueError(f"第 {i} 镜素材已变更，请刷新后重新选择")
+                snapshots[shot.take] = snapshot
+            path = snapshots[shot.take]
             raw = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                        "stream=duration,width,height", "-of", "json", str(path)], work)
             streams = json.loads(raw).get("streams", [])
@@ -138,7 +154,7 @@ def render(folder, takes, cut, *, expected_scenes=()):
             if not shot.take.startswith("scene/") or key in checked:
                 continue
             try:
-                validate_trial_video(files[shot.take], start=key[1]/25, seconds=n/25)
+                validate_trial_video(snapshots[shot.take], start=key[1]/25, seconds=n/25)
             except TrialVideoRejected as exc:
                 raise ValueError(f"第 {i} 镜：{exc}") from exc
             checked.add(key)
@@ -151,7 +167,7 @@ def render(folder, takes, cut, *, expected_scenes=()):
         chapters, offset = [], 0
         for i, (shot, n) in enumerate(zip(cut.shots, lengths)):
             args = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", str(round(shot.start*25)/25),
-                    "-t", str(n/25), "-i", str(files[shot.take])]
+                    "-t", str(n/25), "-i", str(snapshots[shot.take])]
             if lines[i]:
                 with wave.open(str(work / f"{i}.wav")) as audio:
                     duration = audio.getnframes()/audio.getframerate()

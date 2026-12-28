@@ -2578,6 +2578,10 @@ def test_reference_upload_and_signed_media_access(setup):
     mov_media = client.get("/api/projects/1/media-url", params={"path": str(mov_path)})
     assert mov_media.status_code == 200, mov_media.text
     assert client.get(mov_media.json()["url"]).content == b"mov-preview"
+    mov_path.write_bytes(b"mov-changed")
+    assert client.get(mov_media.json()["url"] + "&download=true").status_code == 409
+    refreshed = client.get("/api/projects/1/media-url", params={"path": str(mov_path)})
+    assert client.get(refreshed.json()["url"]).content == b"mov-changed"
     assert client.get("/storage/characters/1/1/reference_1.png").status_code == 404
     expired = create_access_token({"kind": "media", "project_id": 1, "path": response.json()["image_path"]}, timedelta(seconds=-1))
     assert client.get("/api/media", params={"token": expired}).status_code == 401

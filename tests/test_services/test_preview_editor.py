@@ -46,3 +46,18 @@ def test_subtitle_lines_keep_punctuation_on_the_same_line():
     assert subtitle_lines("先暂停全量。这张单我不能签。") == "先暂停全量。这张单我不能签。"
     text = "一" * 14 + "？"
     assert all(len(line) >= 7 for line in subtitle_lines(text).splitlines())
+
+
+def test_replaced_trial_is_not_rendered_or_published(tmp_path, monkeypatch):
+    from src.services.generation_review import file_hash
+    from src.services import preview_editor
+
+    path = tmp_path / "scene.mp4"
+    path.write_bytes(b"before")
+    take = {"take": "scene/scene.mp4", "video_sha256": file_hash(path), "path": str(path)}
+    path.write_bytes(b"after!")
+    monkeypatch.setattr(preview_editor, "run", lambda *_: pytest.fail("must stop before FFmpeg"))
+    with pytest.raises(ValueError, match="素材已变更"):
+        render(tmp_path, [take], Cut(title="测试", shots=[Beat(take=take["take"])]))
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == b"after!"

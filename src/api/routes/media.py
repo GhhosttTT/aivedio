@@ -5,6 +5,7 @@ import subprocess
 from threading import Lock
 from uuid import uuid4
 from pydantic import BaseModel, Field
+from src.services.generation_review import file_hash
 from src.services.preview_editor import Cut, render, RENDER, attach_edits
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -87,7 +88,8 @@ def media_url(project_id: int, path: str, user=Depends(get_current_user), db: Se
     if project is None:
         raise HTTPException(404, "项目不存在")
     candidate = project_file(project_id, path)
-    token = create_access_token({"kind": "media", "project_id": project_id, "path": str(candidate)}, timedelta(minutes=30))
+    token = create_access_token({"kind": "media", "project_id": project_id, "path": str(candidate),
+                                 "sha256": file_hash(candidate)}, timedelta(minutes=30))
     return {"url": f"/api/media?token={token}"}
 
 
@@ -108,7 +110,10 @@ def read_media(token: str, download: bool = False):
     if project_id <= 0:
         raise HTTPException(401, "媒体链接无效或已过期")
     candidate = project_file(project_id, payload["path"])
-    return FileResponse(candidate, filename=candidate.name if download else None, headers={"Cache-Control": "private, max-age=60"})
+    if payload.get("sha256") != file_hash(candidate):
+        raise HTTPException(409, "素材版本已变更，请刷新并重新获取链接")
+    return FileResponse(candidate, filename=candidate.name if download else None,
+                        headers={"Cache-Control": "private, no-cache"})
 
 
 

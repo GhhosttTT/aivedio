@@ -192,6 +192,7 @@ def preview_state(record: dict) -> str:
 def scene_inventory(root, scenes, clips, *, allow_trimming=False):
     from src.services.launch_story import trial_prompt
     from src.services.preview_editor import sources
+    from src.services.generation_review import file_hash
 
     by_id = {s.id: s for s in scenes}
     try:
@@ -223,7 +224,11 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             if sid not in by_id:
                 continue
             record = stats[sid]
-            state, reason = preview_take_status(path, record["signature"])
+            try:
+                take["video_sha256"] = file_hash(path)
+                state, reason = preview_take_status(path, record["signature"])
+            except OSError:
+                state, reason = "unverified", "试拍文件暂时不可读"
             counts = record["counts"]
             counts[state] = counts.get(state, 0) + 1
             if state == "ready":
