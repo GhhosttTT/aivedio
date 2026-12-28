@@ -24,12 +24,18 @@ def json_update_lock(path: str | Path):
         if os.name == "nt":
             import msvcrt
 
-            stream.seek(0, os.SEEK_END)
-            if stream.tell() == 0:
-                stream.write(b"\0")
-                stream.flush()
+            # Windows can lock beyond EOF. Initializing the byte before
+            # locking races another worker already holding that region.
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
         else:
             import fcntl
 
