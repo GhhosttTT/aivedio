@@ -84,6 +84,7 @@ export function LocalPreviews() {
     }, [data, error, loading, editing]);
 
     const clip = data?.clips.find(c => c.path === active) || data?.clips[0];
+    const canTrim = data?.takes?.some(t=>!!t.trim_warning);
     const coverage = data?.inventory?.filter(s=>s.versions>0).length || 0;
     return <main className="workbench local-preview">
         <Link to={`/projects/${id}`} className="wb-row wb-muted"><ArrowLeft size={16}/>返回项目</Link>
@@ -96,8 +97,8 @@ export function LocalPreviews() {
             {data?.device?.remaining !== undefined && <span className="local-queue" role="status">
                 {data.device.remaining ? `本机队列 · ${data.device.remaining} 个任务未完成` : '本机队列空闲'}
             </span>}
-            {!editing && data && <button className="wb-button" disabled={!coverage} onClick={()=>setEditing('script')}>
-                {coverage < data.scene_count ? '剪辑片段' : '按剧本剪辑'}（{coverage}/{data.scene_count}）</button>}
+            {!editing && data && <button className="wb-button" disabled={!coverage && !canTrim} onClick={()=>setEditing('script')}>
+                {!coverage && canTrim ? '手动裁剪' : coverage < data.scene_count ? '剪辑片段' : '按剧本剪辑'}（{coverage}/{data.scene_count}）</button>}
             {!editing && data?.takes?.some(t=>!t.take.startsWith('scene/')) &&
                 <button className="wb-button" onClick={()=>setEditing('takes')}>素材剪辑</button>}
             {!editing && clip?.edit && <button className="wb-button cut-save" onClick={()=>setEditing('edit')}>重新剪辑</button>}

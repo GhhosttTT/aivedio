@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { apiClient, errorText } from '../api/client';
 import { useMediaUrl } from '../components/ProjectMedia';
 
-export type Take = {take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
+export type Take = {trim_warning?: string; take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
 type Beat = {take: string; line: string; voice: string; start?: number; seconds?: number | null};
 export type Cut = {title: string; shots: Beat[]};
 
@@ -21,9 +21,10 @@ export default function PreviewEditor({id, takes, initial, close}: {
         if (initial) return initial.shots;
         const selected = new Map<string,Take>();
         for (const t of takes) {
-            if (t.take.startsWith('scene/') && !selected.has(String(t.number ?? t.title))) selected.set(String(t.number ?? t.title),t);
+            if (!t.trim_warning && t.take.startsWith('scene/') && !selected.has(String(t.number ?? t.title))) selected.set(String(t.number ?? t.title),t);
         }
         const imported = takes.filter(t => !t.take.startsWith('scene/'));
+        if (!imported.length && !selected.size && takes[0]?.trim_warning) return [blank(takes[0])];
         return (imported.length ? imported : Array.from(selected.values()).sort((a,b) =>
             (a.number || 0)-(b.number || 0) || a.title.localeCompare(b.title,'zh',{numeric:true}))).slice(0,30).map(blank);
     });
@@ -58,6 +59,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
                     <button className="wb-button" onClick={() => close()}>返回列表</button></div>
                 <input value={title} maxLength={50} aria-label="片名" placeholder="输入片名" onChange={e=>setTitle(e.target.value)}/>
                 <p className="wb-muted">点击镜号预览。导出竖屏副本，原声替换为画外配音，空白台词保持静音。</p>
+                {video?.trim_warning && <p className="wb-alert" role="alert">{video.trim_warning}</p>}
                 <div className="cut-list">
                     {shots.map((s,i)=><div className="cut-row" key={i} data-active={current===i}>
                         <button className="wb-button" aria-label={`预览第${i+1}镜`} onClick={()=>select(i)}>{String(i+1).padStart(2,'0')}</button>
@@ -67,8 +69,8 @@ export default function PreviewEditor({id, takes, initial, close}: {
                             update(i,{take:next.take,voice:s.voice===(prev?.voice||'natural') ? next.voice||'natural' : s.voice,start:0,seconds:null,line:s.line===(prev?.line||'') ? next.line||'' : s.line});
                         }}>
                             {!takes.some(t=>t.take===s.take) && <option value={s.take}>素材已失效</option>}
-                            {takes.map((t,k)=><option key={t.take} value={t.take}>{t.title}{t.speaker ? ' · '+t.speaker : ''}{t.take.startsWith('scene/') ?
-                                ' · '+(takes.slice(0,k).filter(a=>a.title===t.title).length || '最新') : ''}</option>)}
+                            {takes.map((t,k)=><option key={t.take} value={t.take}>{t.title}{t.speaker ? ' · '+t.speaker : ''}{t.trim_warning ? ' · 需裁剪' : t.take.startsWith('scene/') ?
+                                ' · '+(takes.slice(0,k).filter(a=>!a.trim_warning && a.title===t.title).length || '最新') : ''}</option>)}
                         </select>
                         <select aria-label={`第${i+1}镜声音`} value={s.voice} onChange={e=>update(i,{voice:e.target.value})}>
                             <option value="natural">自然声</option><option value="low">低声线</option><option value="silent">仅字幕</option>
@@ -80,7 +82,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
                                 setShots(shots.filter((_,j)=>j!==i));select(Math.min(i,shots.length-2));
                             }}>移除</button>
                         </div>
-                        <details className="cut-trim">
+                        <details className="cut-trim" open={takes.some(t=>t.take===s.take && t.trim_warning) || undefined}>
                             <summary>{s.start || s.seconds ? `${s.start || 0} 秒起 · ${s.seconds ? s.seconds + ' 秒' : '至结尾'}` : '裁剪'}</summary>
                             <label>起点（秒）<input aria-label={`第${i+1}镜起点`} type="number" min={0} step={0.1} max={30}
                                 value={s.start ?? ''} placeholder="0" onChange={e=>update(i,{start:e.target.value===''?undefined:Number(e.target.value)})}/></label>
@@ -93,7 +95,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
                 </div>
                 {error && <p role="alert" className="wb-alert">{error}</p>}
                 <div className="wb-row wb-between">
-                    <button className="wb-button" disabled={shots.length>=30} onClick={()=>{
+                    <button className="wb-button" disabled={!takes.length || shots.length>=30} onClick={()=>{
                         setShots([...shots,blank(takes[0])]);select(shots.length);
                     }}>添加镜头</button>
                     <button className="wb-button cut-save" disabled={!title.trim() || !shots.length} onClick={submit}>

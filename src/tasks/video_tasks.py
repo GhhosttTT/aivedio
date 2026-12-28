@@ -1152,8 +1152,9 @@ class _ComfyVideoGenerator:
         local_video_canvas = provider_name == "local_comfyui" and not independent
         if (local_video_canvas and self.local_preview and self.shot_plan and not independent
                 and not multi_shot and not active_end_image and not active_keyframes
-                and str(self.scene.dialogue or "").strip() in ("", "无")
-                and set(self.shot_plan.required_engine_capabilities or ()) <= {"identity_reference", "motion_control"}
+                and set(self.shot_plan.required_engine_capabilities or ()) <= {
+                    "identity_reference", "motion_control", "performance_control"
+                }
                 and Path(settings.COMFYUI_VIDEO_WORKFLOW_PATH).name == "comfyui_workflow_wan22_ti2v_5b.json"):
             from src.services.screen_direction import screen_preview_motion
             motion = screen_preview_motion(self.scene.visual_description or "", self.shot_plan.visible_character_count)
@@ -1163,7 +1164,7 @@ class _ComfyVideoGenerator:
                 negative_prompt = _project_video_negative_prompt(
                     self.scene, _append_terms(motion[1], pipeline.negative_directive)
                 )
-                # A held gaze has the same start and end pose. Only the isolated preview
+                # Return to the opening pose after the gesture. Only the isolated preview
                 # uses this constraint. Final shots always need their approved ending.
                 active_end_image = image_path
         if (local_video_canvas and self.local_preview and self.shot_plan and not multi_shot
@@ -1496,9 +1497,14 @@ def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signatu
         from src.utils.atomic_json import write_json_atomic
         if Path(result).resolve() != destination.resolve() or not destination.is_file():
             raise ValueError("试拍视频未写入当前项目")
-        from src.services.local_previews import validate_trial_video
+        from src.services.local_previews import TrialChromaRejected, validate_trial_video
         try:
             validate_trial_video(destination)
+        except TrialChromaRejected as exc:
+            write_json_atomic(destination.with_suffix(".source.json"), {
+                "rejected": str(exc), "trim_signature": scene_signature,
+            })
+            raise
         except ValueError as exc:
             write_json_atomic(destination.with_suffix(".source.json"), {"rejected": str(exc)})
             raise

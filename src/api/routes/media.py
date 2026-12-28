@@ -50,7 +50,7 @@ def local_previews(project_id: int, user=Depends(get_current_user), db: Session 
     scenes = db.query(Scene).filter(Scene.project_id == project_id).all()
     root = storage_manager.base_path.resolve() / "projects" / str(project_id)
     clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
-    available, inventory = scene_inventory(root, scenes, clips)
+    available, inventory = scene_inventory(root, scenes, clips, allow_trimming=True)
     attach_edits(clips)
     return {"clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
             "takes": available, "inventory": inventory, "scene_count": len(scenes),
@@ -64,7 +64,7 @@ def edit_preview(project_id: int, cut: Cut, user=Depends(get_current_user), db: 
     scenes = db.query(Scene).filter(Scene.project_id == project_id).all()
     root = storage_manager.base_path.resolve() / "projects" / str(project_id)
     clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
-    available, inventory = scene_inventory(root, scenes, clips)
+    available, inventory = scene_inventory(root, scenes, clips, allow_trimming=True)
     if not available:
         raise HTTPException(400, "请先生成分镜试拍")
     if not RENDER.acquire(blocking=False):

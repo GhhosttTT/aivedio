@@ -126,7 +126,7 @@ def scene_signature(scene) -> str:
     })
 
 
-def scene_inventory(root, scenes, clips):
+def scene_inventory(root, scenes, clips, *, allow_trimming=False):
     from src.services.launch_story import trial_prompt
     from src.services.preview_editor import sources
 
@@ -170,12 +170,15 @@ def scene_inventory(root, scenes, clips):
                 for clip in clips:
                     if clip["path"] == str(path):
                         clip["note"] = "试拍未通过 · " + str(stored["rejected"])[:100]
-                continue
+                if not allow_trimming or not stored.get("trim_signature"):
+                    continue
+                take["trim_warning"] = str(stored["rejected"])[:100]
             if not (record["signature"] and isinstance(stored, dict)
-                    and stored.get("signature") == record["signature"]):
+                    and stored.get("trim_signature" if stored.get("rejected") else "signature") == record["signature"]):
                 record["older"] += 1
                 continue
-            record["versions"] += 1
+            if not take.get("trim_warning"):
+                record["versions"] += 1
             line = (by_id[sid].dialogue or "").strip()
             take["line"] = "" if line.lower() in {"无", "无对白", "没有对白", "none", "null", "-", "n/a"} else line
             speaker = getattr(by_id[sid], "character_name", None) or ""
@@ -208,16 +211,55 @@ class TrialVideoRejected(ValueError):
     """An isolated bad take can be skipped without retrying the GPU job."""
 
 
-def validate_trial_video(path: Path):
+class TrialChromaRejected(TrialVideoRejected):
+    """Manual trims may use clean intervals after revalidation."""
+
+
+def _flash_sample(rgb):
+    """Locate repeated chroma jumps in the same tile, ignoring global cuts."""
+    import numpy as np
+
+    if len(rgb) < 3:
+        return None
+    samples = rgb[:, ::2, ::2].astype(np.float32)
+    chroma = samples - samples.mean(axis=-1, keepdims=True)
+    jumps = np.abs(np.diff(chroma, axis=0)).max(axis=-1)
+    frames, height, width = jumps.shape
+    h, w = height // 16, width // 16
+    if not h or not w:
+        return None
+    tiles = jumps[:, :h*16, :w*16].reshape(frames, h, 16, w, 16).mean(axis=(2, 4))
+    high = (tiles > 55) & (tiles > 3 * jumps.mean(axis=(1, 2), keepdims=True))
+    repeated = high[:-1] & high[1:] & (tiles[1:] > 72)
+    if frames >= 3:
+        repeated[:-1] |= high[:-2] & high[1:-1] & high[2:]
+    hits = np.flatnonzero(repeated.any(axis=(1, 2)))
+    return int(hits[0]) + 1 if hits.size else None
+
+
+def chroma_flashes(rgb) -> bool:
+    return _flash_sample(rgb) is not None
+
+
+def validate_trial_video(path: Path, *, start: float = 0, seconds: float | None = None):
     import subprocess
     import numpy as np
 
+    if not 0 <= start < 30 or (seconds is not None and not 0 < seconds <= 30 - start + 1e-6):
+        raise ValueError("试拍检查区间无效")
+    limit = seconds if seconds is not None else 30 - start
     result = subprocess.run([
-        "ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-t", "15",
-        "-vf", "fps=5,scale=160:288", "-pix_fmt", "gray", "-f", "rawvideo", "-"
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", str(start), "-t", str(limit),
+        "-i", str(path), "-map", "0:v:0", "-vf", "fps=8,scale=160:288",
+        "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
     ], capture_output=True, timeout=40, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode or not result.stdout or len(result.stdout) % (160 * 288):
+    if result.returncode or not result.stdout or len(result.stdout) % (160 * 288 * 3):
         raise TrialVideoRejected("试拍视频无法完整解码，请重新试拍")
-    frames = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 288, 160)
-    if horizontal_tearing(frames):
-        raise TrialVideoRejected("画面疑似横向撕裂，已排除出自动剪辑，请重新试拍")
+    rgb = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 288, 160, 3)
+    if seconds is not None and len(rgb) < int(seconds * 8) - 1:
+        raise TrialVideoRejected("素材提前结束，请缩短选取区间")
+    sample = _flash_sample(rgb)
+    if sample is not None:
+        raise TrialChromaRejected(f"素材约 {start + sample/8:.2f} 秒处出现连续异常色块，请调整裁剪区间或重新试拍")
+    if horizontal_tearing(rgb.mean(axis=-1, dtype=np.float32)):
+        raise TrialVideoRejected("画面疑似横向撕裂，请调整裁剪区间或重新试拍")

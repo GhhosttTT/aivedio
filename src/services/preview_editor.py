@@ -77,7 +77,12 @@ def run(args, cwd):
 
 
 def speak(lines, work):
-    from piper import PiperVoice
+    try:
+        from piper import PiperVoice
+    except ModuleNotFoundError as exc:
+        if exc.name != "piper":
+            raise
+        from piper_tts import PiperVoice
     model = PiperVoice.load(str(VOICE))
     for i, text in enumerate(lines):
         if text:
@@ -126,6 +131,17 @@ def render(folder, takes, cut, *, expected_scenes=()):
             lengths.append(clip_frames(shot, duration, i))
         if sum(lengths) > 4500:
             raise ValueError("试拍合计最多 180 秒")
+        from src.services.local_previews import TrialVideoRejected, validate_trial_video
+        checked = set()
+        for i, (shot, n) in enumerate(zip(cut.shots, lengths), 1):
+            key = (shot.take, round(shot.start * 25), n)
+            if not shot.take.startswith("scene/") or key in checked:
+                continue
+            try:
+                validate_trial_video(files[shot.take], start=key[1]/25, seconds=n/25)
+            except TrialVideoRejected as exc:
+                raise ValueError(f"第 {i} 镜：{exc}") from exc
+            checked.add(key)
         lines = [s.line if s.voice != "silent" else "" for s in cut.shots]
         if any(lines):
             if not PYTHON.exists() or not VOICE.exists():
@@ -135,7 +151,7 @@ def render(folder, takes, cut, *, expected_scenes=()):
         chapters, offset = [], 0
         for i, (shot, n) in enumerate(zip(cut.shots, lengths)):
             args = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", str(round(shot.start*25)/25),
-                    "-i", str(files[shot.take])]
+                    "-t", str(n/25), "-i", str(files[shot.take])]
             if lines[i]:
                 with wave.open(str(work / f"{i}.wav")) as audio:
                     duration = audio.getnframes()/audio.getframerate()

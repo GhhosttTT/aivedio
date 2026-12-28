@@ -128,10 +128,16 @@ def prop_direction(visual: str, count: int) -> tuple[str, str]:
 
 def screen_preview_motion(visual: str, count: int) -> tuple[str, str] | None:
     """Animate an existing screen-facing still without asking I2V to rebuild the camera angle."""
-    if not screen_direction(visual, count) or not re.search(r"盯|注视|凝视", visual):
+    if not screen_direction(visual, count) or not re.search(r"盯|注视|凝视|指向", visual):
         return None
-    if re.search(r"移动|推镜|拉镜|摇镜|运镜|抬手|起身|键入|点击|敲击|说话|开口", visual):
+    if re.search(r"移动|推镜|拉镜|摇镜|运镜|抬手|起身|键入|点击(?!事件|率|量|次数)|敲击|说话|开口", visual):
         return None
+    if "指向" in visual:
+        return (
+            "Steady over-the-shoulder shot. The seated person briefly points at one line on the "
+            "monitor then rests the hand again. Keep the display, screen contents, head and desk in place.",
+            "camera movement, scene cut, turning around, zoom, flicker, shifting colors, warped display, extra fingers",
+        )
     return (
         "Locked camera, same composition as the opening frame. The person stays seated and studies "
         "the numbers on the display, eyes scan slightly, one subtle blink. Head angle and face stay "

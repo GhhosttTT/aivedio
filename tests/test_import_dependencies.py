@@ -29,6 +29,7 @@ IMPORTS = {
     "numpy": ("numpy", "required"),
     "onnxruntime": ("onnxruntime", "required"),
     "openai": ("openai", "optional"),
+    "piper_tts": ("piper-tts", "optional"),
     "piper": ("piper-tts", "optional"),
     "prometheus_client": ("prometheus-client", "required"),
     "psutil": ("psutil", "required"),
@@ -48,7 +49,7 @@ def _normalize(name: str) -> str:
 
 
 def _requirement_name(line: str) -> str:
-    return re.split(r"[<>=!~\[;\s]", line.strip(), 1)[0]
+    return re.split(r"[<>=!~\[;\s]", line.strip(), maxsplit=1)[0]
 
 
 def _requirements() -> set[str]:
