@@ -1494,21 +1494,16 @@ def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signatu
         current = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).first()
         if not current or _preview_scene_signature(current) != scene_signature:
             raise ValueError("分镜或关键帧已更新，本次预览已过期")
-        from src.utils.atomic_json import write_json_atomic
         if Path(result).resolve() != destination.resolve() or not destination.is_file():
             raise ValueError("试拍视频未写入当前项目")
-        from src.services.local_previews import TrialChromaRejected, validate_trial_video
+        from src.services.local_previews import TrialChromaRejected, record_preview, validate_trial_video
         try:
             validate_trial_video(destination)
-        except TrialChromaRejected as exc:
-            write_json_atomic(destination.with_suffix(".source.json"), {
-                "rejected": str(exc), "trim_signature": scene_signature,
-            })
-            raise
         except ValueError as exc:
-            write_json_atomic(destination.with_suffix(".source.json"), {"rejected": str(exc)})
+            record_preview(destination, scene_signature, rejection=str(exc),
+                           trimmable=isinstance(exc, TrialChromaRejected))
             raise
-        write_json_atomic(destination.with_suffix(".source.json"), {"signature": scene_signature})
+        record_preview(destination, scene_signature)
         return {"video_path": result, "scene_id": scene_id, "reviewed": False}
     finally:
         db.close()

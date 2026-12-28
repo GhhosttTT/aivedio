@@ -156,8 +156,13 @@ def get_local_scene_preview(project_id: int, scene_number: int, preview_token: s
             raise HTTPException(500, "预览结果无效")
         path = Path(value["video_path"]).resolve()
         preview_root = (storage_manager.get_project_path(project_id) / "previews").resolve()
-        if not path.is_relative_to(preview_root) or not path.is_file():
-            raise HTTPException(404, "预览文件不存在")
+        expected = preview_root / f"scene_{scene.id}_{payload['job_id']}.mp4"
+        if path != expected or not path.is_file():
+            raise HTTPException(404, "预览文件不存在或与任务不匹配")
+        from src.services.local_previews import preview_take_status
+        state, reason = preview_take_status(path, payload["scene_signature"])
+        if state != "ready":
+            return {"status": "failed", "error": reason, "take_rejected": state in {"trimmable", "rejected"}}
         return {"status": "completed", "video_path": str(path), "reviewed": False}
     if result.state in {"FAILURE", "REVOKED"}:
         from src.services.local_previews import TrialVideoRejected
