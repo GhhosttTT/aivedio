@@ -12,6 +12,11 @@ class Settings(BaseSettings):
 
     model_config = ConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    def __repr_args__(self):
+        # Exception messages (including pytest attribute errors) may print the settings object.
+        return ((name, value) for name, value in super().__repr_args__()
+                if name and not name.endswith(("_KEY", "_TOKEN", "_PASSWORD", "_URL", "_ENDPOINT")))
+
     # Runtime profile controls production-only safety checks at application startup.
     ENVIRONMENT: str = "development"
 
@@ -28,9 +33,21 @@ class Settings(BaseSettings):
 
     # LLM 配置
     LLM_MODEL_PATH: str = "./models/qwen2.5-14b-instruct-q4_k_m.gguf"
+    LLM_USE_API: bool = False
     LLM_N_GPU_LAYERS: int = 20
     LLM_N_CTX: int = 4096
     LLM_N_THREADS: int = 8
+
+    # Optional offline face evidence for single-character reaction shots.
+    FACE_IDENTITY_AUDIT_ENABLED: bool = False
+    FACE_IDENTITY_RUNTIME: str = ""
+    FACE_IDENTITY_MODEL_ROOT: str = ""
+    FACE_IDENTITY_SAMPLE_COUNT: int = 12
+    FACE_IDENTITY_MIN_SIMILARITY: float = 0.58
+    FACE_IDENTITY_MIN_DETECTION_RATIO: float = 0.75
+    FACE_IDENTITY_SAFE_MARGIN: float = 0.04
+    FACE_IDENTITY_MIN_SAFE_FRAME_RATIO: float = 0.75
+    FACE_IDENTITY_TIMEOUT_SECONDS: int = 300
 
     # ComfyUI 配置
     COMFYUI_BASE_URL: str = "http://127.0.0.1:8188"
@@ -55,6 +72,8 @@ class Settings(BaseSettings):
     # is supplied.
     COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH: str = "./configs/comfyui_workflow_sdxl_regional_two_character.json"
     COMFYUI_VIDEO_WORKFLOW_PATH: str = ""
+    COMFYUI_WAN_VIDEO_WORKFLOW_PATH: str = ""
+    COMFYUI_LTX_VIDEO_WORKFLOW_PATH: str = ""
     # Optional sidecar that maps logical controls to concrete node inputs in a
     # standard ComfyUI API workflow. When empty, <workflow>.bindings.json is used.
     COMFYUI_VIDEO_BINDINGS_PATH: str = ""
@@ -67,10 +86,23 @@ class Settings(BaseSettings):
     COMFYUI_VIDEO_OUTPUT_NODE: str = ""
     COMFYUI_PRODUCTION_PROFILE_PATH: str = "./configs/production_workflow_profile.json"
     COMFYUI_TIMEOUT: int = 900
+    # After a prompt is accepted, allow a short local restart window but do
+    # not keep Celery/UI jobs spinning for the full generation timeout when
+    # ComfyUI has crashed or been killed by VRAM pressure.
+    COMFYUI_UNAVAILABLE_GRACE_SECONDS: int = 30
+    COMFYUI_UNAVAILABLE_MAX_FAILURES: int = 5
     GENERATION_WIDTH: int = 768
     GENERATION_HEIGHT: int = 1344
     GENERATION_STEPS: int = 40
     GENERATION_CFG: float = 6.0
+    # Video diffusion has a different quality/speed envelope than SDXL image
+    # sampling. Do not reuse the image sampler's 40 steps on a 12GB GPU.
+    GENERATION_VIDEO_STEPS: int = 8
+    GENERATION_VIDEO_CFG: float = 5.0
+    # Native local video canvas. It is upscaled to the delivery canvas during
+    # post-processing, which keeps Wan/LTX usable on a 12GB card.
+    GENERATION_VIDEO_WIDTH: int = 320
+    GENERATION_VIDEO_HEIGHT: int = 576
     GENERATION_STEP_VARIATION: int = 0  # 新增：Steps变化量，0表示固定
     GENERATION_CFG_VARIATION: float = 0.0  # 新增：CFG变化量，0表示固定
     GENERATION_IMAGE_CANDIDATES: int = 5
@@ -177,6 +209,7 @@ class Settings(BaseSettings):
     GENERATION_VIDEO_AESTHETIC_FEATURE_MIN_SCORE: float = 4.0
     GENERATION_REQUIRE_VIDEO_REVIEW: bool = True
     GENERATION_VIDEO_TARGET_SECONDS: float = 3.6
+    GENERATION_VIDEO_PREVIEW_SECONDS: float = 3.6
     GENERATION_VIDEO_MAX_SECONDS: float = 6.0
     GENERATION_VIDEO_MODEL_FPS: int = 8
     GENERATION_VIDEO_MAX_FRAMES: int = 40
@@ -309,6 +342,7 @@ class Settings(BaseSettings):
     # final short-drama shots. Set this to an approved local model profile
     # only when the workflow actually loads that model.
     LOCAL_VIDEO_MODEL_PROFILE: str = "auto"
+    LOCAL_VIDEO_MODEL: str = "auto"
     # Hard routing budget for the ComfyUI worker. Engines that declare a
     # higher minimum in the registry are excluded before a GPU job starts.
     LOCAL_VIDEO_VRAM_BUDGET_GB: float = 12.0

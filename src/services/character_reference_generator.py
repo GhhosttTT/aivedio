@@ -157,7 +157,7 @@ class CharacterReferenceGenerator:
         # 生成三个角度的提示词
         prompts = {
             "front_closeup": {
-                "prompt": f"{base_quality}, ({appearance}:1.2), ({face}:1.3), {face_details}, ({hair}:1.1), ({skin}:1.1), close-up portrait, facing camera directly, {character_data.get('expression_default', 'gentle smile')}, {camera_specs}, {lighting}, highly detailed, elegant, graceful",
+                "prompt": f"{base_quality}, ({appearance}:1.2), ({face}:1.3), {face_details}, ({hair}:1.25), ({outfit}:1.25), ({skin}:1.1), close-up portrait with shoulders and upper chest visible, facing camera directly, {character_data.get('expression_default', 'gentle smile')}, {camera_specs}, {lighting}, highly detailed, exact hairstyle and exact wardrobe, elegant, graceful",
                 "negative": negative_prompt,
                 "description": "正面特写（用于面部识别）- 电影级精致人像"
             },

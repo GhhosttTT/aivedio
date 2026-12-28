@@ -91,6 +91,26 @@ LOCAL_VIDEO_MODEL_PROFILES = {
         "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY["svd_legacy"]),
         "reason": "SVD is retained for draft motion checks only; it is not approved for final short-drama video.",
     },
+    "ltxv_2b_preview": {
+        "label": "LTXV 2B 0.9.8 (本地预览)",
+        "production_ready": False,
+        "minimum_model_fps": 25,
+        "official_min_vram_gb": 12,
+        "quality_tier": "draft_prompt_conditioned",
+        "supports_temporal_keyframes": False,
+        "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY["ltxv_2b_preview"]),
+        "reason": "LTXV 2B 当前可在 12GB 显存运行并理解运动提示词，但不具备短剧生产所需的身份锁定、多关键帧和表演控制能力；输入图只作为构图起点，不作为身份保证。",
+    },
+    "wan_2_1_i2v_preview": {
+        "label": "Wan 2.1 Fun 1.3B (本地预览)",
+        "production_ready": False,
+        "minimum_model_fps": 16,
+        "official_min_vram_gb": 12,
+        "quality_tier": "local_candidate",
+        "supports_temporal_keyframes": False,
+        "native_capabilities": list(LOCAL_VIDEO_MODEL_CAPABILITY_POLICY["wan_2_1_i2v_preview"]),
+        "reason": "本机已有 Wan 2.1 Fun 1.3B，可在 12GB 显存以 FP8/低分辨率串行运行；当前缺少表演驱动、音频口型和多关键帧锁定，因此只批准为本地候选预览。",
+    },
     "wan_2_2_ti2v_5b": {
         "label": "Wan 2.2 TI2V-5B",
         "production_ready": True,
@@ -212,6 +232,23 @@ LOCAL_VIDEO_MODEL_PROFILES = {
 }
 
 
+def _configured_local_video_workflow_path(workflow_path: str | None = None) -> str:
+    """Resolve the same model-specific workflow used by ComfyUIService."""
+    if workflow_path:
+        return str(workflow_path)
+    model = str(getattr(settings, "LOCAL_VIDEO_MODEL", "auto") or "auto").strip().lower()
+    if model in {"ltx", "wan", "svd"}:
+        setting_name = {
+            "ltx": "COMFYUI_LTX_VIDEO_WORKFLOW_PATH",
+            "wan": "COMFYUI_WAN_VIDEO_WORKFLOW_PATH",
+            "svd": "COMFYUI_VIDEO_WORKFLOW_PATH",
+        }[model]
+        selected = str(getattr(settings, setting_name, "") or "").strip()
+        if selected:
+            return selected
+    return str(getattr(settings, "COMFYUI_VIDEO_WORKFLOW_PATH", "") or "").strip()
+
+
 def inspect_local_video_model(
     workflow_path: str | None = None,
     configured_profile_override: str | None = None,
@@ -222,7 +259,7 @@ def inspect_local_video_model(
         if configured_profile_override is not None
         else getattr(settings, "LOCAL_VIDEO_MODEL_PROFILE", "auto") or "auto"
     ).strip().lower()
-    path_value = workflow_path or settings.COMFYUI_VIDEO_WORKFLOW_PATH
+    path_value = _configured_local_video_workflow_path(workflow_path)
     path = Path(path_value) if path_value else None
     if path and not path.is_absolute():
         path = Path.cwd() / path
@@ -246,6 +283,7 @@ def inspect_local_video_model(
     raw = json.dumps(workflow, ensure_ascii=False).lower()
     detected = "unknown"
     wan_marker = "wan2.2" in raw or "wan_2_2" in raw or "wan2_2" in raw
+    wan21_marker = "wan2.1" in raw or "wan_2_1" in raw or "wan21" in raw
     if ltx_union.has_graph(workflow):
         try:
             active = ltx_union.inspect_graph(workflow, settings.COMFYUI_VIDEO_OUTPUT_NODE.strip())
@@ -261,8 +299,12 @@ def inspect_local_video_model(
         detected = "hunyuanvideo_avatar"
     elif any(marker in raw for marker in ("hunyuan-custom", "hunyuan_custom", "hunyuancustom")):
         detected = "hunyuan_custom"
+    elif any(marker in raw for marker in ("ltxv-2b", "ltxv_2b", "ltxv-2")):
+        detected = "ltxv_2b_preview"
     elif any(marker in raw for marker in ("ltx-2", "ltx_2", "ltx2", "ltxvideo2")):
         detected = "ltx_2_keyframes"
+    elif wan21_marker:
+        detected = "wan_2_1_i2v_preview"
     elif (
         any(marker in raw for marker in ("hunyuanvideo-1.5", "hunyuanvideo_1_5", "hunyuanvideo1.5"))
         and any(marker in raw for marker in ("keyframe", "key_frame", "conditioning_indices"))
@@ -286,6 +328,8 @@ def inspect_local_video_model(
         "wan_2_2_ti2v_5b": "wan_2_2_ti2v_5b",
         "wan2.2-ti2v-5b": "wan_2_2_ti2v_5b",
         "wan2.2-i2v-14b": "wan_2_2_i2v_14b",
+        "wan2.1": "wan_2_1_i2v_preview",
+        "wan2_1": "wan_2_1_i2v_preview",
         "hunyuanvideo": "hunyuanvideo_i2v",
         "hunyuanvideo-i2v": "hunyuanvideo_i2v",
         "hunyuanvideo-1.5-keyframes": "hunyuanvideo_1_5_keyframes",
@@ -569,7 +613,7 @@ def preflight_video_workflow(
     workflow_path: str | None = None,
     bindings_path: str | None = None,
 ) -> dict:
-    path = workflow_path or settings.COMFYUI_VIDEO_WORKFLOW_PATH
+    path = _configured_local_video_workflow_path(workflow_path)
     report = {"status": "blocked", "workflow_path": path, "checks": {}, "action_items": []}
     checks = report["checks"]
     if not path:
@@ -1248,7 +1292,8 @@ def preflight_production_video_engine(
             "status": "not_applicable",
             "reason": "The selected video provider is not the local ComfyUI path.",
         }
-    report["local_model"] = local_model_report
+    report["local_model"] = {**local_model_report, "width": settings.GENERATION_VIDEO_WIDTH,
+                             "height": settings.GENERATION_VIDEO_HEIGHT}
     motion_library_report = preflight_motion_reference_library()
     report["motion_reference_library"] = motion_library_report
     end_frame_report = preflight_end_frame_workflow(provider_report.get("provider"))

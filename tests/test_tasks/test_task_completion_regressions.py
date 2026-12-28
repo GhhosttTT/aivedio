@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
 
 from src.database.models import Base, Project, ProjectStatus, Task, TaskStatus, User
-from src.services.comfyui_service import ComfyUIWaitTimeout
+from src.services.comfyui_service import ComfyUIRecoverableWaitTimeout, ComfyUIWaitTimeout
 from src.services.generation_review import ReviewError
 from src.services.generation_provider import GenerationProviderError
 from src.api.websocket import TASK_EVENT_CHANNEL, publish_project_event
@@ -243,6 +243,11 @@ def test_nonretryable_generation_failures_do_not_resubmit_gpu_work(error):
     with pytest.raises(type(error)):
         task.run()
     task.retry.assert_not_called()
+
+
+def test_recoverable_comfy_timeout_is_not_classified_as_unknown_submission():
+    assert ComfyUIRecoverableWaitTimeout not in BaseTask.dont_autoretry_for
+    assert not issubclass(ComfyUIRecoverableWaitTimeout, ComfyUIWaitTimeout)
 
 
 def test_concurrent_success_callbacks_count_every_completed_step(tmp_path, monkeypatch):

@@ -80,6 +80,17 @@ def temp_storage():
 class TestProjectManager:
     """项目管理服务测试类"""
     
+    def test_create_skips_old_storage_after_sqlite_restore(self, project_manager, test_user, temp_storage):
+        from pathlib import Path
+        root = Path(temp_storage)
+        for stale in ("projects/1", "characters/2", "project_3"):
+            (root / stale).mkdir(parents=True)
+            (root / stale / "previous.json").write_text("{}")
+        new = project_manager.create_project(name="新项目", user_id=test_user.id)
+        assert new.id == 4
+        assert project_manager.get_project(4).name == "新项目"
+        assert len(list(root.rglob("previous.json"))) == 3
+
     def test_create_project_success(self, project_manager, test_user, temp_storage):
         """测试创建项目（成功）"""
         project = project_manager.create_project(
@@ -134,6 +145,12 @@ class TestProjectManager:
         
         assert project is None
     
+    def test_rename_reuses_creation_rules(self, project_manager, test_user, temp_storage):
+        project = project_manager.create_project(name="雨夜-车站", user_id=test_user.id)
+        with pytest.raises(ValueError, match="项目名称只能包含"):
+            project_manager.update_project(project.id, name="雨夜 · 车站")
+        assert project_manager.get_project(project.id).name == "雨夜-车站"
+
     def test_update_project_success(self, project_manager, test_user, temp_storage):
         """测试更新项目（成功）"""
         # 先创建项目

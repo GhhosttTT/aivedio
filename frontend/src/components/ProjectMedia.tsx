@@ -24,3 +24,12 @@ export function ProjectVideo({projectId, path, label}: {projectId: number; path:
     if (!url) return <span role="status">{label}加载中</span>;
     return <video className="wb-video" controls preload="metadata" src={url} aria-label={label}/>;
 }
+
+export function ProjectAudio({projectId, path, label}: {projectId: number; path: string; label: string}) {
+    const {url, error} = useMediaUrl(projectId, path);
+    const [failedUrl, setFailedUrl] = useState('');
+    if (error) return <span role="alert">{label}加载失败：{error}</span>;
+    if (!url) return <span role="status">{label}加载中</span>;
+    if (failedUrl === url) return <span role="alert">{label}无法播放，请刷新页面后重试。</span>;
+    return <audio controls preload="none" src={url} aria-label={label} onError={() => setFailedUrl(url)}/>;
+}

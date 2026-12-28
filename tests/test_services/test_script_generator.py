@@ -526,6 +526,128 @@ class TestScriptGenerator:
         assert len(result["scenes"]) == 1
         assert result["scenes"][0]["dialogue"] == "对话1"
 
+    def test_parse_script_normalizes_string_continuity_states(self, script_generator):
+        script_text = """
+【剧本】
+测试
+
+【角色】
+- 角色A：描述A
+
+【分镜】
+分镜1：
+- 场景描述：角色A查看屏幕
+- 出现角色：[角色A]
+- 镜头规格：{"shot_role":"action","purpose":"查看证据","emotion":"紧张","continuity_assets":[{"asset_id":"screen_main","kind":"prop","start_state":"显示异常曲线","end_state":"显示暂停按钮","inherits_previous":false,"transition_note":"画面切换"}]}
+"""
+
+        result = script_generator.parse_script(script_text)
+
+        asset = result["scenes"][0]["shot_spec"]["continuity_assets"][0]
+        assert asset["start_state"] == {"description": "显示异常曲线"}
+        assert asset["end_state"] == {"description": "显示暂停按钮"}
+
+
+    def test_split_scene_rebuilds_only_affected_media_rows(
+        self,
+        db_session,
+        test_user,
+        sample_project,
+        mock_llm_service,
+    ):
+        script = {
+            "characters": [{"name": "林微", "description": "内向、细致"}],
+            "scenes": [
+                {
+                    "scene_number": 1,
+                    "description": "林微坐在桌边等待",
+                    "characters": ["林微"],
+                    "dialogue": "我应该没有走错。",
+                    "speaker": "林微",
+                    "precondition": "她提前到达咖啡馆",
+                    "trigger": "她看到服务员端来咖啡",
+                    "obstacle": "她误以为对方是相亲对象",
+                    "single_action": "她抬头确认来人",
+                    "result_state": "她准备开口询问",
+                },
+                {
+                    "scene_number": 2,
+                    "description": "林微站起然后伸手碰倒咖啡，陈默查看洒出的咖啡",
+                    "characters": ["林微", "陈默"],
+                    "dialogue": "对不起！",
+                    "speaker": "林微",
+                    "precondition": "咖啡杯放在吧台边缘",
+                    "trigger": "陈默转身离开",
+                    "obstacle": "林微急着解释而动作过快",
+                    "single_action": "她伸手时碰倒咖啡",
+                    "result_state": "咖啡洒在吧台上",
+                },
+                {
+                    "scene_number": 3,
+                    "description": "陈默拿出纸条",
+                    "characters": ["陈默"],
+                    "dialogue": None,
+                    "speaker": None,
+                },
+            ],
+        }
+        sample_project.script = json.dumps(script, ensure_ascii=False)
+        sample_project.final_video_path = "old/final.mp4"
+        db_session.add_all([
+            Scene(
+                project_id=sample_project.id,
+                scene_number=1,
+                visual_description="林微坐在桌边等待",
+                image_path="media/scene-1.png",
+                video_path="media/scene-1.mp4",
+                audio_path="media/scene-1.wav",
+                subtitle_path="media/scene-1.srt",
+            ),
+            Scene(
+                project_id=sample_project.id,
+                scene_number=2,
+                visual_description="旧的复杂分镜",
+                image_path="media/scene-2.png",
+                video_path="media/scene-2.mp4",
+                audio_path="media/scene-2.wav",
+                subtitle_path="media/scene-2.srt",
+            ),
+            Scene(
+                project_id=sample_project.id,
+                scene_number=3,
+                visual_description="旧的后续分镜",
+                image_path="media/scene-3.png",
+                video_path="media/scene-3.mp4",
+                audio_path="media/scene-3.wav",
+                subtitle_path="media/scene-3.srt",
+            ),
+        ])
+        db_session.commit()
+
+        result = ScriptGenerator(db_session, llm_service=mock_llm_service).split_scene(
+            sample_project.id,
+            2,
+        )
+
+        scenes = db_session.query(Scene).filter(
+            Scene.project_id == sample_project.id,
+        ).order_by(Scene.scene_number).all()
+        # Dialogue coverage is intentionally split into establishing, speaker,
+        # reaction, and action beats so the production shot contract stays
+        # atomic. The refined splitter therefore creates five rows here.
+        assert len(scenes) == result["report"]["new_scene_count"] == 5
+        assert [scene.scene_number for scene in scenes] == [1, 2, 3, 4, 5]
+        assert scenes[0].image_path == "media/scene-1.png"
+        assert all(scene.image_path is None for scene in scenes[1:])
+        assert all(scene.video_path is None for scene in scenes[1:])
+        assert all(scene.audio_path is None for scene in scenes[1:])
+        assert all(scene.subtitle_path is None for scene in scenes[1:])
+        assert scenes[1].dialogue == "对不起！"
+        assert all(scene.dialogue is None for scene in scenes[2:])
+        assert json.loads(sample_project.script)["script_contract"]["auto_split_applied"] is True
+        assert sample_project.final_video_path is None
+        assert sample_project.status == ProjectStatus.SCRIPT_GENERATED
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

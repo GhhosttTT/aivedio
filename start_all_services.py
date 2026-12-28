@@ -11,6 +11,7 @@ AI 短剧系统服务启动脚本（独立窗口模式）
 
 import os
 import sys
+from start_services import comfy_command
 import subprocess
 import time
 from pathlib import Path
@@ -57,7 +58,7 @@ def start_service_in_window(name, cmd, cwd=None, delay=3, load_env=False):
     try:
         if sys.platform == 'win32':
             # Windows: 使用 START 命令在新窗口启动
-            cmd_str = ' '.join(cmd)
+            cmd_str = subprocess.list2cmdline(cmd)
             
             # 如果需要加载 .env 文件，使用 Python 脚本加载
             if load_env and cwd:
@@ -143,7 +144,7 @@ def main():
     print_info("2. 启动 ComfyUI...")
     start_service_in_window(
         name='ComfyUI',
-        cmd=[sys.executable, 'main.py', '--listen', '0.0.0.0', '--port', '8188'],
+        cmd=comfy_command(project_root),
         cwd=str(project_root / 'ComfyUI'),
         delay=15  # 增加等待时间，确保完全启动
     )
@@ -164,7 +165,7 @@ def main():
     print_info("4. 启动 Celery Worker...")
     start_service_in_window(
         name='Celery Worker',
-        cmd=['celery', '-A', 'src.tasks.celery_app', 'worker', '--pool=solo', '--loglevel=info'],
+        cmd=[sys.executable, '-m', 'celery', '-A', 'src.tasks.celery_app:celery_app', 'worker', '--pool=solo', '--concurrency=1', '--loglevel=info'],
         cwd=str(project_root),
         delay=3,
         load_env=True  # 加载 .env 文件

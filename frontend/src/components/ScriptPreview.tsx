@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Edit2, RefreshCw, Save, X } from 'lucide-react';
+import { useAuthStore } from '../store/authStore';
+import { watchPreview, type Preview } from '../api/scenePreview';
+import { Edit2, Play, RefreshCw, Save, X } from 'lucide-react';
 import { errorText, projectApi } from '../api/client';
 import type { Project, Scene } from '../types';
 import type { ShotSpecification } from '../types/shotSpecification';
-import { ProjectImage, ProjectVideo } from './ProjectMedia';
+import { ProjectAudio, ProjectImage, ProjectVideo } from './ProjectMedia';
 import { ShotSpecificationEditor, ShotSpecificationSummary } from './ShotSpecificationEditor';
 import { prepareShotSpecification } from '../utils/shotSpecification';
 
@@ -12,6 +14,32 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
     const previousSpec = useRef<ShotSpecification | null>(null);
     const [busy, setBusy] = useState<number | null>(null);
     const [error, setError] = useState('');
+    const [previews, setPreviews] = useState<Record<number, Preview>>({});
+    useEffect(() => {
+        const hash = window.location.hash.slice(1);
+        if (/^scene-\d+$/.test(hash)) document.getElementById(hash)?.scrollIntoView({block:'center'});
+    }, [project.id, project.scenes?.length]);
+    const session = useRef(new AbortController());
+    const userId = useAuthStore(state => state.user?.id);
+    const previewKey = (scene: Scene) => `preview:${userId}:${project.id}:${scene.id}`;
+    const observe = (scene: Scene, token: string, signal: AbortSignal) =>
+        watchPreview(Number(project.id), scene.scene_number, token, signal, result => {
+            if (result.status === 'failed') sessionStorage.removeItem(previewKey(scene));
+            setPreviews(current => ({...current, [scene.id]: result}));
+        });
+    useEffect(() => {
+        const controller = new AbortController();
+        session.current = controller;
+        setPreviews({});
+        for (const scene of project.scenes || []) {
+            const token = sessionStorage.getItem(previewKey(scene));
+            if (token && scene.image_path) {
+                setPreviews(current => ({...current, [scene.id]: {status: 'checking'}}));
+                void observe(scene, token, controller.signal);
+            }
+        }
+        return () => controller.abort();
+    }, [project.id, userId, project.updated_at, project.scenes]);
     const [reports, setReports] = useState<Record<string, any>>({});
     const [reviewLoading, setReviewLoading] = useState(false);
     useEffect(() => {
@@ -84,6 +112,17 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
         } catch(e) { setError(errorText(e)); }
         finally { setBusy(null); }
     };
+    const preview = async (scene: Scene) => {
+        const {signal} = session.current;
+        setPreviews(current => ({...current, [scene.id]: {status: 'queued'}}));
+        try {
+            const {preview_token} = await projectApi.startScenePreview(Number(project.id), scene.scene_number);
+            sessionStorage.setItem(previewKey(scene), preview_token);
+            if (!signal.aborted) await observe(scene, preview_token, signal);
+        } catch (e) {
+            if (!signal.aborted) setPreviews(current => ({...current, [scene.id]: {status: 'failed', error: errorText(e)}}));
+        }
+    };
     return <section style={{marginTop: 24}} aria-label="分镜列表">
         {error && <p className="wb-alert" role="alert">{error}</p>}
         {!project.scenes?.length && <p className="wb-muted">暂无分镜</p>}
@@ -131,10 +170,23 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
                     setEditing({...scene});
                 }}><Edit2 size={17}/></button>}
                 <button className="wb-icon" aria-label={`重新生成分镜 ${scene.scene_number}`} title="重新生成分镜" disabled={locked || busy !== null} onClick={() => save(scene, true)}><RefreshCw size={17} className={busy === scene.scene_number ? 'animate-spin' : ''}/></button>
+                <button className="wb-icon" aria-label={`生成分镜 ${scene.scene_number} 本地预览`} title="生成本地预览" disabled={locked || !scene.image_path || ['queued', 'running', 'checking', 'reconnecting'].includes(previews[scene.id]?.status)} onClick={() => preview(scene)}><Play size={17}/></button>
             </div></div>
             <div>
                 {scene.image_path ? <ProjectImage projectId={Number(project.id)} path={scene.image_path} alt={`分镜 ${scene.scene_number} 关键帧`}/> : <span className="wb-muted">尚无关键帧</span>}
                 {scene.video_path && <ProjectVideo projectId={Number(project.id)} path={scene.video_path} label={`分镜 ${scene.scene_number} 视频`}/>}
+                {scene.audio_path && <div className="wb-muted">
+                    <span>独立对白试听（不代表成片混音）</span>
+                    <ProjectAudio key={`${project.id}:${scene.audio_path}`} projectId={Number(project.id)} path={scene.audio_path} label={`分镜 ${scene.scene_number} 对白音频`}/>
+                </div>}
+                {previews[scene.id] && <div className="wb-muted" role="status">
+                    {previews[scene.id].status === 'checking' && '正在恢复预览'}
+                    {previews[scene.id].status === 'reconnecting' && '正在重新连接，不用重复提交'}
+                    {previews[scene.id].status === 'queued' && '本地预览排队中'}
+                    {previews[scene.id].status === 'running' && '本地预览生成中'}
+                    {previews[scene.id].status === 'failed' && `预览失败：${previews[scene.id].error || '未知错误'}`}
+                    {previews[scene.id].status === 'completed' && <><span>本地预览，未经成片审核</span>{previews[scene.id].video_path && <ProjectVideo projectId={Number(project.id)} path={previews[scene.id].video_path!} label={`分镜 ${scene.scene_number} 本地预览`}/>}</>}
+                </div>}
                 <div className="wb-kv" style={{marginTop: 10}}><span>质检状态</span><strong className={`wb-score ${reviewStatus(scene.scene_number)}`}>{reviewStatus(scene.scene_number)}</strong></div>
                 {sceneReview(scene.scene_number)?.technical_score !== undefined && <div className="wb-muted">技术分：{sceneReview(scene.scene_number).technical_score}</div>}
             </div>

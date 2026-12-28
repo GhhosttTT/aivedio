@@ -3,7 +3,8 @@ param(
     [string]$ComfyUIDir = "F:\study\aishortmovie\aivedio\ComfyUI",
     [int]$Port = 8188,
     [string]$HostAddress = "127.0.0.1",
-    [ValidateSet("normalvram", "lowvram", "novram", "highvram")]
+    [int]$StartupTimeoutSeconds = 180,
+    [ValidateSet("lowvram", "normalvram")]
     [string]$VramMode = "lowvram",
     [switch]$Foreground
 )
@@ -33,12 +34,22 @@ if ($alreadyOpen) {
 }
 
 $argsList = @(
+    "-X", "faulthandler", "-u",
     "main.py",
     "--listen", $HostAddress,
     "--port", "$Port",
     "--$VramMode",
     "--log-stdout"
 )
+
+# On small Windows hosts keep the allocator and offload path synchronous.
+# Avoid retaining page-locked staging buffers across SDXL / Wan model swaps.
+if ($VramMode -eq "lowvram") {
+    $argsList += @(
+        "--disable-async-offload", "--disable-pinned-memory",
+        "--disable-cuda-malloc", "--reserve-vram", "1.5"
+    )
+}
 
 if ($Foreground) {
     Push-Location $ComfyUIDir
@@ -51,25 +62,35 @@ if ($Foreground) {
     exit $LASTEXITCODE
 }
 
-$process = Start-Process -FilePath $PythonExe `
-    -ArgumentList $argsList `
+$process = Start-Process `
+    -FilePath $PythonExe `
     -WorkingDirectory $ComfyUIDir `
+    -ArgumentList $argsList `
+    -WindowStyle Hidden `
     -RedirectStandardOutput $stdoutLog `
     -RedirectStandardError $stderrLog `
-    -WindowStyle Hidden `
     -PassThru
 
-Start-Sleep -Seconds 8
-$isOpen = Test-NetConnection $HostAddress -Port $Port -InformationLevel Quiet
+$isOpen = $false
+$deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
+while (-not $isOpen -and (Get-Date) -lt $deadline) {
+    if ($process.HasExited) {
+        break
+    }
+    Start-Sleep -Seconds 2
+    $isOpen = Test-NetConnection $HostAddress -Port $Port -InformationLevel Quiet
+}
 
 if (-not $isOpen) {
     Write-Host "ComfyUI did not become ready on ${HostAddress}:${Port}."
+    if ($process.HasExited) {
+        Write-Host "ComfyUI process exited with code $($process.ExitCode)."
+    }
     Write-Host "stdout: $stdoutLog"
     Write-Host "stderr: $stderrLog"
     exit 1
 }
 
 Write-Host "ComfyUI is running at http://${HostAddress}:${Port}"
-Write-Host "PID: $($process.Id), VRAM mode: $VramMode"
 Write-Host "stdout: $stdoutLog"
 Write-Host "stderr: $stderrLog"

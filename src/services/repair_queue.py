@@ -102,6 +102,16 @@ ACTION_RULES = [
         "character",
     ),
     (
+        (
+            "face identity audit", "face identity evidence", "face detection ratio",
+            "face similarity", "missing face samples", "face_identity_audit",
+            "face safe area", "face outside safe area", "edge margin",
+        ),
+        "lower_motion_and_regenerate_video",
+        "Regenerate from the locked keyframe with lower motion and noise, preserve facial geometry and wardrobe, keep the face inside the vertical safe area, and keep it visible long enough for identity verification.",
+        "video",
+    ),
+    (
         ("identity", "facial", "face drift", "same-face", "same face", "changed face"),
         "regenerate_character_identity",
         "Refresh character identity bible, production turnaround album, and reference image before regenerating this shot.",
@@ -382,6 +392,25 @@ def _technical_metric_evidence(candidate: dict[str, Any]) -> list[str]:
                 evidence.append("video opening frame diverges from the locked scene keyframe")
         elif "reference image" in str(start_frame_reference.get("error") or "").lower():
             evidence.append("video opening frame reference evidence is unavailable")
+    face_audit = video_metrics.get("face_identity_audit")
+    if isinstance(face_audit, dict) and face_audit.get("status") not in {None, "passed", "disabled"}:
+        details = face_audit.get("error") or face_audit.get("status") or "needs review"
+        evidence.append(f"face identity audit failed: {details}")
+        if face_audit.get("missing_frame_indices"):
+            evidence.append("missing face samples during video identity audit")
+        if isinstance(face_audit.get("similarity_min"), (int, float)):
+            evidence.append("face similarity below identity audit threshold")
+        safe_ratio = face_audit.get("safe_frame_ratio")
+        min_safe_ratio = face_audit.get("min_safe_frame_ratio")
+        if (
+            isinstance(safe_ratio, (int, float))
+            and isinstance(min_safe_ratio, (int, float))
+            and safe_ratio < min_safe_ratio
+        ):
+            evidence.append("face outside safe area at sampled frames")
+            edge_margin = face_audit.get("edge_margin_min")
+            if isinstance(edge_margin, (int, float)):
+                evidence.append(f"face safe area edge margin {edge_margin:.3f}")
     for reference_key, label, minimum_score in (
         (
             "end_frame_reference",

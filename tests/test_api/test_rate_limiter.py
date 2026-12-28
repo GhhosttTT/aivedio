@@ -141,14 +141,12 @@ class TestRateLimiter:
     
     def test_get_redis_client_success(self):
         """测试获取 Redis 客户端 - 成功"""
-        # 由于 redis 模块未安装，get_redis_client 应该返回 None
-        with patch('src.api.rate_limiter.settings') as mock_settings:
-            mock_settings.REDIS_URL = "redis://localhost:6379/0"
-            
-            # 在没有 redis 模块的情况下，应该返回 None
-            client = get_redis_client()
-            assert client is None
-    
+        module = Mock()
+        with patch.dict("sys.modules", {"redis": module}), patch("src.api.rate_limiter.settings") as config:
+            config.REDIS_URL = "redis://localhost:6379/0"
+            assert get_redis_client() is module.from_url.return_value
+            module.from_url.return_value.ping.assert_called_once_with()
+
     def test_get_redis_client_no_url(self):
         """测试获取 Redis 客户端 - 未配置 URL"""
         with patch('src.api.rate_limiter.settings') as mock_settings:
@@ -159,12 +157,8 @@ class TestRateLimiter:
     
     def test_get_redis_client_import_error(self):
         """测试获取 Redis 客户端 - 导入失败"""
-        with patch('src.api.rate_limiter.settings') as mock_settings:
-            mock_settings.REDIS_URL = "redis://localhost:6379/0"
-            
-            # 由于 redis 模块未安装，应该返回 None
-            client = get_redis_client()
-            assert client is None
+        with patch.dict("sys.modules", {"redis": None}):
+            assert get_redis_client() is None
 
 
 class TestRateLimitMiddleware:
@@ -257,6 +251,47 @@ class TestRateLimitMiddleware:
         assert limiter.rate == 5
         assert limiter.period == 60
     
+    def test_redis_buckets_follow_policies_not_individual_urls(self):
+        middleware = RateLimitMiddleware(FastAPI(), redis_client=Mock())
+        def key(path, method="GET"):
+            return middleware._get_limiter(path, method)._get_key("ip:127.0.0.1")
+
+        poll = "/api/projects/6/scenes/1/local-preview"
+        assert len({key("/api/auth/login", "POST"), key("/api/auth/register", "POST"),
+                    key("/api/projects"), key("/api/auth/me"), key(poll)}) == 5
+        assert key(poll) == key("/api/projects/7/scenes/3/local-preview")
+        assert key(poll, "POST") == key("/api/projects")
+
+    def test_workspace_media_and_polling_do_not_starve_production(self):
+        middleware = RateLimitMiddleware(FastAPI())
+        key = "ip:127.0.0.1"
+        limiter = middleware._get_limiter
+        media = limiter("/api/projects/6/media-url")
+        assert media is limiter("/api/projects/8/media-url/")
+        for _ in range(6):
+            for path in ("", "/topic-brief", "/topic-brief/market-signals", "/generation-review",
+                         "/local-previews", "/production-task", "/production-readiness"):
+                assert limiter("/api/projects/6" + path).check(key)[0]
+            for _ in range(15):
+                assert media.check(key)[0]
+                assert limiter("/api/media").check(key)[0]
+        assert limiter("/api/projects/6/produce", "POST").check(key)[0]
+        assert limiter("/api/projects/6/media-url", "POST") is limiter("/api/projects")
+        readiness = limiter("/api/projects/6/production-readiness")
+        assert readiness is limiter("/api/projects/video-engine/preflight")
+        assert readiness is limiter("/api/projects/8/production-readiness/")
+        assert readiness is not limiter("/api/projects")
+        for _ in range(readiness.rate - 6):
+            assert readiness.check(key)[0]
+        allowed, retry = readiness.check(key)
+        assert not allowed and 1 <= retry <= readiness.period
+        assert limiter("/api/projects/6/produce", "POST").check(key)[0]
+        assert limiter("/api/projects/6/production-readiness", "POST") is limiter("/api/projects")
+        for _ in range(media.rate - 90):
+            assert media.check(key)[0]
+        assert not media.check(key)[0]
+        assert limiter("/api/auth/login", "POST").rate == 5
+
     def test_get_limiter_default(self):
         """测试获取限制器 - 使用默认"""
         app = FastAPI()
@@ -359,3 +394,24 @@ def test_parse_rate_limit_falls_back_on_invalid_values():
     assert parse_rate_limit("fast") == (60, 60)
     assert parse_rate_limit("0/minute") == (60, 60)
     assert parse_rate_limit("10/day") == (60, 60)
+
+
+def test_readiness_http_backoff_cannot_consume_write_budget():
+    from fastapi.testclient import TestClient
+    app=FastAPI()
+    app.add_middleware(RateLimitMiddleware)
+    @app.get("/api/projects/{project_id}/production-readiness")
+    def readiness(project_id:int):
+        return {"status":"blocked"}
+    @app.post("/api/projects/{project_id}/produce")
+    def produce(project_id:int):
+        return {"accepted":True}
+    with TestClient(app) as client:
+        for _ in range(12):
+            result=client.get("/api/projects/6/production-readiness")
+            assert result.status_code==200 and result.json()["status"]=="blocked"
+        result=client.get("/api/projects/7/production-readiness")
+        assert result.status_code==429
+        assert 1 <= int(result.headers["Retry-After"]) <= 60
+        assert result.json()["retry_after"]==int(result.headers["Retry-After"])
+        assert client.post("/api/projects/6/produce").status_code==200

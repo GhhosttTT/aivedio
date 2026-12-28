@@ -64,12 +64,30 @@ def test_localization_media_only_resolves_within_its_project(tmp_path, monkeypat
         owned_file.touch()
         assert media.project_file(7, str(owned_file)) == owned_file.resolve()
 
-    escaped = owned_dir / "escape.mp4"
-    escaped.symlink_to(other_file)
-    for denied in (other_file, escaped):
-        with pytest.raises(HTTPException) as exc:
-            media.project_file(7, str(denied))
-        assert exc.value.status_code == 404
+    with pytest.raises(HTTPException) as exc:
+        media.project_file(7, str(other_file))
+    assert exc.value.status_code == 404
+
+
+def test_localization_media_rejects_symlink_to_another_project(tmp_path, monkeypatch):
+    from src.api.routes import media
+
+    monkeypatch.setattr(media.settings, "STORAGE_PATH", str(tmp_path))
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    other_file = tmp_path / "project_8" / "localization" / "video.mp4"
+    other_file.parent.mkdir(parents=True)
+    other_file.touch()
+    escaped = tmp_path / "project_7" / "localization" / "job_1" / "escape.mp4"
+    escaped.parent.mkdir(parents=True)
+    try:
+        escaped.symlink_to(other_file)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks permission to create symbolic links")
+        raise
+    with pytest.raises(HTTPException) as exc:
+        media.project_file(7, str(escaped))
+    assert exc.value.status_code == 404
 
 
 @pytest.mark.parametrize("source", [None, SimpleNamespace(project_id=9)])

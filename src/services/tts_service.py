@@ -8,6 +8,7 @@ TTS 服务（Text-to-Speech Service）
 import os
 import time
 import json
+import math
 from typing import Optional, List, Dict
 from pathlib import Path
 from uuid import uuid4
@@ -20,6 +21,13 @@ except ImportError:
     httpx = None
 
 from src.utils.logger import logger
+from src.services import mimo_tts
+
+
+def _voice_result(voice, source):
+    if os.getenv("TTS_PROTOCOL", "legacy").strip() == mimo_tts.PROTOCOL and voice == "default":
+        return "mimo_default", source
+    return voice, source
 
 
 def resolve_speaker_id(
@@ -37,7 +45,7 @@ def resolve_speaker_id(
     if isinstance(voice_profile, dict):
         frozen_voice = str(voice_profile.get("voice_id") or "").strip()
         if frozen_voice:
-            return frozen_voice, "character_asset_pack"
+            return _voice_result(frozen_voice, "character_asset_pack")
     raw_mapping = os.getenv("TTS_SPEAKER_MAP_JSON", "").strip()
     if raw_mapping:
         try:
@@ -50,11 +58,11 @@ def resolve_speaker_id(
         if mapped is None:
             mapped = mapping.get(requested.lower())
         if mapped is not None and str(mapped).strip():
-            return str(mapped).strip(), "configured_character_voice_map"
+            return _voice_result(str(mapped).strip(), "configured_character_voice_map")
     default_voice = os.getenv("TTS_DEFAULT_SPEAKER", "").strip()
     if default_voice and requested == "default":
-        return default_voice, "configured_default_voice"
-    return requested, "scene_character_name"
+        return _voice_result(default_voice, "configured_default_voice")
+    return _voice_result(requested, "scene_character_name")
 
 
 class TTSError(Exception):
@@ -75,7 +83,8 @@ class TTSService:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: int = 30,
-        max_retries: int = 3
+        max_retries: int = 3,
+        protocol: Optional[str] = None,
     ):
         """
         初始化 TTS 服务
@@ -96,31 +105,31 @@ class TTSService:
         if not self.api_key:
             raise ValueError("TTS API 密钥未配置，请设置 TTS_API_KEY 环境变量")
         
-        self.base_url = base_url or os.getenv(
-            "TTS_BASE_URL",
-            "https://mimo.xiaomi.com/api/v2/tts"
-        )
+        self.protocol = protocol if protocol is not None else os.getenv("TTS_PROTOCOL", "legacy").strip()
+        if self.protocol not in {"legacy", mimo_tts.PROTOCOL}:
+            raise ValueError("Unknown TTS protocol; choose legacy or mimo_v25")
+        if self.protocol == mimo_tts.PROTOCOL:
+            configured = base_url or os.getenv("TTS_BASE_URL") or mimo_tts.ENDPOINT
+            if configured.rstrip("/") not in {"https://api.xiaomimimo.com/v1", mimo_tts.ENDPOINT}:
+                raise ValueError("Official MiMo protocol requires the official HTTPS endpoint")
+            self.base_url = mimo_tts.ENDPOINT
+            headers = {"api-key": self.api_key, "Content-Type": "application/json"}
+        else:
+            self.base_url = base_url or os.getenv("TTS_BASE_URL", "https://mimo.xiaomi.com/api/v2/tts")
+            headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         self.timeout = timeout
         self.max_retries = max_retries
-        
-        # 创建 HTTP 客户端
-        self.client = httpx.Client(
-            timeout=timeout,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json"
-            }
-        )
-        
-        logger.info(f"TTS 服务初始化完成: base_url={self.base_url}")
-    
+        self.client = httpx.Client(timeout=timeout, headers=headers, follow_redirects=False)
+        logger.info("TTS 服务初始化完成: protocol={}", self.protocol)
+
     def generate_speech(
         self,
         text: str,
         speaker: str = "default",
         emotion: str = "neutral",
         speed: float = 1.0,
-        output_path: Optional[str] = None
+        output_path: Optional[str] = None,
+        director_cue: Optional[str] = None,
     ) -> str:
         """
         生成语音（文本转语音）
@@ -142,6 +151,15 @@ class TTSService:
         if not text or not text.strip():
             raise ValueError("输入文本不能为空")
         
+        if self.protocol == mimo_tts.PROTOCOL:
+            if not isinstance(speed, (int, float)) or isinstance(speed, bool) or not math.isfinite(speed) or not 0.5 <= speed <= 2.0:
+                raise ValueError("语速必须在 0.5-2.0 之间")
+            try:
+                return mimo_tts.synthesize(self.client, text, speaker, emotion, float(speed), output_path, director_cue)
+            except mimo_tts.OfficialTtsQuotaError as exc:
+                raise TTSQuotaError(str(exc)) from None
+            except mimo_tts.OfficialTtsError as exc:
+                raise TTSError(str(exc)) from None
         if not 0.5 <= speed <= 2.0:
             raise ValueError("语速必须在 0.5-2.0 之间")
         
@@ -275,6 +293,8 @@ class TTSService:
         Raises:
             TTSError: 如果获取失败
         """
+        if self.protocol == mimo_tts.PROTOCOL:
+            return [{"id": voice, "name": voice, "description": "MiMo built-in voice"} for voice in mimo_tts.VOICES]
         try:
             logger.debug("获取说话人列表")
             
@@ -308,6 +328,8 @@ class TTSService:
         Raises:
             TTSError: 如果检查失败
         """
+        if self.protocol == mimo_tts.PROTOCOL:
+            raise TTSError("Verify official MiMo quota in the account console; legacy quota endpoint is not applicable")
         try:
             logger.debug("检查 API 配额")
             

@@ -1,3 +1,4 @@
+from tests.turnaround_fixture import reviewed_views
 import io
 import json
 from datetime import timedelta
@@ -2376,12 +2377,7 @@ def test_character_turnaround_album_freeze_clears_readiness_blocker(setup):
     db.add(character)
     db.commit()
     db.refresh(character)
-    views = {}
-    colors = ("red", "orange", "yellow", "green", "blue", "purple", "white", "black")
-    for view, color in zip(PRODUCTION_TURNAROUND_VIEWS, colors):
-        image_path = path / f"{view}.png"
-        Image.new("RGB", (64, 64), color).save(image_path)
-        views[view] = str(image_path)
+    views = reviewed_views(character)
 
     before = client.get("/api/projects/1/production-readiness", params={"include_engine_preflight": False}).json()
     assert any(item["name"] == "Alice" for item in before["checks"]["characters"]["missing_turnaround_albums"])
@@ -2394,6 +2390,9 @@ def test_character_turnaround_album_freeze_clears_readiness_blocker(setup):
     assert frozen.status_code == 200, frozen.text
     assert frozen.json()["status"] == "frozen"
     assert frozen.json()["album"]["views"]["front"]["path"] == views["front"]
+    restored=client.get(f"/api/projects/1/characters/{character.id}/asset-pack").json()["turnaround"]
+    assert restored["status"]=="valid" and len(restored["verified_views"])==8
+    assert restored["views"]["front"]==views["front"]
 
     after = client.get("/api/projects/1/production-readiness", params={"include_engine_preflight": False}).json()
     assert after["checks"]["characters"]["missing_turnaround_albums"] == []
@@ -2410,12 +2409,7 @@ def test_generate_turnaround_album_can_freeze_generated_views(setup, monkeypatch
     class FakeTurnaroundGenerator:
         def generate_turnaround_album(self, **kwargs):
             generated.append(kwargs)
-            selected = {}
-            colors = ("red", "orange", "yellow", "green", "blue", "purple", "white", "black")
-            for view, color in zip(PRODUCTION_TURNAROUND_VIEWS, colors):
-                image_path = path / f"generated_{view}.png"
-                Image.new("RGB", (64, 64), color).save(image_path)
-                selected[view] = str(image_path)
+            selected = reviewed_views(character)
             return {
                 "success": True,
                 "selected_views": selected,
@@ -2434,6 +2428,7 @@ def test_generate_turnaround_album_can_freeze_generated_views(setup, monkeypatch
     db.add(character)
     db.commit()
     db.refresh(character)
+    reviewed_views(character)
 
     response = client.post(
         f"/api/projects/1/characters/{character.id}/generate-turnaround-album",
@@ -2444,8 +2439,36 @@ def test_generate_turnaround_album_can_freeze_generated_views(setup, monkeypatch
     payload = response.json()
     assert set(payload["selected_views"]) == set(PRODUCTION_TURNAROUND_VIEWS)
     assert payload["album"]["status"] == "frozen"
-    assert payload["album"]["views"]["side"]["path"].endswith("generated_side.png")
+    assert payload["album"]["views"]["side"]["path"].endswith("turnaround_side_selected.png")
     assert generated[0]["identity_spec"] == spec
+
+
+def test_generate_turnaround_album_refuses_unreviewed_auto_freeze(setup, monkeypatch):
+    client, db, _ = setup
+    from src.services.character_identity_service import CharacterIdentityService
+
+    class FakeTurnaroundGenerator:
+        def generate_turnaround_album(self, **kwargs):
+            return {
+                "success": True,
+                "selected_views": {"front": "reference.png"},
+                "candidate_images": {"front": ["reference.png"]},
+                "quality_reports": {"front": {"status": "not_reviewed"}},
+            }
+
+    monkeypatch.setattr("src.api.routes.characters.CharacterReferenceAutoGenerator", FakeTurnaroundGenerator)
+    spec = CharacterIdentityService().build_identity_spec("Alice", "lead", project_id=1)
+    character = Character(project_id=1, name="Alice", appearance=spec["identity_anchor"], visual_description=json.dumps(spec))
+    db.add(character)
+    db.commit()
+    db.refresh(character)
+    reviewed_views(character)
+    response = client.post(
+        f"/api/projects/1/characters/{character.id}/generate-turnaround-album",
+        json={"count_per_view": 1, "freeze_album": True},
+    )
+    assert response.status_code == 409
+    assert "front" in response.json()["detail"]
 
 
 def test_production_readiness_reports_spatial_continuity_plan(setup):
@@ -2690,3 +2713,17 @@ def test_union_bad_upload_leaves_no_files(setup, monkeypatch, name, data):
     result = client.post("/api/projects/1/motion-references", files={"file": (name, data, "video/mp4")})
     assert result.status_code == 422
     assert not list((root / "storage/projects/1/motion-references").glob("*"))
+
+
+def test_diagnostic_scene_reports_not_scored(setup):
+    client,db,_=setup
+    scene=db.query(Scene).filter(Scene.project_id==1).one()
+    source=storage_manager.get_project_path(1)/'media_smoke'/'probe.png'
+    source.parent.mkdir(parents=True,exist_ok=True);source.write_bytes(b'probe')
+    scene.image_path=str(source);db.commit()
+    source.with_suffix('.quality.json').write_text(json.dumps({'status':'needs_review','repair_queue':[{'scene_number':1,'action':'manual_preview_only','priority':'high','stage':'image'}]}),encoding='utf-8')
+    response=client.get('/api/projects/1/production-readiness',params={'include_engine_preflight':False})
+    assert response.status_code==200,response.text
+    payload=response.json()
+    assert any(item['code']=='diagnostic_keyframes_preview_only' for item in payload['warnings'])
+    assert payload['checks']['project_generation_quality']['repair_queue_total']==0

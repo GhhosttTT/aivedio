@@ -13,6 +13,7 @@ from src.database.database import get_db
 from src.database.models import Character, Project, ProjectStatus, Scene, Task as TaskModel
 from src.models.shot_specification import ShotSpecification
 from src.services.motion_tracks import scene_tracks
+from src.services.screen_direction import SCREEN_NEGATIVE, detail_beat, gaze_lift, prop_direction, screen_direction
 from src.config import settings
 from src.services.character_identity_service import CharacterIdentityService, load_identity_spec
 from src.services.character_turnaround_album import CharacterTurnaroundAlbumService
@@ -23,7 +24,7 @@ from src.services.image_quality_service import (
     image_fingerprints_are_near_duplicate, image_perceptual_fingerprint,
     image_selection_score, prepare_image_candidate,
 )
-from src.services.comfyui_service import ComfyUIError, ComfyUIWaitTimeout
+from src.services.comfyui_service import ComfyUIError, ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout
 from src.services.draft_media_service import draft_fallback_enabled, get_draft_media_service
 from src.services.generation_provider import (
     ImageGenerationRequest, GenerationProviderError, get_generation_provider, release_generation_resources,
@@ -300,11 +301,34 @@ def _appearance_anchor(characters: list[Character], db, compiler) -> str | None:
     return "Keep every visible character distinct. " + " | ".join(anchors) + (f" {contrast}" if contrast else "")
 
 
+def _prop_framing(scene: Scene, count: int) -> tuple[str, str]:
+    # The previous shot's result can occur in the description as background, not an action.
+    spec = getattr(scene, "shot_spec", None)
+    states = spec.get("character_states") if isinstance(spec, dict) else None
+    visual = scene.visual_description or ""
+    if count in (0, 1) and isinstance(states, list) and len(states) == 1 and isinstance(states[0], dict):
+        action = states[0].get("action")
+        if isinstance(action, str) and action.strip() and action in visual:
+            reaction = detail_beat(visual, count, action) or gaze_lift(action, visual, count)
+            if reaction:
+                return reaction.opening, reaction.negative
+            return prop_direction(action if "手机" not in visual else visual, count)
+    insert = detail_beat(visual, count)
+    return (insert.opening, insert.negative) if insert else prop_direction(visual, count)
+
+
 def _composition_constraint(scene: Scene, project_id: int, db) -> str:
     names = _visible_character_names(scene, project_id, db)
     if not names:
-        return "Composition constraint: clean establishing shot, clear subject area, no random people."
+        prop, _ = _prop_framing(scene, 0)
+        return prop or "Composition constraint: clean establishing shot, clear subject area, no random people."
     if len(names) == 1:
+        direction = screen_direction(scene.visual_description or "", len(names))
+        if direction:
+            return direction + ", one person only"
+        prop, _ = _prop_framing(scene, len(names))
+        if prop:
+            return prop + ", one person only"
         safe_name = _prompt_safe_name(names[0])
         return (
             f"Composition constraint: {safe_name} is the only visible person, clear silhouette, "
@@ -379,9 +403,13 @@ def _prepare_prompt(scene: Scene, project_id: int, prompt: str, db, compiler=Non
     complexity = _complexity_report(scene, project_id, db)
     if settings.GENERATION_BLOCK_COMPLEX_SHOTS and complexity["status"] == "needs_split":
         raise ValueError("Shot is too complex for one stable generation: " + "; ".join(complexity["reasons"]))
+    screen = screen_direction(scene.visual_description or "", len(characters))
+    prop, prop_negative = _prop_framing(scene, len(characters))
+    if screen or prop:
+        style_negative = _append_terms(SCREEN_NEGATIVE if screen else prop_negative, style_negative)
     layout_parts = [part for part in (composition, visual_style, complexity["prompt_constraint"]) if part]
     if appearance:
-        if len(characters) > 1:
+        if len(characters) > 1 or screen or prop:
             appearance_parts = [part for part in (composition, appearance, visual_style, complexity["prompt_constraint"]) if part]
         else:
             appearance_parts = [part for part in (appearance, composition, visual_style, complexity["prompt_constraint"]) if part]
@@ -393,7 +421,9 @@ def _prepare_prompt(scene: Scene, project_id: int, prompt: str, db, compiler=Non
     if specification:
         specification_source = json.dumps(specification.model_dump(), ensure_ascii=False, sort_keys=True)
         keyframe_contract = specification.keyframe_contract()
-        if keyframe_contract["emotion"] or keyframe_contract["character_states"] or keyframe_contract["continuity_constraints"]:
+        if any(keyframe_contract[field] for field in (
+            "emotion", "character_states", "continuity_constraints", "continuity_assets",
+        )):
             prompt_with_layout += (
                 "\nOpening-frame state requirements (preserve these visible facts): "
                 + json.dumps(keyframe_contract, ensure_ascii=False, sort_keys=True)
@@ -484,22 +514,7 @@ def prepare_generation_task(self, project_id: int, task_id: int, compile_images:
 
                 if any(scene_tracks(scene) for scene in scenes):
                     raise ValueError("剧本含运动轨迹，请保留首帧并手动处理剧本审核意见")
-                parsed_script = {
-                    "script": json.loads(project.script).get("script", "") if project.script else "",
-                    "characters": [
-                        {"name": character.name, "description": character.description}
-                        for character in project.characters
-                    ],
-                    "scenes": [
-                        {
-                            "scene_number": scene.scene_number,
-                            "description": scene.visual_description,
-                            "dialogue": scene.dialogue,
-                            "speaker": scene.character_name,
-                        }
-                        for scene in scenes
-                    ],
-                }
+                parsed_script = story
                 script_generator = ScriptGenerator(db, compiler.llm_service)
                 repaired_script, reviewed = script_generator.repair_script_for_review(
                     project=project,
@@ -1176,7 +1191,7 @@ def _generate_quality_candidates(
             )
             try:
                 result = provider.generate_image(candidate_request)
-            except ComfyUIWaitTimeout:
+            except (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout):
                 # Observation expiry does not prove that the queued GPU job stopped.
                 raise
             except (ComfyUIError, GenerationProviderError, OSError) as exc:
@@ -1519,7 +1534,7 @@ def generate_image_task(
                 {"output_path": final_image_path, "provider": provider_name, "metadata": {"quality": quality_report}},
             )()
         except Exception as exc:
-            if isinstance(exc, ComfyUIWaitTimeout) or not draft_fallback_enabled():
+            if isinstance(exc, (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout)) or not draft_fallback_enabled():
                 raise
             logger.warning("鐪熷疄鍥剧墖鐢熸垚澶辫触锛屼娇鐢ㄨ崏绋垮厹搴曞浘: scene_id={}, error={}", scene_id, exc)
             draft_path = get_draft_media_service().generate_image(

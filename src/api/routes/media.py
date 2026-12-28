@@ -1,6 +1,11 @@
 """Short-lived links to project-owned artifacts; no public storage directory."""
 from datetime import timedelta
 from pathlib import Path
+import subprocess
+from threading import Lock
+from uuid import uuid4
+from pydantic import BaseModel, Field
+from src.services.preview_editor import Cut, render, RENDER, attach_edits
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -9,7 +14,8 @@ from sqlalchemy.orm import Session
 from src.api.auth import create_access_token, decode_access_token
 from src.api.dependencies import get_current_user
 from src.config import settings
-from src.database.models import Project
+from src.database.models import Project, Scene
+from src.services.local_previews import local_device, preview_catalog, scene_inventory
 from src.database.session import get_db_session
 from src.utils.storage import storage_manager
 
@@ -35,6 +41,42 @@ def project_file(project_id: int, path: str) -> Path:
     except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(404, "文件不存在") from exc
     return candidate
+
+
+@router.get("/projects/{project_id}/local-previews")
+def local_previews(project_id: int, user=Depends(get_current_user), db: Session = Depends(get_db_session)):
+    if not db.query(Project.id).filter(Project.id == project_id, Project.user_id == user.id).first():
+        raise HTTPException(404, "项目不存在")
+    scenes = db.query(Scene).filter(Scene.project_id == project_id).all()
+    root = storage_manager.base_path.resolve() / "projects" / str(project_id)
+    clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
+    available, inventory = scene_inventory(root, scenes, clips)
+    attach_edits(clips)
+    return {"clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
+            "takes": available, "inventory": inventory, "scene_count": len(scenes),
+            "preview_scene_count": sum(item["versions"] > 0 for item in inventory)}
+
+
+@router.post("/projects/{project_id}/local-previews/edit")
+def edit_preview(project_id: int, cut: Cut, user=Depends(get_current_user), db: Session = Depends(get_db_session)):
+    if not db.query(Project.id).filter(Project.id == project_id, Project.user_id == user.id).first():
+        raise HTTPException(404, "项目不存在")
+    scenes = db.query(Scene).filter(Scene.project_id == project_id).all()
+    root = storage_manager.base_path.resolve() / "projects" / str(project_id)
+    clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
+    available, inventory = scene_inventory(root, scenes, clips)
+    if not available:
+        raise HTTPException(400, "请先生成分镜试拍")
+    if not RENDER.acquire(blocking=False):
+        raise HTTPException(409, "正在合成另一部试拍，请稍后再试")
+    try:
+        return {"path": render(root / "previews", available, cut)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(500, "本地合成失败，请检查视频素材、FFmpeg 和配音环境") from exc
+    finally:
+        RENDER.release()
 
 
 @router.get("/projects/{project_id}/media-url")
@@ -65,3 +107,56 @@ def read_media(token: str, download: bool = False):
         raise HTTPException(401, "媒体链接无效或已过期")
     candidate = project_file(project_id, payload["path"])
     return FileResponse(candidate, filename=candidate.name if download else None, headers={"Cache-Control": "private, max-age=60"})
+
+
+
+class TrialFrameRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=1200)
+
+
+_frame_lock = Lock()
+
+
+@router.post("/projects/{project_id}/local-previews/frames/{number}")
+def make_trial_frame(project_id: int, number: int, body: TrialFrameRequest,
+                     user=Depends(get_current_user), db: Session = Depends(get_db_session)):
+    from src.services.comfyui_service import ComfyUIService
+    from src.services.local_previews import trial_frame_path
+
+    scene = db.query(Scene).join(Project).filter(
+        Project.user_id == user.id, Scene.project_id == project_id, Scene.scene_number == number
+    ).first()
+    if not scene:
+        raise HTTPException(404, "分镜不存在")
+    if scene.image_path:
+        raise HTTPException(409, "已有项目关键帧，请在分镜页调整")
+    if not body.prompt.strip():
+        raise HTTPException(422, "请填写画面描述")
+    device = local_device(settings.COMFYUI_BASE_URL)
+    if not device or device.get("remaining") != 0 or not _frame_lock.acquire(blocking=False):
+        raise HTTPException(409, "本机引擎离线或正在生成，请稍后重试")
+    try:
+        target = trial_frame_path(scene)
+        target.parent.mkdir(exist_ok=True, parents=True)
+        tmp = target.with_name(f"draft-{uuid4()}.png")
+        db.rollback()
+        service = ComfyUIService(base_url=settings.COMFYUI_BASE_URL, max_retries=1)
+        try:
+            service.generate_image(
+                prompt=body.prompt.strip(), width=576, height=1024, steps=25, cfg_scale=5.5,
+                negative_prompt="deformed face, duplicate people, extra fingers, unreadable text, watermark, collage",
+                output_path=str(tmp), use_ipadapter=False,
+            )
+        finally:
+            service.client.close()
+        db.refresh(scene)
+        if scene.image_path or trial_frame_path(scene) != target:
+            raise HTTPException(409, "分镜已更新，请重新生成")
+        tmp.replace(target)
+        return {"number": number}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "生成失败，请检查本机图像模型和工作流") from exc
+    finally:
+        _frame_lock.release()

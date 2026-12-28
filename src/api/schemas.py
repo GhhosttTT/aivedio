@@ -195,6 +195,7 @@ class CharacterAssetPackResponse(BaseModel):
     character_id: int
     status: str
     asset_pack: dict
+    turnaround: Optional[dict] = None
 
 
 class CharacterTurnaroundAlbumFreezeRequest(BaseModel):
@@ -442,6 +443,8 @@ class ShotDecompositionRequest(BaseModel):
 class RepairSceneRequest(BaseModel):
     scene_number: int = Field(..., ge=1, description="需要返工的分镜编号")
     action: str = Field(..., min_length=1, max_length=100, description="返工队列中的动作")
+    video_render_mode: Optional[str] = Field(None, description="本地视频预览模式")
+    provider: Optional[str] = Field(None, description="本次返工使用的视频引擎")
 
 
 class RepairQueueAutoRunRequest(BaseModel):

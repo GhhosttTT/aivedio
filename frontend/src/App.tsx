@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ProjectList } from './pages/ProjectList';
 import { ProjectDetail } from './pages/ProjectDetail';
+import { LocalPreviews } from './pages/LocalPreviews';
 import { VideoPreview } from './pages/VideoPreview';
 import { LocalizationDashboard } from './pages/LocalizationDashboard';
 import { Login } from './pages/Login';
@@ -17,6 +18,7 @@ export default function App() {
             <Route path="/login" element={isAuthenticated ? <Navigate to="/projects" replace/> : <Login/>}/>
             <Route path="/projects" element={isAuthenticated ? <ProjectList/> : <Navigate to="/login" replace/>}/>
             <Route path="/projects/:id" element={isAuthenticated ? <ProjectDetail/> : <Navigate to="/login" replace/>}/>
+            <Route path="/projects/:id/previews" element={isAuthenticated ? <LocalPreviews/> : <Navigate to="/login" replace/>}/>
             <Route path="/projects/:id/video" element={isAuthenticated ? <VideoPreview/> : <Navigate to="/login" replace/>}/>
             <Route path="/localization" element={isAuthenticated ? <LocalizationDashboard/> : <Navigate to="/login" replace/>}/>
             <Route path="*" element={<Navigate to="/projects" replace/>}/>

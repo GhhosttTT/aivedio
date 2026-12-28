@@ -19,7 +19,10 @@ export function ProductionProgress({project, task, onReload}: {project: Project;
     const [outputRefresh, setOutputRefresh] = useState(0);
     const [mediaError, setMediaError] = useState(false);
     const refreshedMedia = useRef(false);
-    const outputPath = task?.result?.output_path;
+    // A completed task normally carries result.output_path. The project path
+    // is the durable fallback during the short window before task metadata and
+    // project metadata are observed by the same refresh.
+    const outputPath = task?.result?.output_path || project.final_video_path;
     const sequenceEvidence = task?.result?.sequence_evidence;
     useEffect(() => {
         setMediaError(false);
@@ -28,14 +31,18 @@ export function ProductionProgress({project, task, onReload}: {project: Project;
     useEffect(() => {
         let active = true;
         setOutputUrl('');
-        if (task?.status !== 'completed' || typeof outputPath !== 'string' || !outputPath) {
+        const projectCompleted = String(project.status || '').toLowerCase() === 'completed';
+        if ((!task || !['completed'].includes(task.status)) && !projectCompleted) {
+            return () => { active = false; };
+        }
+        if (typeof outputPath !== 'string' || !outputPath) {
             return () => { active = false; };
         }
         projectApi.mediaUrl(Number(project.id), outputPath)
             .then(url => { if (active) setOutputUrl(url); })
             .catch(() => { if (active) setOutputUrl(''); });
         return () => { active = false; };
-    }, [project.id, task?.status, outputPath, outputRefresh]);
+    }, [project.id, project.status, task, outputPath, outputRefresh]);
     const steps = productionSteps(project.scenes?.length || 0);
     const running = task?.status === 'running' || task?.status === 'pending';
     const action = async (cancel: boolean) => {

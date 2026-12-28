@@ -27,7 +27,9 @@ def test_image_postprocess_command_replaces_selected_image(tmp_path):
         assert result.getpixel((0, 0)) == (200, 10, 10)
 
 
-def test_required_image_postprocess_blocks_when_unconfigured(tmp_path):
+def test_required_image_postprocess_blocks_when_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.services.image_postprocess.settings.COMFYUI_IMAGE_REPAIR_WORKFLOW_PATH", "")
+    monkeypatch.setattr("src.services.image_postprocess.settings.COMFYUI_IMAGE_EDIT_ENABLED", False)
     image = tmp_path / "scene.png"
     Image.new("RGB", (64, 64), (10, 10, 10)).save(image)
 
@@ -42,7 +44,9 @@ def test_required_image_postprocess_blocks_when_unconfigured(tmp_path):
     assert "failed" in report
 
 
-def test_optional_image_postprocess_skips_when_unconfigured(tmp_path):
+def test_optional_image_postprocess_skips_when_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.services.image_postprocess.settings.COMFYUI_IMAGE_REPAIR_WORKFLOW_PATH", "")
+    monkeypatch.setattr("src.services.image_postprocess.settings.COMFYUI_IMAGE_EDIT_ENABLED", False)
     image = tmp_path / "scene.png"
     Image.new("RGB", (64, 64), (10, 10, 10)).save(image)
 

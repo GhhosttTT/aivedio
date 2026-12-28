@@ -13,6 +13,7 @@ export function ProjectList() {
     const [busy, setBusy] = useState(false);
     const [editing, setEditing] = useState<number | null>(null);
     const [modal, setModal] = useState(false);
+    const [formError, setFormError] = useState('');
     const [form, setForm] = useState({name: '', description: '', theme: '', outline: ''});
     const load = useCallback(async () => {
         setLoading(true);
@@ -41,16 +42,16 @@ export function ProjectList() {
         </article>)}
         {total > 12 && <div className="wb-row" style={{marginTop: 24}}><button className="wb-icon" aria-label="上一页" title="上一页" disabled={page === 1 || loading} onClick={() => setPage(page - 1)}><ArrowLeft size={17}/></button><span>{page} / {Math.ceil(total / 12)}</span><button className="wb-icon" aria-label="下一页" title="下一页" disabled={page * 12 >= total || loading} onClick={() => setPage(page + 1)}><ArrowRight size={17}/></button></div>}
         {modal && <div className="wb-overlay"><form className="wb-modal" role="dialog" aria-modal="true" aria-label={editing ? '编辑项目' : '创建项目'} onSubmit={async e => {
-            e.preventDefault(); setBusy(true); setError('');
+            e.preventDefault(); setBusy(true); setFormError('');
             try {if (editing) await projectApi.updateProject(editing, form); else await projectApi.createProject(form); setModal(false); await load();}
-            catch(e) {setError(errorText(e));} finally {setBusy(false);}
+            catch(e) {setFormError(errorText(e));} finally {setBusy(false);}
         }}>
-            <div className="wb-row wb-between"><h2>{editing ? '编辑项目' : '创建项目'}</h2><button className="wb-icon" type="button" aria-label="关闭" title="关闭" disabled={busy} onClick={() => setModal(false)}><X size={17}/></button></div>
+            <div className="wb-row wb-between"><h2>{editing ? '编辑项目' : '创建项目'}</h2><button className="wb-icon" type="button" aria-label="关闭" title="关闭" disabled={busy} onClick={() => {setFormError(''); setModal(false);}}><X size={17}/></button></div>
             <label>项目名称<input required maxLength={100} value={form.name} onChange={e => setForm({...form, name: e.target.value})}/></label>
             <label>主题<input maxLength={200} value={form.theme} onChange={e => setForm({...form, theme: e.target.value})}/></label>
             <label>故事大纲<textarea maxLength={1000} value={form.outline} onChange={e => setForm({...form, outline: e.target.value})}/></label>
             <label>备注<textarea maxLength={500} value={form.description} onChange={e => setForm({...form, description: e.target.value})}/></label>
-            {error && <p className="wb-alert" role="alert">{error}</p>}
+            {formError && <p className="wb-alert" role="alert">{formError}</p>}
             <button className="wb-button primary" type="submit" disabled={busy || !form.name.trim()}>{busy ? '保存中' : '保存项目'}</button>
         </form></div>}
     </main>;

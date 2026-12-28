@@ -217,3 +217,23 @@ def test_dialogue_delivery_audit_warns_when_reaction_tail_is_too_short(tmp_path,
 
     assert report.status == "warn"
     assert any(issue["code"] == "insufficient_dialogue_reaction_tail" for issue in report.issues)
+
+
+def test_audit_ignores_no_dialogue_marker_and_checks_actual_mapped_voice(tmp_path,monkeypatch):
+    audio=tmp_path/"scene.wav";audio.write_bytes(b"audio")
+    srt=tmp_path/"scene.srt";srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你到底是谁？\n",encoding="utf-8")
+    scene=_scene(1,audio_path=audio,subtitle_path=srt);scene.character_name="hero"
+    evidence={"speaker":"Mia","voice_identity":{"requested_speaker":"hero","voice_id":"Mia","speaker":"Mia","binding":"configured_character_voice_map"},
+              "dialogue_audio_quality_gate":{"status":"passed","low":{},"missing":[]},
+              "dialogue_fingerprint":hashlib.sha256(scene.dialogue.encode("utf-8")).hexdigest(),
+              "audio_sha256":hashlib.sha256(audio.read_bytes()).hexdigest(),"audio_signal":{"audio_signal_status":"usable"},"duration_measured":2.0}
+    audio_quality_report_path(audio).write_text(json.dumps(evidence),encoding="utf-8")
+    subtitle_quality_report_path(srt).write_text(json.dumps({"status":"passed","expected_text":scene.dialogue,
+        "subtitle_sha256":hashlib.sha256(srt.read_bytes()).hexdigest()}),encoding="utf-8")
+    monkeypatch.setenv("TTS_SPEAKER_MAP_JSON",'{"hero":"Mia"}')
+    report=DialogueDeliveryAuditService().audit([scene,_scene(2,dialogue="无"),_scene(3,dialogue="  ")])
+    assert report.status=="passed" and report.dialogue_scene_count==1
+    evidence["voice_identity"]["requested_speaker"]="other"
+    audio_quality_report_path(audio).write_text(json.dumps(evidence),encoding="utf-8")
+    report=DialogueDeliveryAuditService().audit([scene])
+    assert any(issue["code"]=="wrong_voice_binding" for issue in report.issues)

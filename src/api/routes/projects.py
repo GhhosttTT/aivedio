@@ -14,6 +14,7 @@ import json
 import tempfile
 import os
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from src.api.schemas import (
     ProjectCreate,
@@ -98,6 +99,69 @@ from src.utils.storage import storage_manager
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/projects", tags=["项目管理"], dependencies=[Depends(require_project_access)])
+
+
+@router.post("/{project_id}/scenes/{scene_number}/local-preview", status_code=202)
+def start_local_scene_preview(project_id: int, scene_number: int,
+                              db_session: Session = Depends(get_db_session)):
+    from src.api.auth import create_access_token
+    from src.tasks.video_tasks import preview_scene_video_task, _preview_scene_signature
+
+    scene = db_session.query(Scene).filter(Scene.project_id == project_id, Scene.scene_number == scene_number).first()
+    if not scene:
+        raise HTTPException(404, "分镜不存在")
+    try:
+        scene_signature = _preview_scene_signature(scene)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    job_id = str(uuid4())
+    token = create_access_token({"kind": "scene_preview", "project_id": project_id,
+                                 "scene_number": scene_number, "scene_id": scene.id,
+                                 "scene_signature": scene_signature, "job_id": job_id}, timedelta(hours=6))
+    try:
+        preview_scene_video_task.apply_async(args=[project_id, scene.id, scene_signature],
+                                             task_id=job_id, queue="video")
+    except Exception as exc:
+        logger.error("Local scene preview submission failed: {}", exc)
+        raise HTTPException(503, "预览任务提交失败，请检查任务队列") from exc
+    return {"preview_token": token, "status": "queued"}
+
+
+@router.get("/{project_id}/scenes/{scene_number}/local-preview")
+def get_local_scene_preview(project_id: int, scene_number: int, preview_token: str = Query(...),
+                            db_session: Session = Depends(get_db_session)):
+    from celery.result import AsyncResult
+    from src.api.auth import decode_access_token
+    from src.tasks.celery_app import celery_app
+    from src.tasks.video_tasks import _preview_scene_signature
+
+    payload = decode_access_token(preview_token) or {}
+    if (payload.get("token_type") != "access" or payload.get("kind") != "scene_preview"
+            or payload.get("project_id") != project_id or payload.get("scene_number") != scene_number
+            or not isinstance(payload.get("job_id"), str)):
+        raise HTTPException(404, "预览任务不存在或已过期")
+    scene = db_session.query(Scene).filter(Scene.project_id == project_id, Scene.scene_number == scene_number).first()
+    try:
+        current = bool(scene and scene.id == payload.get("scene_id")
+                       and _preview_scene_signature(scene) == payload.get("scene_signature"))
+    except (OSError, ValueError):
+        current = False
+    if not current:
+        return {"status": "failed", "error": "分镜或关键帧已更新，本次预览已过期"}
+    result = AsyncResult(payload["job_id"], app=celery_app)
+    if result.state == "SUCCESS":
+        value = result.result
+        if (not isinstance(value, dict) or value.get("scene_id") != scene.id
+                or not isinstance(value.get("video_path"), str)):
+            raise HTTPException(500, "预览结果无效")
+        path = Path(value["video_path"]).resolve()
+        preview_root = (storage_manager.get_project_path(project_id) / "previews").resolve()
+        if not path.is_relative_to(preview_root) or not path.is_file():
+            raise HTTPException(404, "预览文件不存在")
+        return {"status": "completed", "video_path": str(path), "reviewed": False}
+    if result.state in {"FAILURE", "REVOKED"}:
+        return {"status": "failed", "error": str(result.result)[:500] or "预览生成失败"}
+    return {"status": "running" if result.state in {"STARTED", "PROGRESS"} else "queued"}
 
 
 def _video_version_signature(path: Path) -> str | None:
@@ -194,6 +258,7 @@ class ProductionOptions(BaseModel):
     camera_fixed: Optional[bool] = None
     watermark: Optional[bool] = None
     duration_seconds: Optional[float] = None
+    video_render_mode: Optional[str] = None
     add_bgm: bool = False
     bgm_path: Optional[str] = None
     bgm_volume: float = Field(0.3, ge=0.0, le=1.0)
@@ -217,6 +282,8 @@ class MarketSignalsRequest(BaseModel):
 
 def _normalized_production_options(options: ProductionOptions) -> dict:
     """Validate and normalize per-run controls before reserving a task."""
+    if options.video_render_mode is not None:
+        raise HTTPException(status_code=422, detail="video_render_mode is not supported for production; use the local preview endpoint for trial renders")
     request_mode = options.request_mode.strip().lower() if isinstance(options.request_mode, str) else options.request_mode
     resolution = options.resolution.strip().lower() if isinstance(options.resolution, str) else options.resolution
     output_format = options.output_format.strip().lower() if isinstance(options.output_format, str) else options.output_format
@@ -375,6 +442,7 @@ def _normalized_production_options(options: ProductionOptions) -> dict:
         "camera_fixed": options.camera_fixed,
         "watermark": options.watermark,
         "duration_seconds": options.duration_seconds,
+        "video_render_mode": None,
         "sequence_level_multi_shot": options.sequence_level_multi_shot,
     }
 
@@ -2435,6 +2503,11 @@ def repair_scene_generation(
     request: RepairSceneRequest,
     db_session: Session = Depends(get_db_session),
 ):
+    if request.video_render_mode is not None or request.provider is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Per-repair video_render_mode and provider overrides are not supported",
+        )
     try:
         task_orchestrator = TaskOrchestrator(db_session)
         celery_task_id = task_orchestrator.create_scene_repair_task(
@@ -2791,6 +2864,11 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
         script_items.append(script_item)
         script["scenes"] = script_items
     if isinstance(script_item, dict):
+        if not same_scene or not same_dialogue:
+            # The saved causal chain belongs to the old shot. A manual edit
+            # must not silently send its old motivation or action to the renderer.
+            for field in ("precondition", "trigger", "obstacle", "single_action", "result_state"):
+                script_item.pop(field, None)
         script_item.update(
             description=scene.visual_description,
             dialogue=scene.dialogue,

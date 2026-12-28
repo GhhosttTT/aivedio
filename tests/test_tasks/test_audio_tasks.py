@@ -209,6 +209,7 @@ def test_generate_audio_task_marks_draft_fallback_audio_for_repair(tmp_path, mon
             return 3.0
 
     monkeypatch.setattr(audio_tasks, "get_draft_media_service", lambda: FakeDraftMediaService())
+    monkeypatch.setattr(audio_tasks, "_validate_audio_artifact", lambda actual, expected: 3.0)
 
     scene = Mock(id=8, project_id=3, scene_number=8, audio_path=None, audio_duration=None, subtitle_path="old.srt")
     db = Mock()
@@ -228,3 +229,94 @@ def test_generate_audio_task_marks_draft_fallback_audio_for_repair(tmp_path, mon
     assert result["audio_profile"]["source"] == "draft_silent_fallback"
     assert quality["dialogue_audio_quality_gate"]["low"]["voice_delivery"]["score"] == 0
     db.commit.assert_called_once()
+
+
+def test_audio_task_report_uses_actual_requested_delivery(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    audio = tmp_path / "voice.mp3"
+    audio.write_bytes(b"synthetic fixture")
+    scene = Mock(id=8, project_id=3, scene_number=8, audio_path=None, audio_duration=None, subtitle_path="old.srt")
+    db = Mock()
+    db.query.return_value.filter.return_value.first.return_value = scene
+    monkeypatch.setattr(audio_tasks, "get_db", lambda: iter([db]))
+    monkeypatch.setattr(audio_tasks.generate_audio_task, "update_state", Mock())
+    monkeypatch.setattr(audio_tasks, "get_scene_audio_path", lambda *_: str(audio))
+    monkeypatch.setattr(audio_tasks, "get_character_manager", lambda: Mock())
+    monkeypatch.setattr(audio_tasks, "resolve_speaker_id", lambda *_: ("actor-1", "fixture"))
+    monkeypatch.setattr(audio_tasks, "_validate_audio_artifact", lambda actual, expected: 2.0 if actual == expected else 0.0)
+    monkeypatch.setattr(audio_tasks, "_audio_signal_metrics", lambda *_: {"audio_signal_status": "usable"})
+    tts = Mock()
+    def fake_speech(**kwargs):
+        from pathlib import Path
+        destination = Path(kwargs["output_path"])
+        destination.write_bytes(b"synthetic fixture")
+        return str(destination)
+    tts.generate_speech.side_effect = fake_speech
+    monkeypatch.setattr(audio_tasks, "get_tts_service", lambda: tts)
+    result = audio_tasks.generate_audio_task.run(8, "Why?!", "hero", 3, 4, emotion="sad", speed=0.85)
+    sent = tts.generate_speech.call_args.kwargs
+    report = json.loads(audio_quality_report_path(result["audio_path"]).read_text(encoding="utf-8"))
+    assert sent["emotion"] == result["audio_profile"]["emotion"] == report["audio_profile"]["emotion"] == "sad"
+    assert sent["speed"] == result["audio_profile"]["speed"] == report["audio_profile"]["speed"] == 0.85
+    assert report["audio_profile"]["delivery_control_source"] == {"emotion": "explicit_request", "speed": "explicit_request"}
+    assert report["voice_identity"]["voice_id"] == sent["speaker"] == "actor-1"
+    assert report["status"] == "passed"
+    assert audio.read_bytes() == b"synthetic fixture"
+    assert result["audio_path"] != str(audio)
+    second = audio_tasks.generate_audio_task.run(8, "Why?!", "hero", 3, 4, emotion="happy", speed=1.1)
+    assert second["audio_path"] not in {result["audio_path"], str(audio)}
+    from pathlib import Path
+    assert Path(result["audio_path"]).is_file()
+    assert Path(second["audio_path"]).suffix == ".mp3"
+    assert scene.audio_path == second["audio_path"]
+    assert json.loads(audio_quality_report_path(result["audio_path"]).read_text(encoding="utf-8"))["audio_profile"]["emotion"] == "sad"
+    assert json.loads(audio_quality_report_path(second["audio_path"]).read_text(encoding="utf-8"))["audio_profile"]["emotion"] == "happy"
+    assert db.commit.call_count == 2
+    current = scene.audio_path
+    monkeypatch.setattr(audio_tasks, "_validate_audio_artifact", Mock(side_effect=ValueError("corrupt")))
+    with pytest.raises(ValueError, match="corrupt"):
+        audio_tasks.generate_audio_task.run(8, "Why?!", "hero", 3, 4)
+    assert scene.audio_path == current
+    assert Path(current).is_file()
+    assert db.commit.call_count == 2
+
+
+def test_dialogue_profile_uses_same_speaker_directed_emotion_only():
+    spec = {"emotion": "开心", "character_states": [
+        {"character_name": "A", "emotion": "失落"},
+        {"character_name": "B", "emotion": "惊讶"},
+    ]}
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="A")["emotion"] == "sad"
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="B")["emotion"] == "surprised"
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="C")["emotion"] == "neutral"
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="A")["reason"] == "shot_character_emotion"
+
+
+def test_dialogue_profile_does_not_guess_unrecognised_or_ambiguous_state():
+    spec = {"emotion": "开心", "character_states": [{"character_name": "A", "emotion": "克制"}]}
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="A")["emotion"] == "neutral"
+    spec["character_states"] = [{"character_name": "A", "emotion": "惊讶"}, {"character_name": "A", "emotion": "失落"}]
+    assert dialogue_audio_profile("Why?!", shot_spec=spec, speaker="A")["emotion"] == "neutral"
+
+
+def test_audio_artifact_rejects_wrong_container_and_corruption(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("local ffmpeg/ffprobe required")
+    mp3 = tmp_path / "real.mp3"
+    wav = tmp_path / "real.wav"
+    for path, codec in ((mp3, "libmp3lame"), (wav, "pcm_s16le")):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                        "-t", "0.2", "-c:a", codec, str(path)], check=True, timeout=10)
+        assert audio_tasks._validate_audio_artifact(str(path), str(path)) > 0
+    wrong = tmp_path / "wrong.mp3"
+    wrong.write_bytes(wav.read_bytes())
+    with pytest.raises(ValueError, match="format"):
+        audio_tasks._validate_audio_artifact(str(wrong), str(wrong))
+    corrupt = tmp_path / "corrupt.mp3"
+    corrupt.write_bytes(b"not an audio file")
+    with pytest.raises(subprocess.CalledProcessError):
+        audio_tasks._validate_audio_artifact(str(corrupt), str(corrupt))
+    with pytest.raises(ValueError, match="requested audio version"):
+        audio_tasks._validate_audio_artifact(str(mp3), str(wav))

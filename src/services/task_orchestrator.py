@@ -522,7 +522,7 @@ class TaskOrchestrator:
 
         # Every repair is followed by a fresh review and a final composition.
         # Without the latter, repaired scene assets never reach the deliverable.
-        total_steps = sum(2 if action in image_actions | audio_actions else 1 for _scene, action in entries)
+        total_steps = sum(2 if action in image_actions else 1 for _scene, action in entries)
         if review_after_repair:
             total_steps += 2  # generation review + final composition
         task_model = TaskModel(
@@ -548,13 +548,12 @@ class TaskOrchestrator:
         steps = []
         for scene, action in sorted(entries, key=lambda entry: entry[1] not in audio_actions):
             if action in audio_actions:
-                scene.audio_path = None
-                scene.audio_duration = None
-                scene.subtitle_path = None
-                steps.extend([
-                    generate_audio_task.si(scene.id, scene.dialogue, scene.character_name or "default", project_id, task_model.id, repair_action=action),
-                    generate_subtitle_task.si(scene.id, project_id, task_model.id),
-                ])
+                # The repair worker publishes the audio and SRT pair together.
+                # Do not detach the previous pair while the repair is queued.
+                steps.append(generate_audio_task.si(
+                    scene.id, scene.dialogue, scene.character_name or "default", project_id, task_model.id,
+                    repair_action=action, joint_dialogue_repair=True,
+                ))
             elif action in image_actions:
                 scene.image_path = None
                 scene.video_path = None
@@ -654,7 +653,7 @@ class TaskOrchestrator:
         if action in video_actions:
             return 2  # video, sampled-frame review
         if action in audio_actions:
-            return 2  # dialogue audio, dependent subtitle
+            return 1  # dialogue audio and subtitle published together
         return 1
 
     def _calculate_total_steps(

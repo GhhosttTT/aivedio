@@ -1,0 +1,159 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+
+from src.api.routes import media
+from src.services.local_previews import local_device, preview_catalog
+
+
+def test_preview_catalog_separates_edits_and_clips_by_scene(tmp_path):
+    root = tmp_path / "previews"
+    root.mkdir()
+    (root / "edit.mp4").write_bytes(b"sample")
+    (root / f"scene_11_{uuid4()}.mp4").write_bytes(b"raw")
+    (root / f"scene_12_{uuid4()}.mp4").write_bytes(b"other")
+    (root / "empty.mp4").touch()
+    (root / "reels.json").write_text('[{"file":"edit.mp4","title":"cut"},{"file":"../escape.mp4"},'
+                                     '{"file":"edit.mp4"},{"file":"empty.mp4"},{"file":"edit.json"}]')
+    (tmp_path / "escape.mp4").write_bytes(b"excluded")
+    clips = preview_catalog(tmp_path, {11: 3})
+    assert [c["title"] for c in clips] == ["cut", "第 3 镜"]
+    (root / "reels.json").write_text("invalid")
+    assert len(preview_catalog(tmp_path, {11: 3})) == 1
+
+
+def test_local_previews_excludes_other_projects(monkeypatch):
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = None
+    monkeypatch.setattr(media, "local_device", lambda _: pytest.fail("device probed before project check"))
+    with pytest.raises(HTTPException) as exc:
+        media.local_previews(2, SimpleNamespace(id=3), db)
+    assert exc.value.status_code == 404
+
+
+def test_local_device_skips_external_services_and_reports_live_memory(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr("src.services.local_previews.httpx.Client", client)
+    assert local_device("https://example.org") is None
+    client.assert_not_called()
+    response = client.return_value.__enter__.return_value.get.return_value
+    response.json.return_value = {"devices": [{"name": "cuda:0 Test : allocator", "vram_total": 12 * 2**30}]}
+    assert local_device("http://127.0.0.1:8188") == {"name": "cuda:0 Test", "vram_gb": 12}
+    response.json.side_effect = [
+        {"devices": [{"name": "cuda:0 Test", "vram_total": 12 * 2**30}]},
+        {"exec_info": {"queue_remaining": 2}},
+    ]
+    assert local_device("http://127.0.0.1:8188")["remaining"] == 2
+    response.json.side_effect = None
+    response.json.return_value = {}
+    assert local_device("http://127.0.0.1:8188") is None
+
+
+def test_reel_chapters_reject_invalid_positions(tmp_path):
+    folder = tmp_path / "previews"
+    folder.mkdir()
+    (folder / "edit.mp4").write_bytes(b"edited")
+    chapters = [{"title": "slide", "seconds": x} for x in [0, 3.6, -3, "9", True, 999999]]
+    (folder / "reels.json").write_text(json.dumps([{"file": "edit.mp4", "chapters": chapters}]))
+    assert preview_catalog(tmp_path, {})[0]["chapters"] == chapters[:2]
+
+
+def test_script_coverage_ignores_imports_old_scene_ids_and_duplicate_versions(tmp_path, monkeypatch):
+    folder = tmp_path / "projects" / "6" / "previews"
+    (folder / "takes").mkdir(parents=True)
+    (folder / "takes" / "bonus.mp4").write_bytes(b"import")
+    for sid in (10, 10, 99):
+        name = f"scene_{sid}_{uuid4()}.mp4"
+        (folder / name).write_bytes(b"raw")
+        (folder / name).with_suffix(".source.json").write_text('{"signature":"current"}')
+    (folder / "reels.json").write_text(json.dumps([{"file": name, "title": "stale"}]))
+    (folder / f"scene_12_{uuid4()}.mp4").touch()
+    db = MagicMock()
+    monkeypatch.setattr("src.services.local_previews.preview_opening", lambda _: "mock.png")
+    monkeypatch.setattr("src.services.local_previews.scene_signature", lambda _: "current")
+    db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(id=sid, image_path="mock.png", scene_number=number, dialogue=line, visual_description="")
+        for sid, number, line in [(10, 1, "无"), (12, 2, "问。")]
+    ]
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    monkeypatch.setattr(media, "local_device", lambda _: None)
+    result = media.local_previews(6, SimpleNamespace(id=1), db)
+    assert result["scene_count"] == 2
+    assert result["preview_scene_count"] == 1
+    assert len(result["takes"]) == 3
+    assert [(t["scene_id"], t["line"]) for t in result["takes"] if "scene_id" in t] == [(10, ""), (10, "")]
+    assert all(c["title"] != "stale" for c in result["clips"])
+
+def test_edit_inventory_excludes_old_unverified_and_corrupt_takes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from src.services import local_previews
+    scene = SimpleNamespace(id=33, image_path="mock.png", scene_number=2, visual_description="推回文件",dialogue="我不能签。")
+    monkeypatch.setattr(local_previews, "preview_opening", lambda _: "mock.png")
+    monkeypatch.setattr(local_previews, "scene_signature", lambda _: "current")
+    root = tmp_path.resolve()
+    (root / "previews").mkdir()
+    clips = []
+    for meta in (None, "{", '{"signature":"old"}', '{"signature":"current"}'):
+        path = root / "previews" / f"scene_33_{uuid4()}.mp4"
+        path.touch()
+        if meta:
+            path.with_suffix(".source.json").write_text(meta, encoding="utf8")
+        clips.append({"path": str(path), "title": "第二镜"})
+    takes, rows = local_previews.scene_inventory(root, [scene], clips)
+    assert len(takes) == rows[0]["versions"] == 1
+    assert takes[0]["line"] == scene.dialogue
+    assert rows[0]["older"] == 3
+
+
+def test_trial_frame_is_scoped_and_separate_from_production(tmp_path, monkeypatch):
+    from src.services.local_previews import trial_frame_path, preview_opening, scene_signature
+    import pytest
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    scene = SimpleNamespace(project_id=7, id=52, visual_description="抬眼", image_prompt=None,
+                            character_name="林岚", dialogue="不能签", image_path=None, project=None)
+    path = trial_frame_path(scene)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"first")
+    sig = scene_signature(scene)
+    assert scene.image_path is None and preview_opening(scene) == path
+    path.write_bytes(b"second")
+    assert scene_signature(scene) != sig
+    scene.visual_description = "侧身"
+    with pytest.raises(ValueError):
+        preview_opening(scene)
+    scene.image_path = str(tmp_path / "other.png")
+    (tmp_path / "other.png").touch()
+    with pytest.raises(ValueError):
+        preview_opening(scene)
+
+
+def test_tearing_detection_requires_persistent_change_from_opening():
+    import numpy as np
+    from src.services.local_previews import horizontal_tearing
+    frame = np.indices((36, 20))[1] % 2 * 150
+    bands = np.indices((36, 20))[0] % 2 * 150
+    assert horizontal_tearing([frame]*4 + [bands]*3)
+    assert not horizontal_tearing([frame]*4 + [bands]*2 + [frame])
+    assert not horizontal_tearing([bands]*8)
+
+
+def test_trial_frame_owner_and_concurrent_render_guard(monkeypatch):
+    from fastapi import HTTPException
+    import pytest
+    db = MagicMock()
+    query = db.query.return_value.join.return_value.filter.return_value
+    query.first.return_value = None
+    body = media.TrialFrameRequest(prompt="woman reading at her desk")
+    with pytest.raises(HTTPException) as error:
+        media.make_trial_frame(7, 4, body, SimpleNamespace(id=1), db)
+    assert error.value.status_code == 404
+    query.first.return_value = SimpleNamespace(image_path=None)
+    monkeypatch.setattr(media, "local_device", lambda _: {"remaining": 1})
+    with pytest.raises(HTTPException) as error:
+        media.make_trial_frame(7, 4, body, SimpleNamespace(id=1), db)
+    assert error.value.status_code == 409

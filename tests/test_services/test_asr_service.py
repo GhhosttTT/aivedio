@@ -36,6 +36,7 @@ def test_command_asr_writes_transcript_and_srt(tmp_path, monkeypatch):
 
     monkeypatch.setattr("src.services.asr_service.settings.ASR_BACKEND", "command")
     monkeypatch.setattr("src.services.asr_service.settings.ASR_COMMAND", "fake-asr --audio {audio} --output {output}")
+    monkeypatch.setattr(LocalASRService, "_has_audio_stream", lambda _self, _video_path: True)
     monkeypatch.setattr(LocalASRService, "extract_audio", fake_extract_audio)
     monkeypatch.setattr("src.services.asr_service.subprocess.run", fake_run)
 

@@ -9,6 +9,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from sqlalchemy.orm import Session
@@ -44,7 +45,7 @@ from src.services.video_engine_preflight import (
     local_video_configuration_fingerprint,
     preflight_production_video_engine,
 )
-from src.utils.storage import storage_manager
+from src.utils.storage import storage_manager, is_diagnostic_media
 
 
 _READY_REPORT_TTL_SECONDS = 10.0
@@ -219,7 +220,7 @@ class ProductionReadinessService:
             "content_safety": self._content_safety_check(project, scenes, blockers),
             "visual_format": self._visual_format_check(blockers),
             "draft_media_fallback": self._draft_media_fallback_check(blockers),
-            "image_postprocess": self._image_postprocess_check(blockers),
+            "image_postprocess": self._image_postprocess_check(blockers, probe_live=include_engine_preflight),
             "video_postprocess": self._video_postprocess_check(blockers),
             "characters": self._character_check(project, scenes, characters, blockers, warnings),
             "shot_complexity": self._shot_complexity_check(project, scenes, blockers, warnings),
@@ -457,9 +458,38 @@ class ProductionReadinessService:
             "env": "ENABLE_DRAFT_MEDIA_FALLBACK",
         }
 
-    def _image_postprocess_check(self, blockers: list[ReadinessIssue]) -> dict:
+    def _image_postprocess_check(self, blockers: list[ReadinessIssue], *, probe_live: bool = False) -> dict:
         command = settings.GENERATION_IMAGE_POSTPROCESS_COMMAND.strip()
+        workflow = str(getattr(settings, "COMFYUI_IMAGE_REPAIR_WORKFLOW_PATH", "") or "").strip()
         configured = bool(command)
+        digest = ""
+        error = ""
+        if workflow and not command:
+            from src.services.comfyui_service import ComfyUIService, ComfyUIError
+            try:
+                raw = Path(workflow).read_bytes()
+                graph = json.loads(raw)
+                nodes = graph.get("nodes", graph) if isinstance(graph, dict) else None
+                if not isinstance(nodes, dict) or not nodes:
+                    raise ValueError("工作流缺少节点")
+                encoded = json.dumps(nodes)
+                if not all(key in encoded for key in ("{input_image}", "{repair_target}")):
+                    raise ValueError("工作流缺少原图或修复目标")
+                if not all(isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+                           and node.get("class_type") for node in nodes.values()):
+                    raise ValueError("工作流节点格式错误")
+                if not any(node["class_type"] == "SaveImage" for node in nodes.values()):
+                    raise ValueError("工作流缺少图片输出")
+                if probe_live:
+                    service = ComfyUIService(timeout=15)
+                    try:
+                        service.preflight(nodes)
+                    finally:
+                        service.client.close()
+                digest = hashlib.sha256(raw).hexdigest()
+                configured = True
+            except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError, ComfyUIError) as exc:
+                error = f"本地精修工作流校验失败，{exc}"
         required = bool(settings.GENERATION_REQUIRE_IMAGE_POSTPROCESS)
         if not required:
             blockers.append(ReadinessIssue(
@@ -472,16 +502,15 @@ class ProductionReadinessService:
         if not configured:
             blockers.append(ReadinessIssue(
                 "image_postprocess_not_configured",
-                (
-                    "Configure GENERATION_IMAGE_POSTPROCESS_COMMAND to run local face/detail/upscale refinement "
-                    "on accepted keyframes."
-                ),
+                error or "请配置本地关键帧精修工作流或精修命令。",
             ))
         return {
             "required": required,
             "configured": configured,
             "timeout_seconds": settings.GENERATION_IMAGE_POSTPROCESS_TIMEOUT_SECONDS,
-            "command_sha256": hashlib.sha256(command.encode("utf-8")).hexdigest() if configured else "",
+            "command_sha256": hashlib.sha256(command.encode("utf-8")).hexdigest() if command else "",
+            "workflow_sha256": digest,
+            "backend": "command" if command else "comfyui" if configured else None,
         }
 
     def _video_postprocess_check(self, blockers: list[ReadinessIssue]) -> dict:
@@ -798,6 +827,8 @@ class ProductionReadinessService:
                 "reference_count": len(references),
                 "asset_pack_status": asset_pack.get("status"),
                 "turnaround_album_status": turnaround_album.get("status"),
+                "turnaround_verified_views": turnaround_album.get("verified_views", []),
+                "turnaround_missing_views": turnaround_album.get("missing", []),
                 "voice_binding": "asset_pack" if has_frozen_voice else "configured_mapping" if has_configured_voice else "missing",
             })
         if missing_identity_specs:
@@ -837,7 +868,7 @@ class ProductionReadinessService:
             blockers.append(ReadinessIssue(
                 "missing_character_turnaround_album",
                 "Freeze production character turnaround albums before production: "
-                + ", ".join(item["name"] for item in missing_turnaround_albums),
+                + "; ".join(f"{item['name']} missing {', '.join(item['missing'])}" for item in missing_turnaround_albums),
             ))
         if stale_turnaround_albums:
             details = "; ".join(
@@ -1085,7 +1116,7 @@ class ProductionReadinessService:
             blockers.append(ReadinessIssue(
                 "stale_spatial_asset_pack",
                 "Re-freeze the project spatial plan before final production: "
-                + ", ".join(asset_pack.get("stale") or [asset_pack.get("status", "unknown")]),
+                + ", ".join(dict.fromkeys(asset_pack.get("stale") or [asset_pack.get("status", "unknown")])),
             ))
         return {
             "status": "weak" if weak else "planned",
@@ -1654,6 +1685,8 @@ class ProductionReadinessService:
             if isinstance(payload, dict):
                 reports[path.stem] = payload
         for path in sorted(project_root.rglob("*.quality.json")):
+            if is_diagnostic_media(path):
+                continue
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -1663,6 +1696,12 @@ class ProductionReadinessService:
                 key = "quality_" + "_".join(path.relative_to(project_root).with_suffix("").parts)
                 reports[key] = payload
 
+        diagnostic_scenes = [scene.scene_number for scene in (getattr(project, "scenes", []) or [])
+                             if is_diagnostic_media(getattr(scene, "image_path", None))]
+        if diagnostic_scenes:
+            warnings.append(ReadinessIssue("diagnostic_keyframes_preview_only",
+                "Regenerate production keyframes for preview-only scenes: " + ", ".join(map(str, diagnostic_scenes)),
+                severity="warning"))
         invalidate_quality_reports_without_current_media(
             reports,
             sorted(getattr(project, "scenes", []) or [], key=lambda scene: scene.scene_number),

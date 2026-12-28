@@ -178,7 +178,7 @@ export const characterApi = {
   },
 
   getAssetPack: async (projectId: number, characterId: number) => {
-    return apiClient.get<never, {character_id: number; status: string; asset_pack: Record<string, any>}>(
+    return apiClient.get<never, {character_id: number; status: string; asset_pack: Record<string, any>; turnaround?: { status?: string; verified_views?: string[]; missing?: string[]; stale?: string[]; review_issues?: Record<string,string>; views?: Record<string,string> }}>(
       `/projects/${projectId}/characters/${characterId}/asset-pack`
     );
   },

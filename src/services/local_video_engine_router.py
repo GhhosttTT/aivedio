@@ -28,6 +28,12 @@ LOCAL_VIDEO_PRECISIONS = frozenset({"bf16", "fp16", "fp8", "fp6", "fp4", "int8"}
 # or driven-motion engine merely by setting booleans in the registry.
 LOCAL_VIDEO_MODEL_CAPABILITY_POLICY = {
     "svd_legacy": (),
+    # LTXV accepts an input image, but the local 2B workflow does not have
+    # FaceID, multi-keyframe, or a temporal identity lock. Treating that image
+    # as an identity guarantee would route dialogue close-ups into a model that
+    # we have already observed drifting from profile to frontal faces.
+    "ltxv_2b_preview": ("motion_control",),
+    "wan_2_1_i2v_preview": ("identity_reference", "motion_control"),
     "wan_2_2_ti2v_5b": ("identity_reference",),
     "wan_2_2_i2v_14b": ("identity_reference",),
     "wan_2_2": (),

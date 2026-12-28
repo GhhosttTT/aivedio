@@ -9,6 +9,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from src.api.dependencies import require_project_access
 from src.api.schemas import (
@@ -229,12 +230,19 @@ def plan_character_identity(
             if spec
         ]
         current_spec = load_identity_spec(character.visual_description)
-        spec = current_spec or service.build_identity_spec(
-            name=character.name,
-            role=character.description or "",
-            personality=character.personality or "",
-            project_id=project_id,
-            existing_specs=existing_specs,
+        # An explicit update request is a re-plan, not a read operation. This
+        # matters when the script's casting anchors changed after an earlier
+        # generic identity bible was saved.
+        spec = (
+            service.build_identity_spec(
+                name=character.name,
+                role=character.description or "",
+                personality=character.personality or "",
+                project_id=project_id,
+                existing_specs=existing_specs,
+            )
+            if request.update_character or not current_spec
+            else current_spec
         )
         spec["identity_anchor"] = service.identity_anchor(spec)
         prompt_pack = service.prompt_pack(spec, request.target_languages)
@@ -400,8 +408,18 @@ def generate_turnaround_album(
         if not identity_spec:
             raise HTTPException(status_code=409, detail="请先生成角色身份方案，再生成立体画册")
         from src.utils.storage import storage_manager
-        save_dir = storage_manager.base_path / "characters" / str(project_id) / str(character_id) / "turnaround_generated"
-        references = get_character_manager().get_character_references(character_id, project_id)
+        save_dir = (storage_manager.base_path / "characters" / str(project_id) / str(character_id)
+                    / "turnaround_generated" / f"run-{uuid4().hex}")
+        manager = get_character_manager()
+        if request.freeze_album:
+            pack = manager.validate_character_asset_pack(character_id, project_id, identity_spec,
+                                                         personality=character.personality)
+            manifest = pack.get("manifest") or {}
+            references = manifest.get("reference_paths") or []
+            if pack.get("status") != "valid" or not references:
+                raise HTTPException(status_code=409, detail="请先审核并冻结当前角色主参考，再生成立体画册")
+        else:
+            references = manager.get_character_references(character_id, project_id)
         result = CharacterReferenceAutoGenerator().generate_turnaround_album(
             character_name=character.name,
             role=character.description or "short-drama character",
@@ -410,11 +428,25 @@ def generate_turnaround_album(
             save_dir=str(save_dir),
             identity_spec=identity_spec,
             identity_reference_image=references[0] if references else None,
+            review_front=request.freeze_album,
         )
         if not result.get("success"):
-            raise HTTPException(status_code=500, detail=result.get("message", "立体画册生成失败"))
+            error_type = result.get("error_type")
+            detail = result.get("message", "立体画册生成失败")
+            if error_type == "quality_gate":
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=detail)
         album = None
         if request.freeze_album:
+            unreviewed = [
+                view for view, report in result.get("quality_reports", {}).items()
+                if isinstance(report, dict) and report.get("status") == "not_reviewed"
+            ]
+            if unreviewed:
+                raise HTTPException(
+                    status_code=409,
+                    detail="以下角色视角尚未单独审核，不能自动冻结：" + ", ".join(unreviewed),
+                )
             try:
                 album = CharacterTurnaroundAlbumService().freeze_album(
                     character=character,
@@ -432,9 +464,15 @@ def generate_turnaround_album(
         )
     except HTTPException:
         raise
+    except ReviewError as exc:
+        logger.warning(f"角色立体画册质量门禁未通过: {exc}")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"自动生成角色立体画册失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"自动生成角色立体画册失败: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="自动生成角色立体画册失败：内部错误，请查看服务日志",
+        ) from e
 
 
 @router.post("/{character_id}/freeze-asset-pack", response_model=CharacterAssetPackResponse)
@@ -508,10 +546,25 @@ def get_character_asset_pack(
     if not character:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"角色不存在: {character_id}")
     asset_pack = get_character_manager().get_character_asset_pack(character_id, project_id) or {}
+    album_service = CharacterTurnaroundAlbumService()
+    album = album_service.validate_album(character)
+    historical = album.get("manifest") or {}
+    historical_views = historical.get("views") if isinstance(historical.get("views"), dict) else {}
+    root = album_service._album_path(project_id, character_id).parent.resolve()
+    accessible = {}
+    for view, item in historical_views.items():
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        try:
+            path = album_service._owned_image(root, item["path"])
+            accessible[view] = str(path)
+        except (OSError, ValueError):
+            continue
     return CharacterAssetPackResponse(
         character_id=character_id,
         status=str(asset_pack.get("status") or "missing"),
         asset_pack=asset_pack,
+        turnaround={**{key: album.get(key) for key in ("status", "verified_views", "missing", "stale", "review_issues")}, "views": accessible},
     )
 
 

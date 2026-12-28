@@ -34,6 +34,31 @@ function unauthorized(config: any) {
     return error;
 }
 
+describe('project reads', () => {
+    it('coalesces concurrent playback and download links and releases settled reads', async () => {
+        const { apiClient, projectApi } = await loadClient();
+        const get = vi.spyOn(apiClient, 'get').mockResolvedValue({url: '/media/clip'});
+        const urls = await Promise.all([projectApi.mediaUrl(6, 'clip'), projectApi.mediaUrl(6, 'clip', true)]);
+        expect(get).toHaveBeenCalledTimes(1);
+        expect(urls[0]).not.toContain('download');
+        expect(urls[1]).toContain('download=true');
+        await projectApi.mediaUrl(6, 'clip');
+        expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries a short rate limit once for a read and never repeats a submission', async () => {
+        const {apiClient} = await loadClient();
+        const fail = vi.fn(async (config: any) => {
+            throw Object.assign(new Error('busy'), {config, response: {status: 429, data: {retry_after: 0.01}}});
+        });
+        apiClient.defaults.adapter = fail;
+        await expect(apiClient.get('/projects/6')).rejects.toThrow('busy');
+        expect(fail).toHaveBeenCalledTimes(2);
+        await expect(apiClient.post('/projects/6/produce')).rejects.toThrow('busy');
+        expect(fail).toHaveBeenCalledTimes(3);
+    });
+});
+
 describe('refresh interceptor', () => {
     beforeEach(() => {
         vi.unstubAllGlobals();
@@ -80,5 +105,29 @@ describe('refresh interceptor', () => {
         expect(results.every((result) => result.status === 'rejected')).toBe(true);
         expect(useAuthStore.getState().isAuthenticated).toBe(false);
         expect((window.location as any).href).toBe('/login');
+    });
+});
+
+
+describe('readiness request lifecycle', () => {
+    it('does not retry an aborted old engine check, and sends the new engine options', async () => {
+        const {apiClient, projectApi} = await loadClient();
+        const controller = new AbortController();
+        const fail = vi.fn(async (config: any) => {
+            throw Object.assign(new Error('busy'), {config, response: {status:429, data:{retry_after:0.01}}});
+        });
+        apiClient.defaults.adapter = fail;
+        const request = projectApi.productionReadiness(6, true, 'local_comfyui', 'old-model',
+            undefined, undefined, undefined, undefined, controller.signal);
+        setTimeout(() => controller.abort(), 0);
+        await expect(request).rejects.toThrow();
+        expect(fail).toHaveBeenCalledTimes(1);
+        const success = vi.fn(async (config: any) => ({data:{status:'blocked'}, status:200,
+            statusText:'OK', headers:{}, config}));
+        apiClient.defaults.adapter = success;
+        const result = await projectApi.productionReadiness(6, true, 'local_comfyui', 'new-model');
+        expect(result.status).toBe('blocked');
+        expect(success).toHaveBeenCalledTimes(1);
+        expect(success.mock.calls[0][0].params.model_override).toBe('new-model');
     });
 });

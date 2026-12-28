@@ -20,6 +20,7 @@ from typing import Iterable
 from src.config import settings
 from src.models.shot_specification import ShotSpecification
 from src.services.motion_tracks import track_frame_count
+from src.services.screen_direction import SCREEN_NEGATIVE, detail_beat, gaze_lift, prop_beat, screen_direction
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -94,8 +95,8 @@ class VideoDirectorService:
         "knock", "run", "walk", "push", "pull", "turn", "fight", "chase", "handoff", "hand over",
     )
     EMOTION_TERMS = (
-        "哭", "笑", "愣", "惊", "怒", "尴尬", "羞", "沉默", "看着", "凝视",
-        "smile", "cry", "stare", "hesitate", "shock", "angry", "embarrassed",
+        "哭", "笑", "愣", "惊", "怒", "尴尬", "羞", "沉默", "看着", "凝视", "抬眼", "垂眼",
+        "smile", "cry", "stare", "hesitate", "shock", "angry", "embarrassed", "raise", "glance",
         "reaction", "react", "listening", "absorbing",
     )
     PROP_TERMS = (
@@ -166,11 +167,18 @@ class VideoDirectorService:
             return duration, fps, ltx_frames(duration, fps)
         return duration, fps, max(8, math.ceil(duration * fps))
 
-    def plan_scene(self, scene, project_id: int | None = None, visible_characters: Iterable[dict] = ()) -> VideoShotPlan:
+    def plan_scene(self, scene, project_id: int | None = None, visible_characters: Iterable[dict] = (),
+                   story_contract: dict | None = None) -> VideoShotPlan:
         visual = (scene.visual_description or "").strip()
         prompt = (scene.image_prompt or visual).strip()
         dialogue = (scene.dialogue or "").strip()
         visible = list(visible_characters or [])
+        story = story_contract if isinstance(story_contract, dict) else {}
+        speaker = str(story.get("speaker") or "").strip()
+        cast = [str(item.get("name") or "").strip() for item in visible]
+        known_speaker = bool(cast and all(cast) and speaker.lower() not in NO_DIALOGUE_MARKERS
+                             and dialogue.lower() not in NO_DIALOGUE_MARKERS)
+        listening = known_speaker and speaker not in cast
         raw_spec = getattr(scene, "shot_spec", None)
         specification = ShotSpecification.model_validate(raw_spec) if isinstance(raw_spec, dict) else None
         visual_style = self._visual_style_prompt(project_id)
@@ -182,20 +190,30 @@ class VideoDirectorService:
             if specification and specification.shot_role
             else self._shot_role(visual, prompt, dialogue)
         )
+        if (
+            shot_role == "establishing"
+            and not (specification and specification.shot_role)
+            and visible
+            and not self._contains_any(visual or prompt, ("wide shot", "establishing shot", "全景", "空镜"))
+        ):
+            shot_role = "emotion_reaction"
         action_intensity = self._action_intensity(visual, prompt)
         if specification and specification.action_intensity:
             action_intensity = specification.action_intensity
         duration, fps, num_frames = self._timing(scene, dialogue, shot_role, specification)
         audio_duration = getattr(scene, "audio_duration", None)
         motion, noise = self._motion_params(shot_role, action_intensity)
-        spatial_plan = self._spatial_plan(prompt or visual, shot_role, visible)
+        screen = screen_direction(visual, len(visible))
+        spatial_plan = self._spatial_plan(visual if screen else prompt or visual, shot_role, visible)
         camera_movement = self._camera_movement(shot_role, action_intensity)
+        if screen:
+            camera_movement = "locked camera, preserve the display and eyeline"
         if specification and specification.camera_movement:
             camera_movement = specification.camera_movement
         if specification and specification.camera_intensity:
             camera_movement += f" (camera intensity: {specification.camera_intensity})"
         framing = str(spatial_plan.get("shot_scale") or "medium shot")
-        performance_direction = self._performance_direction(shot_role)
+        performance_direction = self._performance_direction("emotion_reaction" if listening else shot_role)
         if specification:
             performance_direction = self._append_sentence(performance_direction, specification.direction_text())
         edit_intent = self._edit_intent(shot_role, action_intensity)
@@ -212,7 +230,7 @@ class VideoDirectorService:
             visible,
             spatial_plan,
             visual_style,
-            dialogue=dialogue,
+            dialogue="" if listening else dialogue,
             camera_movement=camera_movement,
             framing=framing,
             performance_direction=performance_direction,
@@ -223,6 +241,25 @@ class VideoDirectorService:
             camera_movement=camera_movement,
             edit_intent=edit_intent,
         )
+        def story_value(key: str) -> str:
+            value = story.get(key)
+            return value.strip()[:500] if isinstance(value, str) else ""
+
+        action = story_value("single_action")
+        start = story_value("precondition")
+        ending = story_value("result_state")
+        # Lead with observable facts so truncated text conditioning still covers the shot.
+        beats = [f"{label}: {value}." for label, value in (
+            ("Starting state", start), ("One action", action), ("End state", ending)
+        ) if value]
+        if beats:
+            director_prompt = " ".join([*beats, director_prompt])
+        for key, label in (("trigger", "Trigger"), ("obstacle", "Conflict")):
+            value = story_value(key)
+            if value:
+                director_prompt = self._append_sentence(director_prompt, f"{label}: {value}")
+        if ending:
+            end_frame_prompt = self._append_sentence(end_frame_prompt, f"End state: {ending}")
         mid_frame_prompt = self._mid_frame_prompt(
             prompt or visual,
             shot_role,
@@ -233,6 +270,17 @@ class VideoDirectorService:
             performance_direction=performance_direction,
             camera_movement=camera_movement,
         )
+        if screen:
+            mid_frame_prompt = f"{screen}. {mid_frame_prompt}"
+        coverage = ""
+        if listening:
+            coverage = "Offscreen dialogue. Show only the silent listener(s), lips closed. No one enters frame."
+        elif known_speaker:
+            coverage = f"Only {speaker} speaks. Keep any other visible mouths closed."
+        if coverage:
+            director_prompt = f"{coverage} {director_prompt}"
+            mid_frame_prompt = f"{coverage} {mid_frame_prompt}"
+            end_frame_prompt = f"{coverage} {end_frame_prompt}"
         temporal_keyframes = self._temporal_keyframe_plan(
             mid_frame_prompt,
             shot_role=shot_role,
@@ -257,11 +305,28 @@ class VideoDirectorService:
                 "; ".join(ending_states + ending_assets + specification.continuity_constraints),
             )
         negative_prompt = self._negative_prompt(project_id, shot_aesthetic)
+        if listening:
+            negative_prompt = f"talking, moving lips, extra faces, people entering frame, {negative_prompt}"
+        prop = (
+            detail_beat(visual, len(visible), action)
+            or prop_beat(action or visual, len(visible))
+            or gaze_lift(action or visual, visual, len(visible))
+        )
+        if prop and not screen:
+            director_prompt = f"{prop.motion} {director_prompt}"
+            end_frame_prompt = f"{prop.ending}. {end_frame_prompt}"
+            negative_prompt = f"{prop.negative}, {negative_prompt}"
+        if screen:
+            director_prompt = f"{screen}. Eyes settle on the display, head stays turned away from camera. " + director_prompt
+            negative_prompt = f"{SCREEN_NEGATIVE}, {negative_prompt}"
+            end_frame_prompt = f"{screen}. {end_frame_prompt}"
         notes = [
             "single continuous shot",
             "preserve the source keyframe identity and layout",
             "avoid introducing new people, props, or scene changes",
         ]
+        if any(story_value(key) for key in ("precondition", "trigger", "obstacle", "single_action", "result_state")):
+            notes.append("story cause-action-result contract supplied from current project script")
         if project_id is not None:
             notes.append(f"project_id={project_id}")
         if isinstance(audio_duration, (int, float)) and audio_duration > 0:
@@ -304,6 +369,7 @@ class VideoDirectorService:
         preserve_audio: bool = False,
         preserve_provider_quality: bool = False,
         trim_guide_padding: bool = False,
+        audio_source: str | None = None,
     ) -> str:
         """Convert generated clips to production preview settings when possible."""
         if not settings.GENERATION_VIDEO_POSTPROCESS:
@@ -370,14 +436,14 @@ class VideoDirectorService:
                 ]
         minimum = target_duration or settings.GENERATION_VIDEO_TARGET_SECONDS
         if trim_guide_padding:
-            # Union Control duplicates the final guide frame to fit the 8k+1 latent.
+            # Local models quantize output length to their latent-frame grid.
             # Trim at the delivery rate, after any fps conversion.
             output_fps = (
                 source_geometry[2] if preserve_provider_quality and source_geometry
                 else settings.GENERATION_VIDEO_OUTPUT_FPS
             )
             if not output_fps or output_fps <= 0:
-                raise ValueError("Union Control requires a known output frame rate")
+                raise ValueError("Frame-accurate trimming requires a known output frame rate")
             filters.append(f"trim=end_frame={max(1, round(minimum * output_fps))}")
         if duration < minimum:
             shortage = minimum - duration
@@ -394,10 +460,15 @@ class VideoDirectorService:
         filters.append(f"format={output_pixel_format}")
         command = [
             "ffmpeg", "-y", "-v", "error", "-i", str(source),
-            "-vf", ",".join(filters),
-            "-map", "0:v:0",
         ]
-        if preserve_audio:
+        if audio_source:
+            if not Path(audio_source).is_file():
+                raise ValueError("Dialogue audio file does not exist")
+            command.extend(["-i", str(audio_source)])
+        command.extend(["-vf", ",".join(filters), "-map", "0:v:0"])
+        if audio_source:
+            command.extend(["-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"])
+        elif preserve_audio:
             command.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"])
         else:
             command.append("-an")
@@ -549,6 +620,9 @@ class VideoDirectorService:
         else:
             camera_angle = "eye-level angle"
 
+        screen = screen_direction(prompt, len(names))
+        if screen:
+            camera_angle = "over the shoulder, " + camera_angle
         slots = ["frame left", "frame right", "center", "background left", "background right"]
         positions = {}
         for index, name in enumerate(names):
@@ -556,15 +630,17 @@ class VideoDirectorService:
             if explicit_position:
                 positions[name] = explicit_position
             elif len(names) == 1:
-                positions[name] = "center foreground"
+                positions[name] = "edge of frame" if screen else "center foreground"
             else:
                 positions[name] = slots[index % len(slots)]
         eyelines = {
             name: direction
             for name in names
-            if (direction := self._explicit_eyeline_direction(prompt, name))
+            if (direction := self._explicit_eyeline_direction(prompt, name, names))
         }
-        prop_focus = self._prop_focus(prompt)
+        if screen:
+            eyelines.setdefault(names[0], "toward the monitor in front")
+        prop_focus = "computer display" if screen else self._prop_focus(prompt)
         axis = "keep a fixed 180-degree screen direction; do not flip left/right positions"
         continuity = (
             f"{shot_scale}, {camera_angle}; "
@@ -618,9 +694,15 @@ class VideoDirectorService:
         return ""
 
     @staticmethod
-    def _explicit_eyeline_direction(prompt: str, character_name: str) -> str:
+    def _explicit_eyeline_direction(prompt: str, character_name: str, cast=()) -> str:
         text = str(prompt or "").lower()
         name = re.escape(str(character_name or "").lower())
+        if len(cast) > 1:
+            # Never attach the next actor's gaze to an earlier name in the same sentence.
+            names = "|".join(re.escape(n.lower()) for n in sorted(cast, key=len, reverse=True))
+            segments = re.split(f"({names})", text)
+            text = "。".join(segments[i] + segments[i+1] for i in range(1, len(segments), 2)
+                            if segments[i] == character_name.lower())
         for direction in ("screen right", "screen left"):
             if re.search(
                 rf"{name}[^.;，。]{{0,100}}(?:look(?:s|ing)?|eyeline|gaze|看向|望向)\s*(?:toward\s*)?{direction}",

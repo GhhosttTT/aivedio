@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from src.services.dialogue_voice_binding import voice_binding_error
+from src.tasks.audio_tasks import has_spoken_dialogue
 from src.utils.media_quality_paths import (
     existing_audio_quality_report_path,
     existing_subtitle_quality_report_path,
@@ -69,7 +71,7 @@ class DialogueDeliveryAuditService:
 
     def audit(self, scenes: list) -> DialogueDeliveryAuditReport:
         ordered = sorted(scenes or [], key=lambda scene: scene.scene_number)
-        dialogue_scenes = [scene for scene in ordered if str(getattr(scene, "dialogue", "") or "").strip()]
+        dialogue_scenes = [scene for scene in ordered if has_spoken_dialogue(getattr(scene, "dialogue", None))]
         if not dialogue_scenes:
             return DialogueDeliveryAuditReport("not_applicable", 0, 0, 0, [], [])
         has_any_asset = any(
@@ -120,6 +122,10 @@ class DialogueDeliveryAuditService:
                     issues,
                 )
             if voice_report:
+                if hasattr(scene, "character_name"):
+                    error = voice_binding_error(scene, voice_report)
+                    if error:
+                        issues.append(self._issue(number, "wrong_voice_binding", error))
                 voice_identity = voice_report.get("voice_identity")
                 if isinstance(voice_identity, dict):
                     speaker = str(
@@ -162,6 +168,10 @@ class DialogueDeliveryAuditService:
             report["subtitle_cues"] = len(cues)
             cues_count += len(cues)
             if subtitle_quality is not None:
+                if "source_audio_sha256" in subtitle_quality and (
+                    not voice_report or subtitle_quality["source_audio_sha256"] != voice_report.get("audio_sha256")
+                ):
+                    issues.append(self._issue(number, "stale_subtitle_audio", "Subtitle timing belongs to different dialogue audio."))
                 if subtitle_quality.get("status") != "passed":
                     issues.append(self._issue(
                         number,

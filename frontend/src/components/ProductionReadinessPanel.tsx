@@ -21,7 +21,9 @@ export function ProductionReadinessPanel({
     const warning = status === 'needs_review';
     const Icon = blocked ? ShieldAlert : warning ? AlertTriangle : CheckCircle2;
     const label = blocked ? '生产被阻断' : warning ? '可草稿生成，正式成片需复查' : report ? '生产就绪' : '检查中';
-    const issues = [...(report?.blockers || []), ...(report?.warnings || [])].slice(0, 5);
+    const explained = new Set(report?.repair_actions?.slice(0, 8).map(item => item.reason));
+    const issues = [...(report?.blockers || []), ...(report?.warnings || [])]
+        .filter(issue => !explained.has(issue.message)).slice(0, 5);
     const script = report?.checks.script;
     const storyRhythm = report?.checks.story_rhythm;
     const storyRoom = report?.checks.story_room;
@@ -36,16 +38,27 @@ export function ProductionReadinessPanel({
     const spatial = report?.checks.spatial_continuity;
     const reviewer = report?.checks.reviewer;
     const workflowProfile = report?.checks.workflow_profile;
+    const videoEngine = report?.checks.video_engine as any;
+    const localModel = videoEngine?.workflow?.local_model as any;
+    const workflowChecks = videoEngine?.workflow?.checks as any;
     const qualityGates = workflowProfile?.profile?.quality_gates || {};
     const capabilityEvidence = workflowProfile?.profile?.capability_evidence || {};
     const missingCapabilities = workflowProfile?.missing_capabilities || [];
+    const workflowLabels: Record<string, string> = {
+        pose_control: '姿态控制', depth_control: '深度控制', profile_file: '尚未保存工作流配置',
+        spatial_asset_contract: '场景素材绑定', spatial_control_references: '空间参考图', spatial_plan: '空间计划',
+        face_repair: '人脸修复', motion_control: '运动控制', character_identity: '角色一致性',
+        candidate_review: '候选图审核', first_last_frame_video: '首尾帧控制', upscale: '画面放大', spatial_control: '空间控制',
+    };
+    const missingSetup = [...new Set([...missingCapabilities, ...(workflowProfile?.image_spatial_contract?.missing_groups || [])])];
+    const setupText = missingSetup.map(name => workflowLabels[name] || name).join('、');
+    const needsCharacters = report?.blockers?.some(item => item.code === 'missing_character_turnaround_album');
     const profileGaps = [
         ...(workflowProfile?.missing || []),
         ...(workflowProfile?.stale || []),
         ...(workflowProfile?.quality_budget_issues || []),
     ];
     const sampleValidation = report?.checks.sample_validation;
-    const videoEngine = report?.checks.video_engine;
     const localVideoModel = videoEngine?.local_model;
     const qualityScorecard = sampleValidation?.quality_scorecard;
     const scorecardFocus = sampleValidation?.checks?.quality_scorecard_next_focus || qualityScorecard?.next_focus;
@@ -89,6 +102,32 @@ export function ProductionReadinessPanel({
                 <Metric label="视频引擎" value={videoEngine?.status || '未预检'}/>
                 <Metric label="本地模型" value={localVideoModel?.label || localVideoModel?.profile || '未识别'}/>
             </div>
+            {localModel && (
+                <div className="wb-summary-actions" aria-label="本地视频模型能力">
+                    <div className="wb-row wb-between">
+                        <div>
+                            <h3>本地视频模型能力</h3>
+                            <p className="wb-muted">{localModel.display_name || localModel.model_family || '未分类工作流'} · {localModel.quality_tier || '未分级'}</p>
+                        </div>
+                        <span className={`wb-badge ${localModel.prompt_conditioned_motion && localModel.action_conditioning ? 'success' : ''}`}>
+                            {localModel.prompt_conditioned_motion && localModel.action_conditioning ? '可理解动作提示' : '仅关键帧动效'}
+                        </span>
+                    </div>
+                    <div className="wb-grid compact">
+                        <Metric label="首帧条件" value={localModel.start_frame_conditioning ? '已接入' : '缺失'}/>
+                        <Metric label="末帧条件" value={localModel.end_frame_conditioning ? '已接入' : '未接入'}/>
+                        <Metric label="连续性" value={workflowChecks?.has_continuity_reference_placeholder ? '已接入' : '未接入'}/>
+                        <Metric label="参考范围" value={localModel.reference_conditioning_scope === 'start_end_frames' ? '仅首末帧' : localModel.arbitrary_reference_images ? '任意多参考' : '未接入'}/>
+                        <Metric label="原生音频" value={localModel.native_audio ? '支持' : '独立音频链路'}/>
+                    </div>
+                    {(localModel.warnings || []).slice(0, 4).map((item: string) => (
+                        <div className="wb-issue warning" key={item}><span>模型边界</span><p>{item}</p></div>
+                    ))}
+                    {(videoEngine?.workflow?.warnings || []).slice(0, 4).map((item: string) => (
+                        <div className="wb-issue warning" key={item}><span>工作流边界</span><p>{item}</p></div>
+                    ))}
+                </div>
+            )}
             {characters?.missing_voice_profiles?.length ? (
                 <div className="wb-summary-actions">
                     <div className="wb-row wb-between">
@@ -280,11 +319,11 @@ export function ProductionReadinessPanel({
                     </div>
                     {profileGaps.length > 0 && <div className="wb-issue blocker">
                         <span>Profile</span>
-                        <p>{profileGaps.slice(0, 8).join(' / ')}</p>
+                        <p>{profileGaps.slice(0, 8).map(k => workflowLabels[k] || k).join(' / ')}</p>
                     </div>}
                     {missingCapabilities.length > 0 && <div className="wb-issue blocker">
                         <span>能力</span>
-                        <p>{missingCapabilities.join(' / ')}</p>
+                        <p>{missingCapabilities.map(k => workflowLabels[k] || k).join('、')}</p>
                     </div>}
                     <div className="wb-grid compact">
                         {Object.entries(capabilityEvidence).slice(0, 8).map(([name, evidence]) => (
@@ -316,7 +355,7 @@ export function ProductionReadinessPanel({
                     {localVideoModel.reason && <div className="wb-issue warning">
                         <span>说明</span><p>{localVideoModel.reason}</p>
                     </div>}
-                    {localVideoModel.action_items?.slice(0, 3).map((item) => (
+                    {localVideoModel.action_items?.slice(0, 3).map((item: string) => (
                         <div className="wb-issue blocker" key={item}>
                             <span>处理</span><p>{item}</p>
                         </div>
@@ -363,8 +402,10 @@ export function ProductionReadinessPanel({
                     {readinessActions.slice(0, 8).map((item) => (
                         <div className={`wb-issue ${item.severity === 'warning' ? 'warning' : 'blocker'}`} key={item.action}>
                             <span>{item.scope === 'global_sample' ? '全局样片 · ' : ''}{item.severity === 'warning' ? '建议' : '阻断'} · {labelScorecardAction(item.action)}</span>
-                            <p>{item.recommendation} · {item.reason}{item.instructions ? ` · ${item.instructions}` : ''}</p>
-                            {item.scope !== 'global_sample' && isExecutableRepairAction(item.action) && (
+                            <p>{item.action === 'fix_workflow_profile' && setupText ? '当前工作流缺少' + setupText + '。补齐后才能保存配置。' : readinessReason(item.action, item.reason)}</p>
+                            {item.scope !== 'global_sample' && isExecutableRepairAction(item.action)
+                            && !(item.action === 'fix_workflow_profile' && missingSetup.length)
+                            && !(item.action === 'refreeze_spatial_plan' && needsCharacters) && (
                                 <button
                                     className="wb-button"
                                     disabled={loading}
@@ -403,6 +444,21 @@ function formatScenes(scenes: number[] | undefined): string {
     return scenes?.length ? scenes.join(', ') : '无';
 }
 
+function readinessReason(action: string, reason: string): string {
+    const details = reason.split(': ').slice(1).join(': ');
+    switch (action) {
+        case 'regenerate_turnaround_album': return `每位角色需要 8 张审核通过的参考图，涵盖正面、左右斜侧、侧面、背面、全身和两种表情。${details ? '涉及角色：' + details : ''}`;
+        case 'refreeze_spatial_plan': return '请先补齐角色参考图，再按当前分镜更新空间计划。';
+        case 'manual_review': return reason.includes('Start llama.cpp reviewer') ? '本地画面审核服务无响应，请检查服务状态后重试。' : reason;
+        case 'fix_workflow_profile': return '当前引擎缺少匹配的工作流配置，请核对模型、分辨率和实测能力。';
+        case 'run_real_gpu_sample_validation': return '请用当前模型生成样片，完成画面、动作和人工复核。单镜头试拍不能替代整套验收。';
+        case 'rewrite_short_drama_story_rhythm': return '检查开场冲突、情节升级与结尾悬念。';
+        case 'complete_topic_brief': return '补齐受众、平台、题材、开场钩子和目标地区。';
+        case 'complete_market_evidence': return '补充同类作品、差异点与预期指标。';
+        default: return reason;
+    }
+}
+
 function labelScorecardAction(action: string): string {
     const labels: Record<string, string> = {
         refine_prompt_composition: '优化构图/质感',
@@ -423,7 +479,10 @@ function labelScorecardAction(action: string): string {
         split_scene: '拆分复杂分镜',
         refreeze_spatial_plan: '重做空间计划',
         freeze_continuity_assets: '冻结连续性资产',
-        fix_workflow_profile: '修复 Workflow Profile',
+        fix_workflow_profile: '核对工作流配置',
+        manual_review: '人工复查',
+        complete_market_evidence: '补充市场依据',
+        regenerate_turnaround_album: '补齐角色多视图',
         run_real_gpu_sample_validation: '运行真实 GPU 样片验证',
     };
     return labels[action] || action;

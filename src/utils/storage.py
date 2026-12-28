@@ -20,6 +20,14 @@ MAX_STORAGE_SIZE_GB = int(os.getenv("MAX_STORAGE_SIZE_GB", "500"))
 logger = logging.getLogger(__name__)
 
 
+def is_diagnostic_media(value: str | Path | None) -> bool:
+    """The reserved media_smoke directory contains previews, never production evidence."""
+    if not value:
+        return False
+    path = Path(value)
+    return any(part.casefold() == 'media_smoke' for part in (*path.parts, *path.resolve().parts))
+
+
 class StorageManager:
     """文件存储管理器"""
     

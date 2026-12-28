@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from src.config import settings
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 
 MIN_REVIEW_EVIDENCE_CHARS = 12
 
@@ -418,7 +419,7 @@ def _requires_video_performance(scene: dict) -> bool:
         dialogue = str(shot_plan.get("dialogue") or scene.get("dialogue") or "").strip()
         # An establishing shot can still carry spoken dialogue. In that case
         # lip/action reaction quality is a production requirement too.
-        if role and (role != "establishing" or dialogue):
+        if role and (role != "establishing" or dialogue.lower() not in NO_DIALOGUE_MARKERS):
             return True
     return False
 
@@ -432,7 +433,7 @@ def video_performance_gate(review: dict, scene: dict) -> dict | None:
     min_score = settings.GENERATION_VIDEO_PERFORMANCE_MIN_SCORE
     dialogue = str(scene.get("dialogue") or "").strip() if isinstance(scene, dict) else ""
     required_features = list(VIDEO_PERFORMANCE_FEATURES)
-    if dialogue:
+    if dialogue.lower() not in NO_DIALOGUE_MARKERS:
         required_features.extend(VIDEO_DIALOGUE_PERFORMANCE_FEATURES)
     for feature in required_features:
         scores[feature] = _feature_score_or_missing(
@@ -586,13 +587,13 @@ def attach_final_composition_finishing_gate(batch: dict, scene: dict) -> None:
     batch["final_composition_finishing_score"] = gate["average"] if gate["status"] == "passed" else 0.0
 
 
-def _encoded_images(images) -> list[str]:
+def _encoded_images(images, max_edge: int = 768) -> list[str]:
     from PIL import Image
     encoded = []
     for path in images:
         with Image.open(path) as image:
             image = image.convert("RGB")
-            image.thumbnail((768, 768))
+            image.thumbnail((max_edge, max_edge))
             buffer = io.BytesIO()
             image.save(buffer, format="JPEG", quality=90)
             encoded.append(base64.b64encode(buffer.getvalue()).decode())
@@ -648,21 +649,349 @@ class LocalReviewer:
 class LlamaCppReviewer:
     """llama.cpp OpenAI-compatible local review endpoint; no cloud API key is required."""
 
+    @staticmethod
+    def _normalize_model_json(value):
+        """Remove harmless wrapper metadata without inventing review scores.
+
+        Small local VLMs sometimes echo a schema/model label or attach a scene
+        number to a score object. Keep the strict Pydantic validation for all
+        required fields and evidence; only remove metadata that cannot carry a
+        judgement. Issue objects deliberately keep their scene number.
+        """
+        if isinstance(value, list):
+            return [LlamaCppReviewer._normalize_model_json(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        aliases = {
+            "Evidence": "evidence",
+            "Score": "score",
+            "ReviewedFrames": "reviewed_frames",
+            "SceneNumber": "scene_number",
+        }
+        normalized = {
+            aliases.get(key, key): LlamaCppReviewer._normalize_model_json(item)
+            for key, item in value.items()
+            if key not in {"type", "Type"}
+        }
+        for key, item in list(normalized.items()):
+            if key == "issues" or not isinstance(item, dict):
+                continue
+            if "score" in item and "scene_number" in item:
+                item.pop("scene_number", None)
+        return normalized
+
+    @staticmethod
+    def _recover_incomplete_frame_review(value, schema, payload):
+        """Turn a partial local-VLM response into an explicit failing review.
+
+        Missing required dimensions are zeroed with evidence explaining that
+        the reviewer omitted them. This fails the quality gate closed while
+        keeping repair classification actionable.
+        """
+        if schema.__name__ != "FrameReview" or not isinstance(value, dict):
+            return None
+        required_scores = (
+            "story_match", "composition", "aesthetic_quality", "visual_integrity",
+            "facial_identity", "identity_consistency", "temporal_consistency",
+        )
+        recovered = dict(value)
+        for key in required_scores:
+            item = recovered.get(key)
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("score"), int)
+                or not isinstance(item.get("evidence"), str)
+            ):
+                recovered[key] = {
+                    "score": 0,
+                    "evidence": f"Local reviewer omitted required dimension: {key}; manual review is required.",
+                }
+        temporal_window = payload.get("temporal_window") if isinstance(payload, dict) else {}
+        sample_indices = temporal_window.get("sample_indices") if isinstance(temporal_window, dict) else []
+        recovered["reviewed_frames"] = recovered.get("reviewed_frames") or [
+            int(index) for index in sample_indices if isinstance(index, int)
+        ]
+        recovered["issues"] = recovered.get("issues") if isinstance(recovered.get("issues"), list) else []
+        scene_number = 1
+        scene_payload = payload.get("scene") if isinstance(payload, dict) else {}
+        if isinstance(scene_payload, dict) and isinstance(scene_payload.get("scene_number"), int):
+            scene_number = max(1, int(scene_payload["scene_number"]))
+        recovered["issues"].append({
+            "severity": "major",
+            "reason": "Local reviewer returned an incomplete schema; required quality dimensions were not reliably assessed.",
+            "scene_number": scene_number,
+        })
+        try:
+            return schema.model_validate(LlamaCppReviewer._normalize_model_json(recovered))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _recover_incomplete_image_review(value, schema, payload):
+        """Normalize a partial image review while keeping the gate closed.
+
+        Small vision models often return only ``issues`` and flat numeric
+        platform scores. Those values are useful diagnostics, but they are not
+        an auditable review because the required dimensions and evidence are
+        missing. Convert the response into a valid, explicitly failing
+        ``ImageReview`` instead of silently falling back to technical metrics.
+        """
+        if schema.__name__ != "ImageReview" or not isinstance(value, dict):
+            return None
+
+        recovered = dict(value)
+        required_scores = (
+            "prompt_alignment",
+            "composition",
+            "aesthetic_quality",
+            "visual_integrity",
+            "identity_consistency",
+        )
+        missing_dimensions = []
+        for key in required_scores:
+            item = recovered.get(key)
+            valid = (
+                isinstance(item, dict)
+                and isinstance(item.get("score"), int)
+                and not isinstance(item.get("score"), bool)
+                and 0 <= item["score"] <= 5
+                and isinstance(item.get("evidence"), str)
+                and len(item["evidence"].strip()) >= MIN_REVIEW_EVIDENCE_CHARS
+            )
+            if not valid:
+                missing_dimensions.append(key)
+                recovered[key] = {
+                    "score": 0,
+                    "evidence": (
+                        f"Local reviewer omitted auditable evidence for {key}; "
+                        "manual review is required."
+                    ),
+                }
+
+        scene_payload = payload.get("scene") if isinstance(payload, dict) else {}
+        scene_number = 1
+        if isinstance(scene_payload, dict) and isinstance(scene_payload.get("scene_number"), int):
+            scene_number = max(1, int(scene_payload["scene_number"]))
+
+        visible_characters = scene_payload.get("visible_characters", []) if isinstance(scene_payload, dict) else []
+        facial = recovered.get("facial_identity")
+        if not visible_characters:
+            recovered["facial_identity"] = None
+        elif not (
+            isinstance(facial, dict)
+            and isinstance(facial.get("score"), int)
+            and not isinstance(facial.get("score"), bool)
+            and 0 <= facial["score"] <= 5
+            and isinstance(facial.get("evidence"), str)
+            and len(facial["evidence"].strip()) >= MIN_REVIEW_EVIDENCE_CHARS
+        ):
+            missing_dimensions.append("facial_identity")
+            recovered["facial_identity"] = {
+                "score": 0,
+                "evidence": "No auditable facial identity evidence was returned; manual review is required.",
+            }
+
+        # A flat number is not evidence. Preserve the feature names but make
+        # every malformed feature fail closed instead of treating it as a pass.
+        for collection_key in (
+            "platform_aesthetic_scores",
+            "platform_reference_scores",
+            "character_distinctiveness_scores",
+            "turnaround_feature_scores",
+        ):
+            collection = recovered.get(collection_key)
+            if not isinstance(collection, dict):
+                continue
+            normalized = {}
+            for feature, item in collection.items():
+                if isinstance(item, dict):
+                    normalized[feature] = item
+                else:
+                    normalized[feature] = {
+                        "score": 0,
+                        "evidence": (
+                            f"Local reviewer returned no structured evidence for {feature}; "
+                            "manual review is required."
+                        ),
+                    }
+            recovered[collection_key] = normalized
+
+        candidate_index = payload.get("candidate_index", 1) if isinstance(payload, dict) else 1
+        recovered["reviewed_images"] = recovered.get("reviewed_images") or [int(candidate_index)]
+        if not isinstance(recovered.get("issues"), list):
+            recovered["issues"] = []
+        recovered["issues"].append({
+            "severity": "major",
+            "reason": (
+                "Local reviewer returned an incomplete image schema; missing dimensions: "
+                + (", ".join(missing_dimensions) if missing_dimensions else "structured feature evidence")
+            ),
+            "scene_number": scene_number,
+        })
+        try:
+            return schema.model_validate(LlamaCppReviewer._normalize_model_json(recovered))
+        except Exception:
+            return None
+
     def evaluate(self, instruction: str, payload: dict, schema, images=()):
         if "cloud" in settings.LOCAL_REVIEW_MODEL.lower():
             raise ReviewError("Configure a local llama.cpp model, not a cloud model")
-        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        response_schema = schema.model_json_schema()
+        if schema is FrameReview and isinstance(payload, dict):
+            window = payload.get("temporal_window")
+            indices = window.get("sample_indices") if isinstance(window, dict) else None
+            if isinstance(indices, list) and indices and all(type(index) is int for index in indices):
+                # Indices identify the images supplied by our sampler; they
+                # are not a visual judgment for the model to infer.
+                response_schema["properties"]["reviewed_frames"] = {"const": indices}
+        review_scene = payload.get("scene", {}) if isinstance(payload, dict) else {}
+        feature_groups = {}
+        if schema.__name__ == "ImageReview":
+            from src.services.image_quality_service import PLATFORM_AESTHETIC_FEATURES
+            from src.services.turnaround_quality import TURNAROUND_FEATURES
+
+            feature_groups = {
+                "platform_aesthetic_scores": PLATFORM_AESTHETIC_FEATURES,
+                "platform_reference_scores": PLATFORM_REFERENCE_FEATURES,
+            }
+            if isinstance(review_scene, dict):
+                view = review_scene.get("turnaround_view")
+                if isinstance(view, str) and view in TURNAROUND_FEATURES:
+                    feature_groups["turnaround_feature_scores"] = TURNAROUND_FEATURES[view]
+        elif schema is FrameReview:
+            shot_plan = review_scene.get("shot_plan") if isinstance(review_scene, dict) else None
+            # The model type is dict[str, Score], which is intentionally broad
+            # for forward compatibility. The production gate needs the known
+            # feature keys to be explicit so a partial object cannot pass as a
+            # complete video review.
+            feature_groups = {
+                "video_aesthetic_scores": VIDEO_AESTHETIC_FEATURES,
+                "platform_reference_scores": PLATFORM_REFERENCE_FEATURES,
+                "video_performance_scores": VIDEO_PERFORMANCE_FEATURES,
+            }
+            if isinstance(review_scene, dict) and review_scene.get("dialogue"):
+                feature_groups["video_performance_scores"] = (
+                    *VIDEO_PERFORMANCE_FEATURES, *VIDEO_DIALOGUE_PERFORMANCE_FEATURES,
+                )
+            if isinstance(shot_plan, dict) and shot_plan.get("shot_role") == "final_composed_short_drama":
+                feature_groups["episode_continuity_scores"] = EPISODE_CONTINUITY_FEATURES
+                feature_groups["final_composition_finishing_scores"] = FINAL_COMPOSITION_FINISHING_FEATURES
+        if feature_groups:
+            if isinstance(review_scene, dict) and _requires_character_distinctiveness(review_scene):
+                feature_groups["character_distinctiveness_scores"] = CHARACTER_DISTINCTIVENESS_FEATURES
+            for field, features in feature_groups.items():
+                # Replace the nullable anyOf entirely. llama.cpp may otherwise
+                # choose its unconstrained dictionary branch and omit scores.
+                response_schema["properties"][field] = {
+                    "type": "object",
+                    "properties": {key: {"$ref": "#/$defs/Score"} for key in features},
+                    "required": list(features),
+                    "additionalProperties": False,
+                }
+                if field not in response_schema["required"]:
+                    response_schema["required"].append(field)
+
+        def validate_features(review):
+            missing = [
+                f"{field}.{key}" for field, features in feature_groups.items()
+                for key in features if key not in (getattr(review, field, None) or {})
+            ]
+            if missing:
+                raise ValueError("Missing review scores: " + ", ".join(missing))
+            return review
+
+        if schema is FrameReview:
+            # The local 3B VLM shares a 4096-token context between image
+            # embeddings, the question and its answer. The full generic
+            # rubric plus a repeated schema can exhaust that context before
+            # the last frame is reviewed. The grammar below already carries
+            # the schema; keep only the actionable visual criteria here.
+            instruction = (
+                "Review the supplied chronological video frames against the reference and scene. "
+                "Compare the visible changes with story_contract for this time window. Name the relevant "
+                "prop, eye direction and action in story_match evidence. Head motion is not hand action. "
+                "Only require precondition at clip opening and result_state at clip ending. "
+                "Score story_match below 4 for contradictory blocking or missing required evidence. "
+                "For endpoints compare before and after; never infer intermediate motion or unreadable figures. "
+                "For each required score use 0-5 and concrete visible evidence. "
+                "Check story match, composition, visual defects and anatomy, face identity, "
+                "character disappearance, clothing, motion and continuity. "
+                "reviewed_frames must contain exactly the sample_indices. "
+                "List real issues with the scene number. Do not invent observations. "
+                "For video_aesthetic_scores assess skin_texture_stability, lighting_consistency, "
+                "color_grade_consistency, phone_readability, motion_smoothness, "
+                "background_stability, artifact_absence. For platform_reference_scores assess "
+                "seed_dance_gap, premium_casting, mobile_frame_value, production_design, "
+                "viewer_scroll_stop_appeal. For video_performance_scores assess "
+                "emotion_readability, gaze_intent, dialogue_reaction, body_language, action_intent; "
+                "when dialogue exists also assess visible_mouth_articulation and speech_timing. "
+                "Do not claim phoneme-accurate lip sync from still frames."
+            )
+            if isinstance(review_scene, dict) and _requires_character_distinctiveness(review_scene):
+                instruction += (
+                    " For character_distinctiveness_scores assess face_geometry_separation, "
+                    "hair_separation, wardrobe_separation, role_readability, no_same_face_casting."
+                )
+        elif schema.__name__ == "ImageReview":
+            # llama.cpp VLM shares its context window with the image tokens.
+            # The full rubric is useful for documentation, but repeating it
+            # alongside the JSON schema can make the server reject the request
+            # before inference. Keep the contract explicit and compact.
+            instruction = (
+                "Review the supplied character/reference image(s) and the candidate image. "
+                "Return one JSON object only. Score every required dimension from 0 to 5 and "
+                f"give visible evidence of at least {MIN_REVIEW_EVIDENCE_CHARS} characters. "
+                "reviewed_images must be exactly [candidate_index]. Compare the candidate to "
+                "the named reference image, checking face, apparent age, hairstyle, wardrobe, "
+                "pose/view angle, anatomy, lighting, composition and mobile short-drama quality. "
+                "Check the opening state, not the completed action. Check prop position, grip and gaze. "
+                "Reject a missing or cropped key prop, facing the viewer instead of a screen, "
+                "or writing instead of presenting a document. "
+                "Fill platform_aesthetic_scores with these keys: "
+                "skin_texture, lighting_quality, color_grade, phone_readability, "
+                "background_separation, production_polish, repair_artifacts_absent. "
+                "Fill platform_reference_scores with these keys: seed_dance_gap, premium_casting, "
+                "mobile_frame_value, production_design, viewer_scroll_stop_appeal. "
+                "These two platform score objects must never be omitted or null. "
+                "When turnaround_feature_scores is requested, assess view angle, facial features, "
+                "hairstyle silhouette, body proportion, wardrobe silhouette and wrong-angle risk. "
+                "When requested, turnaround_feature_scores must contain every required feature key; "
+                "For a back view facial_identity must be null; otherwise it must be scored. "
+                "Do not invent details that are not visible."
+            )
+            if "turnaround_feature_scores" in feature_groups:
+                instruction += " Required turnaround keys: " + ", ".join(feature_groups["turnaround_feature_scores"])
+        if schema is FrameReview and "episode_continuity_scores" in feature_groups:
+            instruction += (
+                " For episode_continuity_scores assess scene_order_coherence, screen_direction_continuity, "
+                "character_position_continuity, prop_continuity, cut_smoothness. "
+                "For final_composition_finishing_scores assess exposure_uniformity, skin_tone_uniformity, "
+                "color_grade_uniformity, sharpness_uniformity, subtitle_visual_integration, overall_finish_polish."
+            )
         instruction = (
             instruction
             + "\nReturn only one valid JSON object. Do not include markdown or commentary."
             + f"\nEvery evidence field must contain specific visible evidence with at least {MIN_REVIEW_EVIDENCE_CHARS} characters."
-            + "\nThe JSON must satisfy this schema:\n"
-            + schema_json
+            + ("" if feature_groups else "\nThe JSON must satisfy this schema:\n" + json.dumps(response_schema, ensure_ascii=False))
         )
-        payload_text = json.dumps(payload, ensure_ascii=False)
+        review_payload = payload
+        if schema.__name__ == "ImageReview" and isinstance(payload, dict):
+            # The diffusion prompt can contain several repeated identity
+            # anchors and negative-prompt fragments. It is useful for audit
+            # records, but it adds no visual evidence and can overflow the
+            # local VLM context alongside two image embeddings.
+            review_payload = dict(payload)
+            if isinstance(review_payload.get("prompt"), str):
+                review_payload["prompt"] = (
+                    "Use the structured scene identity and turnaround contract as the visual target; "
+                    "do not treat diffusion prompt wording as evidence."
+                )
+        payload_text = json.dumps(review_payload, ensure_ascii=False)
         if images:
             content = [{"type": "text", "text": payload_text}]
-            for encoded in _encoded_images(images):
+            # Leave room in the 4096-token local context for evidence and scores.
+            edge = min(672, max(224, int(896 / math.sqrt(len(images))))) if feature_groups else 768
+            for encoded in _encoded_images(images, max_edge=edge):
                 content.append({
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
@@ -678,7 +1007,7 @@ class LlamaCppReviewer:
             "temperature": 0,
             "stream": False,
             "max_tokens": 2000,
-            "response_format": {"type": "json_object"},
+            "response_format": {"type": "json_object", "schema": response_schema},
         }
         endpoint = settings.LOCAL_REVIEW_BASE_URL.rstrip("/")
         if not endpoint.endswith("/v1"):
@@ -694,7 +1023,82 @@ class LlamaCppReviewer:
         content = message.get("content", "")
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        return schema.model_validate_json(str(content).strip())
+        raw_content = str(content).strip()
+        try:
+            return validate_features(schema.model_validate_json(raw_content))
+        except Exception as exc:
+            try:
+                parsed = json.loads(raw_content)
+            except (TypeError, ValueError):
+                raise ReviewError(f"llama.cpp reviewer returned invalid JSON: {raw_content[:500]}") from exc
+            if isinstance(parsed, dict) and len(parsed) == 1:
+                wrapper_key = next(iter(parsed))
+                wrapper_names = {
+                    schema.__name__,
+                    schema.__name__.lower(),
+                    "frame_review",
+                    "story_review",
+                    "review",
+                }
+                if wrapper_key in wrapper_names and isinstance(parsed[wrapper_key], dict):
+                    parsed = parsed[wrapper_key]
+            normalized = self._normalize_model_json(parsed)
+            try:
+                return validate_features(schema.model_validate(normalized))
+            except Exception as normalized_exc:
+                # Small local VLMs occasionally emit a valid but incomplete
+                # summary. Give it one constrained retry before failing closed.
+                required_keys = ", ".join(schema.model_fields)
+                retry_instruction = (
+                    instruction
+                    + "\nYour previous JSON was incomplete. Retry now. Return exactly one object with "
+                    + f"these top-level keys: {required_keys}. Do not return a score/evidence summary. "
+                    + "Include all required feature keys and issues."
+                    + (str(normalized_exc)[:480] if str(normalized_exc).startswith("Missing review scores:") else "")
+                )
+                retry_body = dict(body)
+                retry_body["messages"] = [
+                    {"role": "system", "content": retry_instruction},
+                    body["messages"][1],
+                ]
+                try:
+                    with httpx.Client(timeout=settings.LOCAL_REVIEW_TIMEOUT, trust_env=False) as client:
+                        retry_response = client.post(endpoint + "/chat/completions", json=retry_body)
+                        retry_response.raise_for_status()
+                        retry_result = retry_response.json()
+                    retry_message = ((retry_result.get("choices") or [{}])[0].get("message") or {})
+                    retry_content = retry_message.get("content", "")
+                    if isinstance(retry_content, list):
+                        retry_content = "".join(
+                            part.get("text", "") for part in retry_content if isinstance(part, dict)
+                        )
+                    retry_parsed = json.loads(str(retry_content).strip())
+                    if isinstance(retry_parsed, dict) and len(retry_parsed) == 1:
+                        wrapper_key = next(iter(retry_parsed))
+                        if wrapper_key in {
+                            schema.__name__, schema.__name__.lower(),
+                            "frame_review", "story_review", "review",
+                        } and isinstance(retry_parsed[wrapper_key], dict):
+                            retry_parsed = retry_parsed[wrapper_key]
+                    return validate_features(schema.model_validate(self._normalize_model_json(retry_parsed)))
+                except Exception as retry_exc:
+                    recovered = self._recover_incomplete_frame_review(
+                        locals().get("retry_parsed") or normalized,
+                        schema,
+                        payload,
+                    )
+                    if recovered is None:
+                        recovered = self._recover_incomplete_image_review(
+                            locals().get("retry_parsed") or normalized,
+                            schema,
+                            payload,
+                        )
+                    if recovered is not None:
+                        return recovered
+                    raise ReviewError(
+                        f"llama.cpp reviewer returned JSON that does not satisfy the review schema: "
+                        f"{str(normalized_exc)[:500]}; retry={str(retry_exc)[:500]}"
+                    ) from retry_exc
 
 
 class TextReviewer:
@@ -759,8 +1163,17 @@ class GenerationReviewService:
                 raise ReviewError("A scene has no visual description")
             review = self.reviewer.evaluate(
                 RUBRIC + "Review causal logic, character motivation, continuity, and one-action-per-shot "
-                "filmability. Check props, positions, time, dialogue and changes between EVERY scene. "
-                "Mark multi-step actions needing separate shots as major. List every reviewed scene number.",
+                "filmability. Compare the actual scenes against source_outline when provided. Mark missing key "
+                "events, substituted metrics, impossible elapsed time and missing principal roles as major. "
+                "A summary or beat label alone does not show an event. Flag consecutive shots with no new "
+                "information. Check props, positions, time, dialogue and changes between EVERY scene. "
+                "Mark multi-step actions needing separate shots as major. A static screen or prop insert "
+                "with readable text/state is one filmable moment; do not call it multi-step merely because "
+                "the text was previously entered, read, or is visible. A click and its resulting UI state may "
+                "be covered by adjacent shots when the state transition is explicit in the precondition/result "
+                "chain. Only flag a major filmability issue when one shot explicitly combines two visible "
+                "actions, two character performances, or a required action and an unshown state transition. "
+                "List every reviewed scene number.",
                 script, StoryReview,
             )
             if sorted(review.reviewed_scenes) != numbers:
@@ -895,9 +1308,11 @@ class GenerationReviewService:
         return frames
 
     def review_video(self, video: str, scene: dict, report_path: Path, reference: str = None) -> dict:
+        if isinstance(scene, dict) and str(scene.get("dialogue") or "").strip().lower() in NO_DIALOGUE_MARKERS:
+            scene = {**scene, "dialogue": ""}
         report = {"kind": "sampled_frames", "status": "error", "scene": scene,
                   "model": settings.LOCAL_REVIEW_MODEL, "video": video,
-                  "limitation": "Sampled VLM judgments require human calibration; unsampled defects may be missed."}
+                  "limitation": "Sampled VLM judgments require human calibration; the model can misidentify visible content and unsampled defects may be missed. Frame indices identify sampler inputs, not proof of visual understanding."}
         try:
             path = Path(video)
             report["video_sha256"] = file_hash(path)
@@ -917,6 +1332,7 @@ class GenerationReviewService:
                     frames[-1]["timestamp"] / frames[-1]["relative_time"], 3
                 ) if frames[-1]["relative_time"] else None,
                 "sample_count": len(frames),
+                "frame_indices_source": "sampler",
                 "first_relative_time": frames[0]["relative_time"],
                 "last_relative_time": frames[-1]["relative_time"],
                 "complete_clip_evidence": len(frames) >= 3
@@ -925,26 +1341,87 @@ class GenerationReviewService:
             }
             batches = []
             report["batches"] = batches
-            for start in range(0, len(frames), 3):
-                batch = frames[start:start + 3]
+            # Qwen2.5-VL 3B on a 3060 can reliably inspect a reference plus
+            # two sampled frames. Sending three scored frames, two context
+            # frames, and a reference in one request often produces a 500 from
+            # llama.cpp because the image/context budget is exhausted. Keep
+            # the wider window for mock/cloud integrations, but make the real
+            # local reviewer use a bounded visual window.
+            local_vlm = isinstance(self.reviewer, LlamaCppReviewer)
+            review_window_size = 2 if local_vlm else 3
+            contract = scene.get("story_contract")
+            windows = [(i, frames[i:i + review_window_size]) for i in range(0, len(frames), review_window_size)]
+            # An action may complete between local windows. Compare its states together
+            # without fitting extra images into the local context or averaging frames twice.
+            if local_vlm and len(frames) > 2 and isinstance(contract, dict) and all(
+                isinstance(contract.get(k), str) and contract[k].strip()
+                for k in ("precondition", "single_action", "result_state")
+            ):
+                windows.append((None, [frames[0], frames[-1]]))
+            for start, batch in windows:
+                endpoints = start is None
+                start = start or 0
+                if local_vlm and len(batch) == 1 and start > 0:
+                    # A one-frame final window repeatedly causes the small VLM
+                    # to invent frame indices and cannot show a transition.
+                    # Include the preceding sample; never omit the ending.
+                    batch = frames[start - 1:start + 1]
                 reference_paths, reference_metadata = review_reference_images(scene, reference)
                 # Give each VLM window one adjacent frame on either side when
                 # available. The context frames are not scored as part of this
                 # batch, but expose face/wardrobe/camera discontinuities exactly
                 # where independent windows would otherwise hide them.
                 context_frames = []
-                if start > 0:
+                if start > 0 and not local_vlm:
                     context_frames.append(frames[start - 1])
-                if start + len(batch) < len(frames):
+                if start + len(batch) < len(frames) and not local_vlm:
                     context_frames.append(frames[start + len(batch)])
                 images = (
-                    reference_paths
+                    (reference_paths[:1] if local_vlm else reference_paths)
                     + [frame["path"] for frame in context_frames]
                     + [frame["path"] for frame in batch]
                 )
+                review_scene = scene
+                if local_vlm:
+                    # Persist the complete scene contract in the report, but
+                    # keep hashes and nested asset bibles out of the 4K VLM
+                    # context so the model can actually inspect the frames.
+                    review_scene = {
+                        key: scene.get(key)
+                        for key in (
+                            "scene_number", "description", "dialogue", "image_prompt",
+                            "visible_characters", "shot_plan",
+                        )
+                        if isinstance(scene, dict) and key in scene
+                    }
+                    # Send action facts directly. Full director prompts duplicate several thousand
+                    # tokens of staging, reference paths and technical metadata in every window.
+                    if isinstance(contract, dict):
+                        review_scene["story_contract"] = {
+                            key: contract[key][:220] for key in ("precondition", "single_action", "result_state")
+                            if isinstance(contract.get(key), str) and contract[key].strip()
+                        }
+                    plan = scene.get("shot_plan")
+                    if isinstance(plan, dict) and plan.get("shot_role") != "final_composed_short_drama":
+                        review_scene["shot_plan"] = {key: plan[key] for key in (
+                            "shot_role", "framing", "camera_movement", "action_intensity",
+                            "required_engine_capabilities", "visible_character_count",
+                        ) if key in plan}
+                    review_scene["visible_characters"] = [
+                        {
+                            key: item.get(key)
+                            for key in ("name", "role", "appearance", "wardrobe")
+                            if item.get(key) is not None
+                        }
+                        for item in (scene.get("visible_characters") or [])
+                        if isinstance(item, dict)
+                    ]
                 review = self.reviewer.evaluate(
                     RUBRIC + "Review actual images for story match, composition, mobile short-drama aesthetic quality, "
                     "visible anatomy/rendering defects, facial identity, identity consistency between sampled frames and reference when provided, "
+                    "and whether the required gaze, prop position and action are visible. For screen shots, "
+                    "a portrait looking at the viewer or monitors behind the actor cannot establish reading. "
+                    "Do not infer exact figures from illegible charts. Flag missing visual evidence as a story mismatch. "
                     "and temporal consistency across sampled frames. Facial identity must compare visible face shape, "
                     "eyes, nose, mouth, hair, apparent age, and distinctive facial traits against each expected "
                     "character identity anchor across every sampled frame; penalize same-face characters and face drift. "
@@ -996,8 +1473,9 @@ class GenerationReviewService:
                     "Animation is valid; judge against requested style. Frame indices are in metadata. "
                     "Character references appear first with zero-based image_position labels in reference_images metadata; "
                     "compare each named character against its own image. References must not count as reviewed video frames.",
-                    {"scene": scene, "frames": batch,
+                    {"scene": review_scene, "frames": batch,
                      "temporal_window": {
+                         "scope": "endpoints" if endpoints else "adjacent",
                          "start_timestamp": batch[0]["timestamp"],
                          "end_timestamp": batch[-1]["timestamp"],
                          "sample_indices": [frame["index"] for frame in batch],
@@ -1010,9 +1488,20 @@ class GenerationReviewService:
                 )
                 if sorted(review.reviewed_frames) != [frame["index"] for frame in batch]:
                     raise ReviewError("Frame review omitted or duplicated samples")
+                if endpoints:
+                    report["action_transition"] = {
+                        "sample_indices": [frame["index"] for frame in batch],
+                        "status": "passed" if review.story_match.score >= 4 else "needs_review",
+                        "story_match": review.story_match.model_dump(),
+                    }
+                    continue
                 status, average = decision(review)
                 dumped = review.model_dump()
                 batch = {"status": status, "average": average, "review": dumped}
+                if scene.get("story_contract") and review.story_match.score < 4:
+                    # 3 means visible problems requiring editing, even for a polished portrait.
+                    batch["status"] = "needs_review"
+                    batch["story_mismatch"] = review.story_match.evidence
                 score = platform_video_score(dumped)
                 if score is not None:
                     batch["platform_score"] = score
@@ -1024,7 +1513,8 @@ class GenerationReviewService:
                 attach_final_composition_finishing_gate(batch, scene)
                 batches.append(batch)
             report["batches"] = batches
-            report["status"] = "passed" if all(b["status"] == "passed" for b in batches) else "needs_review"
+            transition_ok = report.get("action_transition", {}).get("status", "passed") == "passed"
+            report["status"] = "passed" if transition_ok and all(b["status"] == "passed" for b in batches) else "needs_review"
             report["average"] = round(sum(b["average"] for b in batches) / len(batches), 2)
         except Exception as exc:
             report["error"] = str(exc)
@@ -1034,4 +1524,7 @@ class GenerationReviewService:
 
 def require_passed(report: dict) -> None:
     if report.get("status") != "passed":
-        raise ReviewError("Quality gate did not pass: " + json.dumps(report.get("error") or report.get("review") or report.get("batches"), ensure_ascii=False))
+        raise ReviewError("Quality gate did not pass: " + json.dumps(report.get("error") or report.get("review") or (
+            report["action_transition"] if report.get("action_transition", {}).get("status") == "needs_review"
+            else report.get("batches")
+        ), ensure_ascii=False))

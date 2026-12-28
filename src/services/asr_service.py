@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from uuid import uuid4
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,9 +55,17 @@ class LocalASRService:
         transcript_path = out_dir / "transcript.json"
         srt_path = out_dir / "transcript.zh.srt"
 
-        self.extract_audio(str(source), str(audio_path))
+        has_audio = self._has_audio_stream(str(source))
+        if has_audio:
+            self.extract_audio(str(source), str(audio_path))
+        else:
+            # Generated clips may intentionally have no audio. Keep the job
+            # alive so embedded subtitles can still be recovered by OCR.
+            audio_path.unlink(missing_ok=True)
 
-        if settings.ASR_BACKEND == "faster_whisper":
+        if not has_audio:
+            segments = []
+        elif settings.ASR_BACKEND == "faster_whisper":
             segments = self._transcribe_with_faster_whisper(str(audio_path))
         elif settings.ASR_BACKEND == "command":
             raw_transcript_path = _temporary_path(transcript_path)
@@ -68,7 +78,7 @@ class LocalASRService:
         else:
             raise ASRError(f"unsupported ASR backend: {settings.ASR_BACKEND}")
 
-        if not segments:
+        if not segments and has_audio:
             raise ASRError("ASR produced no transcript segments")
 
         from src.services.subtitle_ocr_service import SubtitleOCRService, TranscriptFusionService
@@ -88,6 +98,22 @@ class LocalASRService:
             language=settings.ASR_LANGUAGE,
             segments=segments,
         )
+
+    def _has_audio_stream(self, video_path: str) -> bool:
+        """Detect silent video before ffmpeg/faster-whisper can fail noisily."""
+        if not shutil.which("ffprobe"):
+            return True
+        completed = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=index", "-of", "csv=p=0", video_path,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=settings.ASR_TIMEOUT_SECONDS,
+        )
+        return completed.returncode == 0 and bool(completed.stdout.strip())
 
     def extract_audio(self, video_path: str, audio_path: str) -> None:
         if not shutil.which("ffmpeg"):
@@ -126,6 +152,7 @@ class LocalASRService:
             temporary_audio_path.unlink(missing_ok=True)
 
     def _transcribe_with_faster_whisper(self, audio_path: str) -> List[ASRSegment]:
+        self._configure_cuda_dll_search_path()
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:
@@ -156,6 +183,22 @@ class LocalASRService:
             for segment in raw_segments
             if segment.text and segment.text.strip()
         ]
+
+    @staticmethod
+    def _configure_cuda_dll_search_path() -> None:
+        """Expose pip-installed CUDA runtime DLLs to ctranslate2 on Windows."""
+        if os.name != "nt":
+            return
+        site_packages = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+        for package in ("cublas", "cudnn", "cuda_runtime", "cuda_nvrtc"):
+            folder = site_packages / package / "bin"
+            if not folder.is_dir():
+                continue
+            os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+            try:
+                os.add_dll_directory(str(folder))
+            except OSError:
+                pass
 
     def _transcribe_with_command(self, audio_path: str, transcript_path: str) -> List[ASRSegment]:
         if not settings.ASR_COMMAND:

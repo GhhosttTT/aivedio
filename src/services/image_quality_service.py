@@ -122,6 +122,10 @@ Character references precede the candidate, with zero-based image_position label
 Compare each named role against its own reference; candidate_image_position identifies the image being scored.
 Return reviewed_images as exactly [candidate_index], never image positions or reference image indices.
 Score 0-5 for prompt alignment, composition, aesthetic quality, visual integrity, facial identity, and identity consistency.
+For prompt alignment, verify the requested line of sight and where the prop sits relative to the actor.
+If the shot depends on a phone, document, or screen, identify the visible surface and hand contact.
+Flag a cropped-out prop, invented writing action, or a monitor behind a reader as a major mismatch.
+Respect explicit over-the-shoulder framing. Never infer readable numbers from abstract graphics.
 For aesthetic_quality, judge whether the image looks publishable for a mobile short-drama platform: clear subject,
 readable face on a phone screen, commercial lighting, natural skin texture, clean background separation, and no cheap
 filter look.
@@ -157,6 +161,9 @@ For every other view, facial_identity must be scored and must not be null.
 Reject images with deformed faces or hands, muddy lighting, bad crop, tiny unreadable faces, unreadable scene action,
 extra people, wrong wardrobe, changed face, artificial plastic skin, same-face characters, random text, logo,
 watermark, or broken anatomy.
+An establishing or prop-only shot is valid when scene.visible_characters is empty; do not report the absence of
+people, faces, wardrobe, or character identity as an issue for such a shot. Evaluate the environment, prop,
+lighting, composition, and story evidence instead.
 Animation style is valid only when the requested style says so. Return only the requested JSON schema.
 """
 
@@ -704,7 +711,7 @@ class ImageQualitySelector:
                 if review.facial_identity is not None:
                     raise ReviewError("Rear-view facial identity must be unobservable, not invented")
                 report["unobservable_metrics"] = ["facial_identity"]
-            elif review.facial_identity is None:
+            elif review.facial_identity is None and review_scene.get("visible_characters"):
                 raise ReviewError("Visible-view facial identity was not reviewed")
             status, average = decision(review)
             report.update({"status": status, "average": average, "review": review.model_dump()})

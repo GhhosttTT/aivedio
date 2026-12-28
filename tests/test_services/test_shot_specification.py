@@ -184,3 +184,22 @@ def test_specified_duration_must_fit_video_workflow(monkeypatch):
     scene = Scene(project=project, scene_number=1, visual_description="Alice waits", dialogue="")
     with pytest.raises(ValueError, match="duration capacity"):
         VideoDirectorService().plan_scene(scene)
+
+def test_reverse_shot_preserves_timing_without_animating_listener_speech():
+    scene = Scene(scene_number=2, visual_description="陈默抬眼看向画面左", dialogue="报告里少了三条投诉。")
+    director = VideoDirectorService(planning_only=True)
+    listener = director.plan_scene(scene, visible_characters=[{"name": "陈默"}], story_contract={"speaker": "林岚"})
+    speaker = director.plan_scene(scene, visible_characters=[{"name": "陈默"}], story_contract={"speaker": "陈默"})
+    assert listener.num_frames == speaker.num_frames
+    for prompt in (listener.director_prompt, listener.mid_frame_prompt, listener.end_frame_prompt):
+        assert "Offscreen dialogue" in prompt and "lips closed" in prompt
+        assert scene.dialogue not in prompt
+    assert "extra faces" in listener.negative_prompt
+    assert "Only 陈默 speaks" in speaker.director_prompt and scene.dialogue in speaker.director_prompt
+
+
+def test_reverse_shot_keeps_eyelines_separate():
+    scene = Scene(scene_number=1, visual_description="林岚看向画面右，陈默看向画面左", dialogue="")
+    plan = VideoDirectorService(planning_only=True).plan_scene(
+        scene, visible_characters=[{"name": "林岚"}, {"name": "陈默"}])
+    assert plan.spatial_plan["character_eyelines"] == {"林岚": "screen right", "陈默": "screen left"}

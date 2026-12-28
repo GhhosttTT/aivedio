@@ -30,6 +30,7 @@ from src.services.generation_review import (
     video_performance_gate,
     weighted_review_score,
 )
+from src.services.image_quality_service import ImageReview
 
 
 def story_review(**changes):
@@ -64,6 +65,31 @@ def test_unavailable_reviewer_writes_error_not_pass(tmp_path):
     assert json.loads(path.read_text())["error"] == "not running"
     with pytest.raises(ReviewError):
         require_passed(result)
+
+
+def test_partial_image_vlm_response_is_normalized_but_fails_closed():
+    partial = {
+        "platform_aesthetic_scores": {"lighting_quality": 2},
+        "issues": [{
+            "severity": "major",
+            "reason": "The frame lacks enough structured evidence.",
+            "scene_number": 1,
+        }],
+    }
+
+    review = LlamaCppReviewer._recover_incomplete_image_review(
+        partial,
+        ImageReview,
+        {"candidate_index": 1, "scene": {"scene_number": 1, "visible_characters": []}},
+    )
+
+    assert review is not None
+    assert review.facial_identity is None
+    assert review.prompt_alignment.score == 0
+    assert review.platform_aesthetic_scores["lighting_quality"].score == 0
+    assert review.reviewed_images == [1]
+    assert any(issue.severity == "major" for issue in review.issues)
+    assert decision(review)[0] == "needs_review"
 
 
 @pytest.mark.parametrize("numbers", [[1], [1, 1, 2], [1, 2, 3]])
@@ -122,6 +148,15 @@ def test_frame_coverage_and_video_hash(tmp_path, monkeypatch):
     assert result["status"] == "passed"
     assert len(result["video_sha256"]) == 64
     assert result["batches"][0]["platform_score"] == 4.0
+    for score in data.values():
+        score["score"] = 5
+    data["story_match"] = {"score": 3, "evidence": "The performer looks at the viewer instead of the monitor"}
+    reviewer.evaluate.return_value = FrameReview(**data, reviewed_frames=[0, 1, 2], issues=[])
+    result = service.review_video(str(video), {"scene_number": 1, "story_contract": {"single_action": "read the monitor"}},
+                                  tmp_path / "mismatch.json")
+    assert result["average"] > 4
+    assert result["status"] == "needs_review"
+    assert result["batches"][0]["story_mismatch"] == data["story_match"]["evidence"]
     reviewer.evaluate.return_value = FrameReview(**data, reviewed_frames=[0, 2], issues=[])
     result = service.review_video(str(video), {"scene_number": 1}, tmp_path / "frames.json")
     assert result["status"] == "error"
@@ -154,6 +189,40 @@ def test_temporal_windows_include_boundary_context_without_scoring_it(tmp_path, 
     assert first_payload["temporal_window"]["context_indices"] == [3]
     assert second_payload["temporal_window"]["context_indices"] == [2]
     assert second_payload["frames"][-1]["index"] == 4
+
+
+def test_local_video_review_includes_final_frame_in_two_frame_window(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"test video bytes")
+    frames = [{"index": i, "timestamp": float(i), "path": str(tmp_path / f"{i}.jpg")} for i in range(5)]
+    monkeypatch.setattr(GenerationReviewService, "sample_frames", lambda *args: frames)
+    data = {key: {"score": 4, "evidence": "visible subject remains consistent across frames"} for key in (
+        "story_match", "composition", "aesthetic_quality", "visual_integrity", "facial_identity",
+        "identity_consistency", "temporal_consistency")}
+    reviewer = LlamaCppReviewer()
+    windows = [FrameReview(**data, reviewed_frames=indices, issues=[]) for indices in ([0, 1], [2, 3], [3, 4])]
+    reviewer.evaluate = Mock(side_effect=[*windows, FrameReview(**data, reviewed_frames=[0, 4], issues=[])])
+    scene = {"scene_number": 1, "story_contract": {
+        "precondition": "holding a document", "single_action": "lower the sheet", "result_state": "paper flat",
+        "obstacle": "not part of the compact visual prompt",
+    }, "shot_plan": {"shot_role": "prop_interaction", "director_prompt": "duplicate prompt" * 500}}
+    result = GenerationReviewService(reviewer).review_video(str(video), scene, tmp_path / "frames.json")
+    assert result["status"] == "passed"
+    for call in reviewer.evaluate.call_args_list:
+        payload = call.args[1]["scene"]
+        assert payload["story_contract"] == {k: scene["story_contract"][k] for k in (
+            "precondition", "single_action", "result_state")}
+        assert payload["shot_plan"] == {"shot_role": "prop_interaction"}
+    assert result["sampling_contract"]["frame_indices_source"] == "sampler"
+    assert reviewer.evaluate.call_args_list[-2].args[1]["temporal_window"]["sample_indices"] == [3, 4]
+    assert reviewer.evaluate.call_args_list[-1].args[1]["temporal_window"]["scope"] == "endpoints"
+    assert result["action_transition"]["sample_indices"] == [0, 4]
+    assert len(result["batches"]) == 3
+    data["story_match"] = {"score": 2, "evidence": "paper still held above the table at the end"}
+    reviewer.evaluate = Mock(side_effect=[*windows, FrameReview(**data, reviewed_frames=[0, 4], issues=[])])
+    result = GenerationReviewService(reviewer).review_video(str(video), scene, tmp_path / "stalled.json")
+    assert result["status"] == result["action_transition"]["status"] == "needs_review"
+    assert all(b["status"] == "passed" for b in result["batches"])
 
 
 def test_video_aesthetic_gate_quantifies_short_drama_motion_surface(monkeypatch):
@@ -298,6 +367,17 @@ def test_video_performance_gate_covers_dialogue_in_establishing_shot():
     assert gate is not None
     assert gate["status"] == "needs_review"
     assert set(gate["missing"]) == set(VIDEO_PERFORMANCE_FEATURES + VIDEO_DIALOGUE_PERFORMANCE_FEATURES)
+
+
+@pytest.mark.parametrize("dialogue", ["无", "无对白", "none", "-"])
+def test_silent_scene_does_not_require_speech_articulation(dialogue):
+    assert video_performance_gate({}, {
+        "dialogue": dialogue, "shot_plan": {"shot_role": "establishing"},
+    }) is None
+    gate = video_performance_gate({}, {
+        "dialogue": dialogue, "shot_plan": {"shot_role": "emotion_reaction"},
+    })
+    assert set(gate["missing"]) == set(VIDEO_PERFORMANCE_FEATURES)
 
 
 def test_episode_continuity_gate_quantifies_final_composition_jump_cuts(monkeypatch):
@@ -635,3 +715,73 @@ def test_llama_cpp_reviewer_sends_plain_text_for_text_only(monkeypatch):
     LlamaCppReviewer().evaluate("review", script(), StoryReview)
     body = client.post.call_args.kwargs["json"]
     assert isinstance(body["messages"][1]["content"], str)
+
+
+def test_llama_cpp_video_review_binds_sampler_indices_in_response_schema(monkeypatch):
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+    data = {key: {"score": 4, "evidence": "Specific visible evidence."} for key in (
+        "story_match", "composition", "aesthetic_quality", "visual_integrity", "facial_identity",
+        "identity_consistency", "temporal_consistency",
+    )}
+    client.post.return_value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {
+        "content": FrameReview(**data, reviewed_frames=[3, 4], issues=[]).model_dump_json(),
+    }}]}
+    monkeypatch.setattr("src.services.generation_review.httpx.Client", Mock(return_value=client))
+    result = LlamaCppReviewer().evaluate("review", {"temporal_window": {"sample_indices": [3, 4]}}, FrameReview)
+    schema = client.post.call_args.kwargs["json"]["response_format"]["schema"]
+    assert schema["properties"]["reviewed_frames"] == {"const": [3, 4]}
+    assert result.reviewed_frames == [3, 4]
+    assert client.post.call_count == 2
+    assert decision(result)[0] == "needs_review"
+    for group in ("platform_reference_scores", "video_performance_scores", "video_aesthetic_scores"):
+        spec = schema["properties"][group]
+        assert "anyOf" not in spec
+        assert group in schema["required"]
+        assert set(spec["properties"]) == set(spec["required"])
+
+
+def test_local_image_review_retries_missing_platform_fields(monkeypatch):
+    from src.services.image_quality_service import PLATFORM_AESTHETIC_FEATURES
+    from src.services.turnaround_quality import TURNAROUND_FEATURES
+
+    score = {"score": 4, "evidence": "The foreground face has clearly defined contours."}
+    result = {name: score for name in (
+        "prompt_alignment", "composition", "aesthetic_quality", "visual_integrity",
+        "facial_identity", "identity_consistency",
+    )}
+    result.update(
+        reviewed_images=[1], issues=[],
+        platform_aesthetic_scores=dict.fromkeys(PLATFORM_AESTHETIC_FEATURES, score),
+        platform_reference_scores=dict.fromkeys(PLATFORM_REFERENCE_FEATURES, score),
+        turnaround_feature_scores=dict.fromkeys(TURNAROUND_FEATURES["front"], score),
+    )
+    partial = {**result, "platform_reference_scores": {"premium_casting": score}}
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+    client.post.return_value.json.side_effect = [
+        {"choices": [{"message": {"content": json.dumps(review)}}]} for review in (partial, result)
+    ]
+    monkeypatch.setattr("src.services.generation_review.httpx.Client", Mock(return_value=client))
+    review = LlamaCppReviewer().evaluate("review", {"scene": {"turnaround_view": "front"}}, ImageReview)
+    assert client.post.call_count == 2
+    assert set(review.platform_reference_scores) == set(PLATFORM_REFERENCE_FEATURES)
+    body = client.post.call_args.kwargs["json"]
+    assert "production_design" in body["messages"][0]["content"]
+    assert "JSON must satisfy this schema" not in body["messages"][0]["content"]
+    assert "anyOf" not in body["response_format"]["schema"]["properties"]["turnaround_feature_scores"]
+
+
+def test_llama_cpp_reviewer_recovers_partial_frame_json_as_failing_review():
+    recovered = LlamaCppReviewer._recover_incomplete_frame_review(
+        {"issues": []},
+        FrameReview,
+        {"scene": {"scene_number": 7}, "temporal_window": {"sample_indices": [3, 4]}},
+    )
+
+    assert recovered is not None
+    assert recovered.facial_identity.score == 0
+    assert recovered.reviewed_frames == [3, 4]
+    assert recovered.issues[-1].scene_number == 7

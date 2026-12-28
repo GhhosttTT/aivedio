@@ -1,0 +1,24 @@
+[
+  {
+    "id": "project6_scene1",
+    "validation_categories": ["single_character_identity", "prop_story_evidence"],
+    "prompt": "Lin Lan, a 29-year-old Chinese female product manager with short black hair and a dark gray blazer, sits at a dual-monitor office workstation on Friday evening, staring at a dashboard showing a high click-through curve and zero seven-day retention, medium shot at eye level, cool office light, grounded cinematic vertical workplace drama, no readable random text",
+    "seed": 62001,
+    "scene": {
+      "scene_number": 1,
+      "visual_description": "Lin Lan discovers that the high click-through curve is paired with zero seven-day retention at her office workstation.",
+      "visible_characters": [
+        {
+          "name": "Lin Lan",
+          "appearance": "29-year-old Chinese woman, short black hair, dark gray blazer, readable face, consistent wardrobe."
+        }
+      ],
+      "reference_requirements": [
+        "Lin Lan is the only visible person",
+        "dual-monitor dashboard is the story prop",
+        "her worried expression is readable on a vertical phone screen",
+        "no random logos, watermark, or invented readable text"
+      ]
+    }
+  }
+]

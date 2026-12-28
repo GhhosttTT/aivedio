@@ -18,26 +18,18 @@ import shutil
 import subprocess
 from string import Formatter
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Protocol
 from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import httpx
 
 from src.config import settings
-# Backward-compatible imports for existing workers and adapters.
-from src.services.generation_contracts import (
-    GenerationCancelledError as GenerationCancelledError,
-    GenerationProvider as GenerationProvider,
-    GenerationProviderError as GenerationProviderError,
-    GenerationProviderName as GenerationProviderName,
-    GenerationResult as GenerationResult,
-    ImageGenerationRequest as ImageGenerationRequest,
-    VideoGenerationRequest as VideoGenerationRequest,
-)
 from src.utils.logger import get_logger
 from src.services.video_quality_metrics import temporal_sample_evidence_error, video_candidate_metrics
 from src.services.seedance_callback_store import claim_early_callback
@@ -252,6 +244,116 @@ def _extract_workflow_image_metadata(output_path: str) -> dict[str, object]:
     return metadata
 
 
+class GenerationProviderError(Exception):
+    """Raised when a generation provider cannot fulfill a request."""
+
+
+class GenerationCancelledError(GenerationProviderError):
+    """Raised when an in-flight provider request is cancelled by the user."""
+
+
+class GenerationProviderName(str, Enum):
+    LOCAL_COMFYUI = "local_comfyui"
+    LOCAL_OMNI = "local_omni"
+    JIMENG_API = "jimeng_api"
+    KLING_API = "kling_api"
+    HAILUO_API = "hailuo_api"
+    HTTP_VIDEO_API = "http_video_api"
+    SEEDANCE_API = "seedance_api"
+    HYBRID = "hybrid"
+
+
+@dataclass
+class ImageGenerationRequest:
+    prompt: str
+    output_path: str
+    negative_prompt: Optional[str] = None
+    width: int = 1024
+    height: int = 576
+    steps: int = 28
+    cfg_scale: float = 6.0
+    seed: int = -1
+    reference_image: Optional[str] = None
+    use_ipadapter: bool = False
+    scene_type: Optional[str] = None
+    quality_mode: Optional[str] = None
+    optimization_mode: Optional[str] = None
+    character_references: Optional[list[dict]] = None
+    spatial_plan: Optional[dict] = None
+    spatial_control_references: Optional[dict] = None
+    spatial_asset_pack: Optional[dict] = None
+
+
+@dataclass
+class VideoGenerationRequest:
+    prompt: str
+    output_path: str
+    negative_prompt: Optional[str] = None
+    reference_image: Optional[str] = None
+    end_image: Optional[str] = None
+    keyframe_images: Optional[list[dict]] = None
+    # Seedance-style multimodal references. ``reference_image`` remains as a
+    # backwards-compatible shortcut for local ComfyUI/SVD workflows.
+    reference_images: Optional[list[str]] = None
+    continuity_reference_image: Optional[str] = None
+    reference_videos: Optional[list[str]] = None
+    reference_audios: Optional[list[str]] = None
+    audio_path: Optional[str] = None
+    generate_audio: bool = False
+    return_last_frame: Optional[bool] = None
+    camera_fixed: Optional[bool] = None
+    watermark: Optional[bool] = None
+    output_format: Optional[str] = None
+    resolution: Optional[str] = None
+    model: Optional[str] = None
+    request_mode: Optional[str] = None
+    draft: Optional[bool] = None
+    draft_task_id: Optional[str] = None
+    multi_shot: bool = False
+    extend_video: Optional[str] = None
+    shot_plan: Optional[dict] = None
+    duration_seconds: float = 5.0
+    # The product target is mobile short-drama delivery. Callers can still
+    # explicitly request landscape or square output for other workflows.
+    aspect_ratio: str = "9:16"
+    width: int = 768
+    height: int = 1344
+    fps: int = 8
+    seed: int = -1
+    motion_bucket_id: int = 127
+    noise_aug_strength: float = 0.02
+    quality_mode: Optional[str] = None
+    render_mode: str = "production"
+    repair_action: Optional[str] = None
+    quality_pipeline: Optional[dict] = None
+    local_video_model: Optional[str] = None
+    workflow_path: Optional[str] = None
+    bindings_path: Optional[str] = None
+    local_engine_route: Optional[dict] = None
+    local_task_id: Optional[int | str] = None
+    resume_from_task_id: Optional[int | str] = None
+    progress_callback: Optional[Callable[[int, str], None]] = None
+    cancellation_check: Optional[Callable[[], bool]] = None
+
+
+@dataclass
+class GenerationResult:
+    provider: str
+    output_path: str
+    asset_type: str
+    metadata: Dict[str, object]
+
+
+class GenerationProvider(Protocol):
+    name: GenerationProviderName
+
+    def generate_image(self, request: ImageGenerationRequest) -> GenerationResult:
+        ...
+
+    def generate_video(self, request: VideoGenerationRequest) -> GenerationResult:
+        ...
+
+
 class LocalComfyUIProvider:
     name = GenerationProviderName.LOCAL_COMFYUI
 
@@ -345,9 +447,9 @@ class LocalComfyUIProvider:
             repair_action=request.repair_action,
             quality_pipeline=request.quality_pipeline,
             shot_plan=request.shot_plan,
-            local_engine_route=request.local_engine_route,
             workflow_path=request.workflow_path,
             bindings_path=request.bindings_path,
+            local_engine_route=request.local_engine_route,
         )
         return GenerationResult(
             provider=self.name.value,
@@ -360,19 +462,20 @@ class LocalComfyUIProvider:
                 "height": request.height,
                 "fps": request.fps,
                 "end_image": request.end_image,
-                "keyframe_images": list(request.keyframe_images or []),
                 "continuity_reference_image": request.continuity_reference_image,
                 "reference_images": list(request.reference_images or []),
                 "reference_videos": list(request.reference_videos or []),
-                "local_engine_route": dict(request.local_engine_route or {}),
-                "workflow_path": request.workflow_path,
-                "bindings_path": request.bindings_path,
                 "reference_audios": list(request.reference_audios or []),
                 "motion_bucket_id": request.motion_bucket_id,
                 "noise_aug_strength": request.noise_aug_strength,
                 "quality_mode": request.quality_mode,
+                "render_mode": request.render_mode,
                 "repair_action": request.repair_action,
                 "quality_pipeline": request.quality_pipeline,
+                "local_video_model": request.local_video_model,
+                "workflow_path": request.workflow_path,
+                "bindings_path": request.bindings_path,
+                "local_engine_route": request.local_engine_route,
                 "shot_plan": request.shot_plan,
                 "spatial_asset_pack": (
                     request.shot_plan.get("spatial_asset_pack")
@@ -2171,14 +2274,6 @@ def _video_request_fingerprint(
         "prompt": request.prompt,
         "negative_prompt": request.negative_prompt,
         "reference_images": [media_identity(path) for path in request.reference_images or []],
-        "keyframe_images": [
-            {
-                **{key: value for key, value in item.items() if key != "path"},
-                "path": media_identity(item.get("path")),
-            }
-            for item in request.keyframe_images or []
-            if isinstance(item, dict)
-        ],
         "reference_videos": [media_identity(path) for path in request.reference_videos or []],
         "reference_audios": [media_identity(path) for path in request.reference_audios or []],
         "generate_audio": request.generate_audio,
@@ -2202,11 +2297,9 @@ def _video_request_fingerprint(
         "motion_bucket_id": request.motion_bucket_id,
         "noise_aug_strength": request.noise_aug_strength,
         "quality_mode": request.quality_mode,
+        "render_mode": request.render_mode,
         "repair_action": request.repair_action,
         "quality_pipeline": request.quality_pipeline or {},
-        "workflow_path": media_identity(request.workflow_path),
-        "bindings_path": media_identity(request.bindings_path),
-        "local_engine_route": request.local_engine_route or {},
     }
     for field in media_fields:
         value = getattr(request, field)
@@ -2239,7 +2332,6 @@ def _spatial_prompt_directive(shot_plan: dict | None) -> str:
         ("camera axis", "camera_axis"),
         ("camera movement", "camera_movement"),
         ("character positions", "character_positions"),
-        ("character eyelines", "character_eyelines"),
         ("prop focus", "prop_focus"),
         ("continuity", "continuity_prompt"),
     )

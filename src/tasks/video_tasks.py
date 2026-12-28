@@ -24,7 +24,8 @@ from src.services.generation_provider import (
     _spatial_prompt_directive,
 )
 from src.services.image_workflow_graph import stage_seed
-from src.services.comfyui_service import ComfyUIError, ComfyUIWaitTimeout
+from src.services.comfyui_service import ComfyUIError, ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 from src.services.generation_quality_policy import video_quality_budget, video_quality_pipeline, minimum_quality_passes
 from src.services.generation_review import (
     GenerationReviewService,
@@ -54,6 +55,7 @@ from src.services.video_quality_metrics import (
 )
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
+from src.services.local_face_identity_audit import audit_video_identity
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
 from src.services import ltx_union, motion_tracks, motion_track_review, pose_review, union_reference
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
@@ -66,7 +68,7 @@ from src.services.sequence_video_service import split_sequence_video
 from src.services.sequence_timeline_audit import SequenceTimelineAuditService
 from src.tasks.celery_app import celery_app, _broadcast_task_event
 from src.utils.logger import get_logger
-from src.utils.storage import get_scene_video_path
+from src.utils.storage import get_scene_video_path, is_diagnostic_media
 
 logger = get_logger(__name__)
 
@@ -423,7 +425,8 @@ def _provider_task_state_is_ambiguous(video_generator) -> bool:
 
 def _draft_fallback_allowed(error: Exception, video_generator) -> bool:
     """Allow placeholders only for failures before a quality decision exists."""
-    if isinstance(error, (ComfyUIWaitTimeout, GenerationCancelledError, ReviewError)):
+    if isinstance(error, (TypeError, AttributeError, ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout,
+                          GenerationCancelledError, ReviewError)):
         return False
     provider_options = getattr(video_generator, "provider_options", None)
     if isinstance(provider_options, dict):
@@ -629,8 +632,11 @@ def _normalization_duration_for_provider(
     quality_report: dict | None,
     sequence_level_multi_shot: bool = False,
     source_path: str | Path | None = None,
+    render_mode: str = "production",
 ) -> float:
     """Preserve provider-selected long-form duration for multi-shot/extend jobs."""
+    if provider_name == "local_comfyui" and render_mode == "preview":
+        return min(shot_plan.target_duration_seconds, settings.GENERATION_VIDEO_PREVIEW_SECONDS)
     if provider_name == "local_omni" and isinstance(quality_report, dict):
         metadata = quality_report.get("selected_provider_metadata")
         if isinstance(metadata, dict):
@@ -908,6 +914,7 @@ class _ComfyVideoGenerator:
         self.local_engine_routes: list[dict] = []
         self.local_engine_route_cursor = 0
         self.last_local_engine_route: dict | None = None
+        self.local_preview = False
 
     def generate_video(
         self,
@@ -1140,6 +1147,42 @@ class _ComfyVideoGenerator:
             # forwarding them here changes a locked first/last-frame request
             # into an invalid multi-image task (or silently changes its mode).
             provider_reference_images = []
+        provider_name = getattr(getattr(self.provider, "name", None), "value", "")
+        local_video_canvas = provider_name == "local_comfyui"
+        if (local_video_canvas and self.local_preview and self.shot_plan and not independent
+                and not multi_shot and not active_end_image and not active_keyframes
+                and str(self.scene.dialogue or "").strip() in ("", "无")
+                and set(self.shot_plan.required_engine_capabilities or ()) <= {"identity_reference", "motion_control"}
+                and Path(settings.COMFYUI_VIDEO_WORKFLOW_PATH).name == "comfyui_workflow_wan22_ti2v_5b.json"):
+            from src.services.screen_direction import screen_preview_motion
+            motion = screen_preview_motion(self.scene.visual_description or "", self.shot_plan.visible_character_count)
+            if motion:
+                prompt = _append_prompt_directive(motion[0], _spatial_prompt_directive(shot_plan_payload))
+                prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
+                negative_prompt = _project_video_negative_prompt(
+                    self.scene, _append_terms(motion[1], pipeline.negative_directive)
+                )
+                # A held gaze has the same start and end pose. Only the isolated preview
+                # uses this constraint. Final shots always need their approved ending.
+                active_end_image = image_path
+        if (local_video_canvas and self.local_preview and self.shot_plan and not multi_shot
+                and not active_end_image and not active_keyframes
+                and Path(settings.COMFYUI_VIDEO_WORKFLOW_PATH).name == "comfyui_workflow_wan22_ti2v_5b.json"
+                and str(self.scene.dialogue or "").strip() not in ("", "无")):
+            from src.services.screen_direction import dialogue_preview_motion
+            motion = dialogue_preview_motion(self.scene.visual_description or "", self.shot_plan.visible_character_count)
+            if motion:
+                prompt = _append_prompt_directive(motion[0], _spatial_prompt_directive(shot_plan_payload))
+                prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
+                negative_prompt = _append_terms(motion[1], pipeline.negative_directive)
+        video_width = (
+            int(getattr(settings, "GENERATION_VIDEO_WIDTH", settings.GENERATION_WIDTH))
+            if local_video_canvas else int(settings.GENERATION_WIDTH)
+        )
+        video_height = (
+            int(getattr(settings, "GENERATION_VIDEO_HEIGHT", settings.GENERATION_HEIGHT))
+            if local_video_canvas else int(settings.GENERATION_HEIGHT)
+        )
         request = VideoGenerationRequest(
             prompt=prompt,
             negative_prompt=negative_prompt,
@@ -1169,9 +1212,9 @@ class _ComfyVideoGenerator:
             shot_plan=shot_plan_payload,
             output_path=output_path,
             duration_seconds=duration,
-            width=settings.GENERATION_WIDTH,
-            height=settings.GENERATION_HEIGHT,
-            aspect_ratio=_aspect_ratio_for_size(settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT),
+            width=video_width,
+            height=video_height,
+            aspect_ratio=_aspect_ratio_for_size(video_width, video_height),
             fps=fps,
             seed=seed,
             motion_bucket_id=motion_bucket_id,
@@ -1345,6 +1388,8 @@ def _scene_review_payload(scene: Scene, project_id: int | None = None, db=None) 
         "dialogue": scene.dialogue,
         "image_prompt": scene.image_prompt,
         "expected_image": scene.image_path,
+        "story_contract": _current_scene_story_contract(scene, project_id, db)
+        if db is not None and project_id is not None else {},
         "shot_spec": shot_spec if isinstance(shot_spec, dict) else None,
         "visible_characters": visible_characters,
         "character_sheet_contract": character_sheet_contract["prompt"],
@@ -1358,6 +1403,110 @@ def _scene_review_payload(scene: Scene, project_id: int | None = None, db=None) 
 def _visible_characters_for_scene(scene: Scene, project_id: int, db) -> list[dict]:
     from src.tasks.image_tasks import _visible_character_payload
     return _visible_character_payload(scene, project_id, db)
+
+
+def _attach_face_identity_evidence(metrics: dict, video_path: str, reference: str | None,
+                                   scene_payload: dict, shot_plan: dict | None) -> None:
+    """Apply face evidence only to single-subject reaction shots where a face is expected."""
+    if not settings.FACE_IDENTITY_AUDIT_ENABLED or not isinstance(shot_plan, dict):
+        return
+    if len(scene_payload.get("visible_characters") or []) != 1:
+        return
+    role = str(shot_plan.get("shot_role") or "").lower()
+    framing = str(shot_plan.get("framing") or "").lower()
+    if role not in {"emotion_reaction", "dialogue_reaction"} or not any(
+        term in framing for term in ("close", "medium", "近景", "特写", "中景")
+    ):
+        return
+    metrics["face_identity_audit"] = audit_video_identity(video_path, reference)
+
+
+def _current_scene_story_contract(scene: Scene, project_id: int, db) -> dict:
+    """Use saved story fields only when they still describe this scene."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project or not project.script:
+        return {}
+    try:
+        script = json.loads(project.script)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(script, dict) or not isinstance(script.get("scenes"), list):
+        return {}
+    matches = [item for item in script["scenes"] if isinstance(item, dict)
+               and str(item.get("scene_number")) == str(scene.scene_number)]
+    if len(matches) != 1:
+        return {}
+    item = matches[0]
+    description = item.get("visual_description") or item.get("description")
+    if not isinstance(description, str) or description.strip() != (scene.visual_description or "").strip():
+        return {}
+    if str(item.get("dialogue") or "").strip() != str(scene.dialogue or "").strip():
+        return {}
+    return {key: item[key] for key in ("precondition", "trigger", "obstacle", "single_action", "result_state", "speaker")
+            if isinstance(item.get(key), str) and item[key].strip()}
+
+
+def _preview_scene_signature(scene: Scene) -> str:
+    from src.services.local_previews import scene_signature
+    return scene_signature(scene)
+
+
+@celery_app.task(bind=True, name="preview_scene_video", autoretry_for=(), max_retries=0)
+def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signature: str) -> dict:
+    """Render an isolated, unapproved preview without changing project assets."""
+    from src.utils.storage import storage_manager
+
+    db = next(get_db())
+    try:
+        scene = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).first()
+        if not scene:
+            raise ValueError("分镜关键帧不存在，请先生成关键帧")
+        if _preview_scene_signature(scene) != scene_signature:
+            raise ValueError("分镜或关键帧已更新，请重新提交预览")
+        from src.services.local_previews import preview_opening
+        opening = str(preview_opening(scene))
+        visible = _visible_characters_for_scene(scene, project_id, db)
+        plan = VideoDirectorService(provider="local_comfyui").plan_scene(
+            scene, project_id, visible, story_contract=_current_scene_story_contract(scene, project_id, db),
+        )
+        if not getattr(scene, "audio_path", None) and not ltx_union.independent_scene(scene):
+            seconds = _normalization_duration_for_provider("local_comfyui", None, False, plan, {}, render_mode="preview")
+            if 0 < seconds < plan.target_duration_seconds:
+                frames = 4 * ceil((seconds * plan.fps - 1) / 4) + 1
+                plan = replace(plan, target_duration_seconds=seconds, num_frames=min(plan.num_frames, frames))
+        self.update_state(state="PROGRESS", meta={"stage": "rendering"})
+        destination = storage_manager.get_project_path(project_id) / "previews" / f"scene_{scene_id}_{self.request.id}.mp4"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        generator = _ComfyVideoGenerator(scene, shot_plan=plan)
+        generator.local_preview = True
+        try:
+            result = generator.generate_video(
+                image_path=opening, output_path=str(destination), num_frames=plan.num_frames,
+                fps=plan.fps, motion_bucket_id=plan.motion_bucket_id,
+                noise_aug_strength=plan.noise_aug_strength,
+            )
+        finally:
+            try:
+                generator.release_generation_resources()
+            except Exception as exc:
+                logger.warning("Could not release ComfyUI preview resources: {}", exc)
+        db.expire_all()
+        current = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).first()
+        if not current or _preview_scene_signature(current) != scene_signature:
+            raise ValueError("分镜或关键帧已更新，本次预览已过期")
+        from src.utils.atomic_json import write_json_atomic
+        if Path(result).resolve() != destination.resolve() or not destination.is_file():
+            raise ValueError("试拍视频未写入当前项目")
+        from src.services.local_previews import validate_trial_video
+        try:
+            validate_trial_video(destination)
+        except ValueError as exc:
+            write_json_atomic(destination.with_suffix(".source.json"), {"rejected": str(exc)})
+            raise
+        write_json_atomic(destination.with_suffix(".source.json"), {"signature": scene_signature})
+        return {"video_path": result, "scene_id": scene_id, "reviewed": False}
+    finally:
+        db.close()
 
 
 def _multimodal_references_for_scene(
@@ -2074,6 +2223,27 @@ def _review_score_from_batch(batch: dict, key: str) -> float | None:
     return None
 
 
+def _story_mismatch_message(review: dict) -> str | None:
+    """Keep the reason for a failed action check in candidate and publication reports."""
+    if review.get("status") != "needs_review":
+        return None
+    transition = review.get("action_transition") or {}
+    evidence = None
+    if transition.get("status") == "needs_review":
+        evidence = (transition.get("story_match") or {}).get("evidence")
+    if not evidence:
+        evidence = next((b["story_mismatch"] for b in review.get("batches") or []
+                         if isinstance(b, dict) and b.get("story_mismatch")), None)
+    if not evidence:
+        return None
+    scene = review.get("scene") or {}
+    number = scene.get("scene_number")
+    action = (scene.get("story_contract") or {}).get("single_action")
+    prefix = f"第 {number} 镜" if number else "分镜"
+    target = f"「{action[:90]}」" if isinstance(action, str) and action else ""
+    return f"{prefix}{target}与画面不符，需复核。{str(evidence).strip()[:300]}"
+
+
 def _video_gate_scores(review_report: dict) -> dict[str, float]:
     batches = review_report.get("batches") or []
     scores: dict[str, list[float]] = {
@@ -2246,7 +2416,7 @@ def _video_performance_gate_passes(candidate: dict) -> bool:
         if isinstance(shot_plan, dict):
             role = str(shot_plan.get("shot_role") or "").strip().lower()
             dialogue = str(shot_plan.get("dialogue") or candidate.get("dialogue") or "").strip()
-            if role and (role != "establishing" or dialogue):
+            if role and (role != "establishing" or dialogue.lower() not in NO_DIALOGUE_MARKERS):
                 return not settings.GENERATION_REQUIRE_VIDEO_REVIEW
         return True
     return _video_summary_gate_passes(gate)
@@ -2641,6 +2811,7 @@ def _review_final_video_after_postprocess(
     technical_metrics["start_frame_reference"] = video_start_frame_reference_metrics(
         video_path, scene.image_path,
     )
+    _attach_face_identity_evidence(technical_metrics, video_path, reference, scene_payload, shot_plan_payload)
     provider_metadata = quality_report.get("selected_provider_metadata")
     tracks = motion_tracks.plan_tracks(shot_plan_payload)
     if tracks:
@@ -2742,6 +2913,8 @@ def _review_final_video_after_postprocess(
     )
     if isinstance(technical_metrics.get("technical_score"), (int, float)):
         final_review["technical_score"] = technical_metrics["technical_score"]
+    if mismatch := _story_mismatch_message(review):
+        final_review["story_mismatch"] = mismatch
     if review.get("error"):
         final_review["error"] = review["error"]
     quality_report["video_sha256"] = final_review["video_sha256"]
@@ -2821,6 +2994,9 @@ def _final_video_acceptance_error(
         if isinstance(final_review.get("technical_metrics"), dict)
         else {}
     )
+    face_audit = technical_metrics.get("face_identity_audit")
+    if isinstance(face_audit, dict) and face_audit.get("status") != "passed":
+        return "Face identity audit needs review: " + str(face_audit.get("error") or face_audit.get("status") or "unavailable")
     track_error = _motion_track_error(final_review, final=final)
     if track_error:
         return track_error
@@ -3089,6 +3265,8 @@ def _final_video_acceptance_error(
                 f"final={final_pixel_format or 'unknown'})"
             )
     if final_review.get("status") != "passed":
+        if final_review.get("story_mismatch"):
+            return final_review["story_mismatch"]
         return f"Final normalized video review status={final_review.get('status') or 'unknown'}"
     if final_review.get("average", 0) < settings.GENERATION_VIDEO_MIN_SCORE:
         return (
@@ -3300,7 +3478,7 @@ def _select_best_video_candidate(
     if track_error:
         report["error"] = track_error
     elif best.get("status") != "passed":
-        report["error"] = f"Selected video review status={best.get('status') or 'unknown'}"
+        report["error"] = best.get("story_mismatch") or f"Selected video review status={best.get('status') or 'unknown'}"
     elif (
         settings.GENERATION_REQUIRE_VIDEO_REVIEW
         and isinstance(best.get("technical_metrics"), dict)
@@ -3507,7 +3685,7 @@ def _generate_quality_video_candidates(
                         motion_bucket_id=motion,
                         noise_aug_strength=noise,
                     )
-                except (ComfyUIWaitTimeout, GenerationCancelledError):
+                except (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout, GenerationCancelledError):
                     raise
                 except (ComfyUIError, GenerationProviderError, SVDError, OSError) as exc:
                     provider = getattr(svd_service, "provider", None)
@@ -3646,6 +3824,9 @@ def _generate_quality_video_candidates(
             candidate_technical_metrics["start_frame_reference"] = video_start_frame_reference_metrics(
                 generated_path, scene.image_path,
             )
+            _attach_face_identity_evidence(
+                candidate_technical_metrics, generated_path, reference, scene_payload, shot_plan_payload,
+            )
             _apply_audio_quality_contract(
                 candidate_technical_metrics,
                 generated_candidate.get("provider_metadata"),
@@ -3719,6 +3900,8 @@ def _generate_quality_video_candidates(
             if shot_plan_payload:
                 candidate["shot_plan"] = shot_plan_payload
             candidate["quality_pipeline"] = quality_pipeline.as_dict()
+            if mismatch := _story_mismatch_message(review):
+                candidate["story_mismatch"] = candidate["error"] = mismatch
             if review.get("error"):
                 candidate["error"] = review["error"]
             _attach_video_technical_metrics(candidate)
@@ -3781,6 +3964,8 @@ def generate_video_task(
         if not scene.image_path or not Path(scene.image_path).is_file():
             raise ValueError(f"Scene image file is missing: {scene_id}: {scene.image_path or '<empty>'}")
 
+        if is_diagnostic_media(scene.image_path):
+            raise ValueError("Diagnostic keyframes are preview-only; regenerate the scene image before production video generation")
         motion_tracks.require_scene_opening(scene)
         selected = False
         video_path = str(kwargs.get("output_path") or get_scene_video_path(project_id, scene_id))
@@ -3797,7 +3982,10 @@ def generate_video_task(
             shot_plan = VideoDirectorService(
                 provider=provider_name,
                 duration_override=kwargs.get("duration_seconds", kwargs.get("DURATION_SECONDS")),
-            ).plan_scene(scene, project_id, visible_characters)
+            ).plan_scene(
+                scene, project_id, visible_characters,
+                story_contract=_current_scene_story_contract(scene, project_id, db),
+            )
             spatial_contract = _frozen_spatial_contract_for_generation(
                 db, project_id, scene.scene_number,
             )
@@ -4102,8 +4290,13 @@ def generate_video_task(
                     kwargs.get("native_audio"),
                     multimodal_refs,
                 ),
+                audio_source=(str(scene.audio_path) if provider_name == "local_comfyui"
+                              and scene.dialogue and scene.audio_path and Path(scene.audio_path).is_file() else None),
                 preserve_provider_quality=provider_name in {"seedance_api", "local_omni"},
-                trim_guide_padding=bool(ltx_union.mode(shot_plan.as_dict())),
+                trim_guide_padding=(
+                    provider_name == "local_comfyui"
+                    or bool(ltx_union.mode(shot_plan.as_dict()))
+                ),
             )
             quality_report = _review_final_video_after_postprocess(
                 normalized,
@@ -4219,6 +4412,8 @@ def generate_sequence_video_task(
             raise ValueError("运动轨迹和参考视频控制镜头不支持合并生成")
         if any(not scene.image_path or not Path(scene.image_path).is_file() for scene in scenes):
             raise ValueError("Every sequence scene needs a generated keyframe")
+        if any(is_diagnostic_media(scene.image_path) for scene in scenes):
+            raise ValueError("Diagnostic keyframes are preview-only; regenerate affected scene images before sequence generation")
         previous_video_paths = {scene.id: scene.video_path for scene in scenes}
 
         provider_name = _configured_video_provider_name(kwargs)

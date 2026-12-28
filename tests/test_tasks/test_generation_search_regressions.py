@@ -13,6 +13,7 @@ from src.services.generation_review import ReviewError, review_reference_images
 from src.services.image_quality_service import (
     ImageQualitySelector, ImageReview, PLATFORM_AESTHETIC_FEATURES, PLATFORM_REFERENCE_FEATURES,
 )
+from src.services.character_reference_auto import _selected_turnaround_candidate
 from src.tasks.image_tasks import _generate_quality_candidates
 from src.tasks.video_tasks import _ComfyVideoGenerator, _select_best_video_candidate
 
@@ -242,8 +243,21 @@ def test_front_identity_review_cannot_omit_facial_geometry(tmp_path):
     response = image_report(9, candidate)["review"]
     response.update(facial_identity=None, reviewed_images=[9])
     reviewer = Mock(evaluate=Mock(return_value=ImageReview.model_validate(response)))
-    report = ImageQualitySelector(reviewer).review_candidate(9, candidate, {}, "front view")
+    report = ImageQualitySelector(reviewer).review_candidate(
+        9,
+        candidate,
+        {"visible_characters": [{"name": "Alice"}]},
+        "front view",
+    )
     assert report["status"] == "technical_only"
+
+
+def test_turnaround_selector_contract_reports_quality_error_instead_of_key_error():
+    with pytest.raises(ReviewError, match="does not contain the selected candidate"):
+        _selected_turnaround_candidate(
+            {"best_index": 1, "candidates": [{"index": 2, "review": {"facial_identity": None}}]},
+            "three_quarter_left",
+        )
     assert "not reviewed" in report["error"]
 
 

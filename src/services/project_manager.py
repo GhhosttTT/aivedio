@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import desc
 
 from src.database.models import Project, Character, Scene, ProjectStatus
+from src.utils import storage as storage_utils
 from src.utils.storage import get_project_storage_path, cleanup_project_files
 from src.utils.logger import logger
 
@@ -28,6 +29,21 @@ class ProjectManager:
         """
         self.db = db_session
     
+    @staticmethod
+    def _validated_name(name: str) -> str:
+        if not name or len(name.strip()) == 0:
+            raise ValueError("项目名称不能为空")
+
+        if len(name) > 100:
+            raise ValueError("项目名称不能超过100个字符")
+
+        # 验证名称只包含合法字符（中文、英文、数字、下划线、连字符、空格）
+        import re
+        if not re.match(r'^[\u4e00-\u9fa5a-zA-Z0-9_\-\s]+$', name):
+            raise ValueError("项目名称只能包含中文、英文、数字、下划线、连字符和空格")
+
+        return name.strip()
+
     def create_project(
         self,
         name: str,
@@ -52,18 +68,8 @@ class ProjectManager:
         Raises:
             ValueError: 如果输入验证失败
         """
-        # 输入验证
-        if not name or len(name.strip()) == 0:
-            raise ValueError("项目名称不能为空")
-        
-        if len(name) > 100:
-            raise ValueError("项目名称不能超过100个字符")
-        
-        # 验证名称只包含合法字符（中文、英文、数字、下划线、连字符、空格）
-        import re
-        if not re.match(r'^[\u4e00-\u9fa5a-zA-Z0-9_\-\s]+$', name):
-            raise ValueError("项目名称只能包含中文、英文、数字、下划线、连字符和空格")
-        
+        name = self._validated_name(name)
+
         try:
             # 创建项目对象
             # 对于可选文本字段，strip 后如果为空字符串则设为 None
@@ -72,7 +78,7 @@ class ProjectManager:
             stripped_outline = outline.strip() if outline else None
             
             project = Project(
-                name=name.strip(),
+                name=name,
                 user_id=user_id,
                 description=stripped_description if stripped_description else None,
                 theme=stripped_theme if stripped_theme else None,
@@ -82,6 +88,20 @@ class ProjectManager:
             
             # 保存到数据库
             self.db.add(project)
+            self.db.flush()
+            # SQLite may reuse IDs after a restore or deletion. While the
+            # insert holds the writer lock, skip directories from old projects.
+            if self.db.get_bind().dialect.name == "sqlite":
+                root = storage_utils.storage_manager.base_path
+                candidate = project.id
+                while any(os.path.lexists(path) for path in (
+                    root / "projects" / str(candidate),
+                    root / "characters" / str(candidate),
+                    root / f"project_{candidate}",
+                )):
+                    candidate += 1
+                if candidate != project.id:
+                    project.id = candidate
             self.db.commit()
             self.db.refresh(project)
             
@@ -164,11 +184,7 @@ class ProjectManager:
                 if field in allowed_fields:
                     # 特殊验证
                     if field == 'name':
-                        if not value or len(value.strip()) == 0:
-                            raise ValueError("项目名称不能为空")
-                        if len(value) > 100:
-                            raise ValueError("项目名称不能超过100个字符")
-                        value = value.strip()
+                        value = self._validated_name(value)
                     
                     # 对可选文本字段进行 strip，空字符串转为 None
                     if field in ['description', 'theme', 'outline'] and value:

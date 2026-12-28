@@ -1,3 +1,4 @@
+from tests.turnaround_fixture import reviewed_views
 import json
 
 from PIL import Image
@@ -23,10 +24,7 @@ def test_spatial_control_pack_freezes_pose_depth_camera_contracts(tmp_path, monk
     }))
     scenes = [Scene(project_id=1, scene_number=1, visual_description="Alice holds a letter at the office table.", dialogue="Look at this.")]
     characters = [Character(id=1, project_id=1, name="Alice", appearance=spec["identity_anchor"], visual_description=json.dumps(spec))]
-    views = {
-        view: _image(tmp_path / f"alice-{view}.png", "red")
-        for view in PRODUCTION_TURNAROUND_VIEWS
-    }
+    views = reviewed_views(characters[0])
     CharacterTurnaroundAlbumService().freeze_album(characters[0], views)
     service = SpatialControlAssetService()
 
@@ -86,7 +84,7 @@ def test_spatial_control_pack_reports_missing_turnaround_control_per_character(t
         "scene_number": 1,
         "control_type": "character_turnaround",
         "character": "Alice",
-        "missing": ["turnaround_album"],
+        "missing": list(PRODUCTION_TURNAROUND_VIEWS),
     } in report["control_gaps"]
 
 
@@ -111,13 +109,7 @@ def test_spatial_control_pack_embeds_turnaround_album_controls(tmp_path, monkeyp
         appearance=spec["identity_anchor"],
         visual_description=json.dumps(spec),
     )
-    views = {
-        view: _image(tmp_path / f"{view}.png", color)
-        for view, color in zip(
-            PRODUCTION_TURNAROUND_VIEWS,
-            ("red", "orange", "yellow", "green", "blue", "purple", "white", "black"),
-        )
-    }
+    views = reviewed_views(character)
     CharacterTurnaroundAlbumService().freeze_album(character, views)
 
     service = SpatialControlAssetService()

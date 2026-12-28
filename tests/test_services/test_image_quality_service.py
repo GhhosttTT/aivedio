@@ -723,6 +723,38 @@ def test_review_candidate_records_facial_identity_score(tmp_path):
     assert report["platform_score"] >= 4.0
 
 
+def test_review_candidate_allows_null_facial_identity_for_empty_scene(tmp_path):
+    image = tmp_path / "candidate.png"
+    make_image(image, (120, 120, 120))
+
+    class FakeReviewer:
+        def evaluate(self, _instruction, _payload, schema, images=()):
+            return schema.model_validate({
+                "prompt_alignment": {"score": 4, "evidence": "red envelope and office match the prompt"},
+                "composition": {"score": 4, "evidence": "desk and lamp form a readable vertical frame"},
+                "aesthetic_quality": {"score": 4, "evidence": "warm practical light looks intentional"},
+                "visual_integrity": {"score": 4, "evidence": "envelope and desk edges remain intact"},
+                "facial_identity": None,
+                "identity_consistency": {"score": 4, "evidence": "empty scene has no identity drift"},
+                "reviewed_images": [1],
+                "issues": [],
+            })
+
+    report = ImageQualitySelector(reviewer=FakeReviewer()).review_candidate(
+        1,
+        image,
+        {
+            "scene_number": 1,
+            "visual_description": "An empty office with a red envelope",
+            "visible_characters": [],
+        },
+        "empty office with a red envelope",
+    )
+
+    assert report["status"] == "passed"
+    assert report["review"]["facial_identity"] is None
+
+
 def test_review_candidate_accepts_turnaround_feature_scores(tmp_path):
     image = tmp_path / "candidate.png"
     make_image(image, (120, 120, 120))

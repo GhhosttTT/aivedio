@@ -164,6 +164,29 @@ def test_reference_review_payload_carries_identity_anchor():
     assert "mobile short-drama commercial portrait quality" in payload["reference_requirements"]
 
 
+def test_auto_freeze_requires_independent_front_review(tmp_path, monkeypatch):
+    fake = FakeComfyUI()
+    generator = CharacterReferenceAutoGenerator(comfyui_service=fake, generator=FakeDescriptionGenerator())
+    monkeypatch.setattr("src.services.character_reference_auto.settings.GENERATION_IMAGE_MIN_SCORE", 0.0)
+    monkeypatch.setattr("src.services.character_reference_auto.settings.GENERATION_IMAGE_PLATFORM_MIN_SCORE", 0.0)
+    monkeypatch.setattr("src.services.character_reference_auto.settings.GENERATION_REQUIRE_IMAGE_REVIEW", False)
+    monkeypatch.setattr("src.services.character_reference_auto.ImageQualitySelector.review_candidate",
+                        lambda self, *args: _passed_review(*args))
+    master = tmp_path / "master.png"
+    Image.new("RGB", (256, 256)).save(master)
+    result = generator.generate_turnaround_album(
+        character_name="林安", save_dir=str(tmp_path), count_per_view=1,
+        identity_reference_image=str(master), review_front=True,
+    )
+    assert result["success"]
+    assert result["selected_views"]["front"] != str(master)
+    assert result["quality_reports"]["front"]["turnaround_gate"]["status"] == "passed"
+    assert len(fake.calls) == len(PRODUCTION_TURNAROUND_VIEWS)
+    front = next(c for c in fake.calls if "turnaround_front_" in c["output_path"])
+    assert "front-facing symmetrical portrait" not in front["negative_prompt"]
+    assert "straight-on front view" in front["prompt"]
+
+
 def test_turnaround_album_generation_selects_each_required_view(tmp_path, monkeypatch):
     fake_comfy = FakeComfyUI()
     generator = CharacterReferenceAutoGenerator(comfyui_service=fake_comfy, generator=FakeDescriptionGenerator())
@@ -188,9 +211,11 @@ def test_turnaround_album_generation_selects_each_required_view(tmp_path, monkey
     assert set(result["selected_views"]) == set(PRODUCTION_TURNAROUND_VIEWS)
     assert set(result["quality_reports"]) == set(PRODUCTION_TURNAROUND_VIEWS)
     assert all(Path(path).is_file() for path in result["selected_views"].values())
-    assert len(fake_comfy.calls) == 45
+    # The audited identity master is reused as the front view; only the
+    # remaining views consume the requested candidate budget.
+    assert len(fake_comfy.calls) == 5 + (len(PRODUCTION_TURNAROUND_VIEWS) - 1) * 2
     prompts = [call["prompt"] for call in fake_comfy.calls]
-    assert any("strict front turnaround view" in prompt for prompt in prompts)
+    assert result["selected_views"]["front"] == result["identity_reference_image"]
     assert any("strict left 45 degree three-quarter view" in prompt for prompt in prompts)
     assert any("full-body head-to-toe model sheet" in prompt for prompt in prompts)
     assert any("intense short-drama expression sheet" in prompt for prompt in prompts)
@@ -203,10 +228,10 @@ def test_turnaround_album_generation_selects_each_required_view(tmp_path, monkey
     expression_calls = [call for call in view_calls if Path(call["output_path"]).name.startswith("turnaround_expression_")]
     assert expression_calls and all("full body head-to-toe visible" not in call["prompt"] for call in expression_calls)
     assert all("same scale as other views" in call["prompt"] for call in view_calls if call not in expression_calls)
-    assert Path(tmp_path / "林安" / "turnaround_front_quality.json").is_file()
-    assert result["quality_reports"]["front"]["turnaround_gate"]["status"] == "passed"
-    assert result["quality_reports"]["front"]["turnaround_contract"]["layout"].startswith("single character")
-    assert result["quality_reports"]["front"]["candidates"][0]["request"]["turnaround_contract"]["expected_features"]["face_shape"] == "oval face"
+    assert result["quality_reports"]["front"]["status"] == "not_reviewed"
+    assert "turnaround_gate" not in result["quality_reports"]["front"]
+    assert result["quality_reports"]["side"]["turnaround_gate"]["status"] == "passed"
+    assert result["quality_reports"]["side"]["turnaround_contract"]["layout"].startswith("single character")
     assert set(result["quality_reports"]["side"]["turnaround_gate"]["scores"]) == set(TURNAROUND_FEATURES["side"])
 
 
@@ -240,7 +265,7 @@ def test_turnaround_album_generation_blocks_failed_feature_gate(tmp_path, monkey
     )
 
     assert result["success"] is False
-    assert "Turnaround front feature gate failed" in result["message"]
+    assert "Turnaround three_quarter_left feature gate failed" in result["message"]
     assert result["selected_views"] == {}
 
 
@@ -282,10 +307,11 @@ def test_frozen_identity_and_master_image_are_reused_for_every_view(tmp_path, mo
     assert result["success"] is True
     assert result["character_data"]["outfit_details"] == "red jacket"
     assert result["character_data"]["distinctive_features"] == "mole beside left eye"
-    assert len(comfy.calls) == 40
-    assert reviewed_references == [str(portrait)] * 40
+    expected_calls = (len(PRODUCTION_TURNAROUND_VIEWS) - 1) * 3
+    assert len(comfy.calls) == expected_calls
+    assert reviewed_references == [str(portrait)] * expected_calls
     assert all(call["reference_image"] == str(portrait) and call["use_ipadapter"] for call in comfy.calls)
-    assert comfy.release_generation_resources.call_count == 40
+    assert comfy.release_generation_resources.call_count == expected_calls
     description.generate_character_description.assert_not_called()
 
 

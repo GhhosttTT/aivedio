@@ -37,8 +37,20 @@ Short-drama pacing contract. These rules are mandatory:
 4. The final two scenes must deliver either a strong payoff or an ending hook that makes the next episode necessary.
 5. At least half of the scenes should be dialogue-driven or reaction-driven, because short drama relies on readable conflict and emotional response.
 
+Short-drama production bible. These rules are mandatory:
+1. Before the scenes, make each character's external goal, hidden secret, fear, relationship to every other important character, and episode-level change explicit inside the character description.
+2. The protagonist must want something concrete in this episode. The opposing force must actively block it; do not use passive misunderstandings as the only conflict.
+3. Give every scene a cause and a consequence. The consequence becomes the next scene's starting condition. Track important props, locations, injuries, messages, and character knowledge explicitly.
+4. Keep one dramatic beat per scene. A beat may be an action, a reaction, a decision, a reveal, or a pause, but never several sequential actions joined by "然后/接着/随后".
+5. Plan the episode as: hook -> immediate objective -> resistance -> escalation -> reveal or reversal -> choice -> payoff or cliffhanger. Do not place the reveal before the audience has seen the clue that makes it fair.
+6. Dialogue must change the situation. Avoid greetings, exposition, and generic emotional statements unless they create a new decision or raise the stakes.
+
 写作要求：
 - 先安排冲突和转折，再把故事拆成能单独出图/出视频的镜头。
+- 对照大纲逐项保留关键角色、地点、时间跨度、选择与结局。要求实地走访时要拍出现场，不以翻阅记录代替。
+- 用可见证据串联起因和结果。跨日验证必须有时间转换，保持指标定义和样本一致，不能提前出现结果。
+- 合并没有新信息的光标移动、连续点击和等待。每镜都带来新线索、阻力或选择。
+- 写明视线落点、物件相对位置和切出画面。看屏幕用过肩镜头展示目标，精确数值另给插入镜头或台词。
 - 把钩子、冲突升级、反转、结尾悬念写进“故事节点”和画面行动，不要只写在摘要里。
 - 一个分镜只表现一个时间点、一个主要动作、一个视觉焦点。
 - 递物拆成“物品特写”和“接收者反应”；进入房间再坐下拆成两个分镜。
@@ -53,11 +65,16 @@ Short-drama pacing contract. These rules are mandatory:
 100字以内的故事摘要，包含冲突和结局。
 
 【角色】
-- 实际姓名：年龄、性别、发型、一件标识服装；性格和故事定位。
+- 实际姓名：年龄、性别、发型、一件标识服装；性格、外部目标、隐藏秘密、恐惧、与其他角色的关系、本集变化。
 
 【分镜】
 分镜1：
 - 故事节点：本镜头推进什么情节，20字以内
+- 前置状态：镜头开始时人物、地点和关键道具的状态，25字以内
+- 触发原因：为什么此刻发生这个动作或反应，25字以内
+- 阻碍或冲突：谁或什么阻止目标，25字以内；无冲突填 无
+- 单一动作：本镜头唯一的主要动作或反应，25字以内
+- 结果状态：动作结束后留下的可见结果，25字以内
 - 环境描述：一个地点，必要道具，30字以内
 - 人物描述：可见人物和一个动作或静态表情，30字以内
 - 镜头描述：一个景别、一个角度、视觉焦点，20字以内

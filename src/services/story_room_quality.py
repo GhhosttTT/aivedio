@@ -93,7 +93,14 @@ class StoryRoomQualityService:
     ]
 
     def evaluate(self, project: Project, scenes: list[Scene], script_scenes: dict[int, dict] | None = None) -> StoryRoomQualityReport:
-        script_scenes = script_scenes or {}
+        # The persisted structured script is the source of truth for story-room
+        # checks.  Callers that do not pass an explicit map must still receive
+        # the same contract; otherwise generated shot metadata is silently
+        # ignored by the production gate.
+        if script_scenes is None:
+            script_scenes = self._script_scene_map(project)
+        else:
+            script_scenes = script_scenes or {}
         ordered = sorted(scenes, key=lambda scene: scene.scene_number)
         scene_texts = [self._scene_text(scene, script_scenes.get(scene.scene_number, {})) for scene in ordered]
         full_text = " ".join(scene_texts)
@@ -113,9 +120,24 @@ class StoryRoomQualityService:
             )),
         ]))
 
-        dialogue_count = sum(1 for scene in ordered if (scene.dialogue or "").strip())
+        dialogue_count = sum(1 for scene in ordered
+                             if (scene.dialogue or "").strip().lower() not in {"", "无", "无对白", "none", "null", "-"})
         dialogue_density = round(dialogue_count / max(len(ordered), 1), 3)
         overloaded = self._overloaded_scene_notes(ordered, script_scenes)
+        contract_fields = ("precondition", "trigger", "obstacle", "single_action", "result_state")
+        contract_items = [
+            script_scenes.get(scene.scene_number, {})
+            for scene in ordered
+            if scene.scene_number in script_scenes
+        ]
+        contract_complete = sum(
+            1 for item in contract_items
+            if all(str(item.get(field) or "").strip() for field in contract_fields)
+        )
+        contract_coverage = round(
+            contract_complete / max(1, len(contract_items)),
+            3,
+        ) if contract_items else 1.0
         conflict_count = self._count_terms(full_text, self.ESCALATION_TERMS)
         emotion_count = self._count_terms(full_text, self.EMOTION_TERMS)
         hook_count = self._count_terms(early_text, self.HOOK_TERMS) + len(re.findall(r"[!?！？]", early_text))
@@ -164,6 +186,8 @@ class StoryRoomQualityService:
             "beat_order_valid": beat_order_valid,
             "emotion_signals": emotion_count,
             "overloaded_scene_count": len(overloaded),
+            "shot_contract_coverage": contract_coverage,
+            "shot_contract_scene_count": len(contract_items),
         }
 
         beat_evidence = {
@@ -224,6 +248,8 @@ class StoryRoomQualityService:
             missing.append("emotional_progression")
         if overloaded:
             missing.append("atomic_shots")
+        if contract_items and contract_coverage < 1.0:
+            missing.append("shot_contract")
 
         score = max(0, 9 - len(missing))
         critical_beats = {
@@ -245,6 +271,12 @@ class StoryRoomQualityService:
             else "weak"
         )
         rewrite_actions = self._rewrite_actions(missing, overloaded)
+        runs = self._interface_runs(ordered, script_scenes)
+        signals["interface_runs"] = runs
+        rewrite_actions[:0] = [
+            f"第 {start}–{end} 镜连续操作界面。只保留改变决定的证据，其余改拍人物的质疑、选择和后果。"
+            for start, end in runs
+        ]
         repair_queue = build_repair_queue({
             "status": status,
             "kind": "story_room_quality",
@@ -358,6 +390,11 @@ class StoryRoomQualityService:
             scene.dialogue or "",
             str(script_scene.get("story_beat") or ""),
             str(script_scene.get("emotion") or script_scene.get("情感") or ""),
+            str(script_scene.get("precondition") or ""),
+            str(script_scene.get("trigger") or ""),
+            str(script_scene.get("obstacle") or ""),
+            str(script_scene.get("single_action") or ""),
+            str(script_scene.get("result_state") or ""),
         ]
         return " ".join(part for part in parts if part)
 
@@ -379,6 +416,24 @@ class StoryRoomQualityService:
             if self._count_terms(text, terms) > 0
         ]
 
+    @staticmethod
+    def _interface_runs(ordered, script_scenes) -> list[list[int]]:
+        """Advisory only. A visible reaction or a gap breaks the sequence."""
+        operation = re.compile(r"点击|光标|勾选|鼠标|按钮|选项卡|看板显示|状态标记|屏幕插入|界面特写|滑动页面")
+        reaction = re.compile(r"质问|反问|怒视|抬眼|对视|发抖|颤抖|愣住|皱眉|落泪|哽咽|推开|抢走")
+        groups = []
+        for scene in ordered:
+            number = scene.scene_number
+            action = script_scenes.get(number, {}).get("single_action") or ""
+            visual = f"{action} {scene.visual_description or ''}"
+            if not operation.search(visual) or reaction.search(visual):
+                continue
+            if groups and groups[-1][1] + 1 == number:
+                groups[-1][1] = number
+            else:
+                groups.append([number, number])
+        return [pair for pair in groups if pair[1] - pair[0] >= 2]
+
     def _escalation_windows(self, scene_texts: list[str]) -> int:
         count = 0
         for start in range(0, len(scene_texts), 4):
@@ -390,9 +445,20 @@ class StoryRoomQualityService:
     def _overloaded_scene_notes(self, scenes: list[Scene], script_scenes: dict[int, dict]) -> list[dict]:
         notes = []
         for scene in scenes:
-            text = self._scene_text(scene, script_scenes.get(scene.scene_number, {}))
-            hits = sorted({term for term in self.MULTI_ACTION_TERMS if term.lower() in text.lower()})
-            comma_count = len(re.findall(r"[，,；;]", text))
+            # Do not count punctuation in metadata, dialogue or duplicated action text as blocking.
+            item = script_scenes.get(scene.scene_number, {})
+            text = str(scene.visual_description or "") + " " + str(item.get("single_action") or "")
+            hits = []
+            for term in self.MULTI_ACTION_TERMS:
+                if term == "再":
+                    # "再次打开" is one product rule, not two visible actions.
+                    present = bool(re.search(r"再(?!次)", text))
+                else:
+                    present = term.lower() in text.lower()
+                if present:
+                    hits.append(term)
+            hits = sorted(set(hits))
+            comma_count = len(re.findall(r"[，,；;]", scene.visual_description or ""))
             if len(hits) >= 3 or comma_count >= 7:
                 notes.append({
                     "scene_number": scene.scene_number,
@@ -423,6 +489,8 @@ class StoryRoomQualityService:
             actions.append("Place the hook early, a reversal in the middle, and a payoff or cliffhanger after the reversal.")
         if "emotional_progression" in missing:
             actions.append("Assign visible emotions to beats so reactions escalate across the episode.")
+        if "shot_contract" in missing:
+            actions.append("Complete the production shot contract: starting state, trigger, obstacle, single action, and end state for every shot.")
         if overloaded:
             numbers = ", ".join(str(item["scene_number"]) for item in overloaded[:8])
             actions.append(f"Split overloaded shots into atomic visual beats: {numbers}.")

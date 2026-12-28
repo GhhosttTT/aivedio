@@ -8,6 +8,7 @@ AI 短剧系统服务启动脚本
 4. Frontend (前端开发服务器)
 """
 
+import importlib.util
 import re
 import shutil
 import sys
@@ -272,13 +273,26 @@ def check_database():
         return False
 
 
+def comfy_command(project_root):
+    root = Path(project_root) / 'ComfyUI'
+    python = root / '.venv' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+    command = [str(python) if python.is_file() else sys.executable]
+    if sys.platform == 'win32':
+        command.extend(['-X', 'faulthandler', '-u'])
+    command.extend(['main.py', '--listen', '127.0.0.1', '--port', '8188', '--lowvram'])
+    if sys.platform == 'win32':
+        command.extend(['--disable-async-offload', '--disable-pinned-memory',
+                        '--disable-cuda-malloc', '--reserve-vram', '1.5'])
+    return command
+
+
 def build_services(project_root):
     """Return the local development service list."""
     services = []
     if (project_root / 'ComfyUI' / 'main.py').is_file():
         services.append({
             'name': 'ComfyUI',
-            'cmd': [sys.executable, 'main.py', '--listen', '127.0.0.1', '--port', '8188'],
+            'cmd': comfy_command(project_root),
             'cwd': str(project_root / 'ComfyUI'),
             'port': 8188,
             'delay': 10
@@ -290,10 +304,10 @@ def build_services(project_root):
         'port': 8000,
         'delay': 5
     })
-    if shutil.which('celery'):
+    if importlib.util.find_spec('celery'):
         services.append({
             'name': 'Celery Worker',
-            'cmd': ['celery', '-A', 'src.tasks.celery_app', 'worker', '--pool=solo', '--loglevel=info'],
+            'cmd': [sys.executable, '-m', 'celery', '-A', 'src.tasks.celery_app:celery_app', 'worker', '--pool=solo', '--concurrency=1', '--loglevel=info'],
             'cwd': str(project_root),
             'port': None,  # Celery 不监听端口
             'delay': 3
@@ -349,7 +363,7 @@ def main():
     services = build_services(project_root)
     if not any(service['name'] == 'Redis' for service in services):
         print_info("未找到 redis-server，跳过本地 Redis；可用 Docker 启动 redis 服务")
-    if not shutil.which('celery'):
+    if not importlib.util.find_spec('celery'):
         print_warning("未找到 celery，跳过 Celery Worker")
     if not shutil.which('npm'):
         print_warning("未找到 npm，跳过前端开发服务器")

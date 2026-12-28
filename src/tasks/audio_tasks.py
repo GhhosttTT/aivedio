@@ -3,20 +3,27 @@
 import json
 import hashlib
 import math
+import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 from src.database.database import get_db
 from src.database.models import Character, Scene
 from src.services.draft_media_service import draft_fallback_enabled, get_draft_media_service
+from src.services.dialogue_repair import (
+    already_published, lock_repair_scene, prepare_repair_subtitle, repair_snapshot, require_current_repair,
+)
+from src.services.generation_review import write_report
+from celery.exceptions import Ignore
 from src.services.character_service import get_character_manager
 from src.services.repair_queue import attach_repair_queue
-from src.services.subtitle_generator import get_subtitle_generator
 from src.services.tts_service import get_tts_service, resolve_speaker_id
+from src.services import mimo_tts
 from src.services.video_quality_metrics import _audio_signal_metrics
 from src.tasks.celery_app import celery_app
 from src.utils.logger import get_logger
 from src.utils.storage import get_scene_audio_path
-from src.utils.media_quality_paths import audio_quality_report_path
+from src.utils.media_quality_paths import audio_quality_report_path, subtitle_quality_report_path
 
 logger = get_logger(__name__)
 
@@ -41,13 +48,48 @@ def has_spoken_dialogue(text: str | None) -> bool:
     if not text:
         return False
     normalized = text.strip().lower()
-    return normalized not in {"无", "无对白", "none", "null", "n/a", "na", "-", "没有对白"}
+    return bool(normalized) and normalized not in {"无", "无对白", "none", "null", "n/a", "na", "-", "没有对白"}
+
+
+def _speaker_shot_cue(shot_spec: object, speaker: str | None) -> str | None:
+    """Read only the named speaker's unique state; never another actor or global mood."""
+    if not isinstance(shot_spec, dict) or not isinstance(speaker, str) or not speaker.strip():
+        return None
+    states = shot_spec.get("character_states")
+    if not isinstance(states, list):
+        return None
+    matched = [state for state in states if isinstance(state, dict)
+               and state.get("character_name") == speaker.strip()]
+    if len(matched) != 1:
+        return None
+    value = matched[0].get("emotion")
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        return None
+    return value.strip()
+
+
+def _speaker_shot_emotion(shot_spec: object, speaker: str | None) -> str | None:
+    value = _speaker_shot_cue(shot_spec, speaker)
+    if value is None:
+        return None
+    # Reuse only emotion values the existing adapter already requests.
+    mapping = {
+        "angry": "angry", "愤怒": "angry", "生气": "angry",
+        "sad": "sad", "悲伤": "sad", "失落": "sad",
+        "fearful": "fearful", "恐惧": "fearful", "害怕": "fearful",
+        "surprised": "surprised", "惊讶": "surprised", "震惊": "surprised",
+        "happy": "happy", "开心": "happy", "喜悦": "happy",
+        "neutral": "neutral", "平静": "neutral",
+    }
+    return mapping.get(value.strip().lower())
 
 
 def dialogue_audio_profile(
     text: str | None,
     repair_action: str | None = None,
     personality: str | None = None,
+    shot_spec: object = None,
+    speaker: str | None = None,
 ) -> dict[str, object]:
     """Return TTS controls from both the character bible and the current line."""
     normalized = (text or "").strip()
@@ -60,7 +102,11 @@ def dialogue_audio_profile(
             emotion = candidate
             reason = f"keyword_{candidate}"
             break
-    if emotion == "neutral":
+    directed_emotion = _speaker_shot_emotion(shot_spec, speaker)
+    if directed_emotion is not None:
+        emotion = directed_emotion
+        reason = "shot_character_emotion"
+    if emotion == "neutral" and directed_emotion is None:
         for candidate, keywords in PERSONALITY_CUES:
             if any(keyword.lower() in personality_text for keyword in keywords):
                 emotion = candidate
@@ -86,7 +132,7 @@ def dialogue_audio_profile(
         speed = 1.08
 
     if repair_action == "refine_dialogue_audio_delivery":
-        if emotion == "neutral":
+        if emotion == "neutral" and directed_emotion is None:
             emotion = "angry" if any(term in normalized for term in ("为什么", "到底", "骗", "不许")) else "surprised"
             reason = "repair_forced_emotion"
         speed = min(1.12, max(0.88, speed))
@@ -214,6 +260,48 @@ def _valid_positive_duration(value) -> bool:
     )
 
 
+def _validate_audio_artifact(result_path: str, expected_path: str) -> float:
+    """Require the owned version, actual format, one audio stream and full decode."""
+    path = Path(result_path)
+    if path.resolve() != Path(expected_path).resolve() or not path.is_file():
+        raise ValueError("TTS did not return the requested audio version")
+    expected = {".mp3": ("mp3", "mp3"), ".wav": ("wav", "pcm_s16le")}
+    format_name, codec = expected[path.suffix.lower()]
+    raw = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name:format=format_name,duration", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    metadata = json.loads(raw.stdout)
+    streams = metadata.get("streams") or []
+    fmt = metadata.get("format") or {}
+    if (len(streams) != 1 or streams[0].get("codec_type") != "audio"
+            or streams[0].get("codec_name") != codec or fmt.get("format_name") != format_name):
+        raise ValueError("Generated audio format does not match the requested version")
+    duration = float(fmt.get("duration") or 0)
+    if not _valid_positive_duration(duration):
+        raise ValueError("Generated audio duration is invalid")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-map", "0:a:0", "-f", "null", "-"],
+        capture_output=True, check=True, timeout=90,
+    )
+    return duration
+
+
+def _character_voice_inputs(db, project_id, speaker):
+    character = db.query(Character).filter(
+        Character.project_id == project_id,
+        Character.name == str(speaker or "").strip(),
+    ).first()
+    voice_profile = {}
+    if character:
+        asset_pack = get_character_manager().get_character_asset_pack(character.id, project_id)
+        if isinstance(asset_pack, dict) and asset_pack.get("status") == "frozen":
+            voice_profile = asset_pack.get("voice_profile") or {}
+    personality = getattr(character, "personality", None) if character else None
+    return voice_profile, personality if isinstance(personality, str) else None
+
+
 @celery_app.task(bind=True, name="generate_audio")
 def generate_audio_task(
     self,
@@ -234,59 +322,85 @@ def generate_audio_task(
         if not scene or scene.project_id != project_id:
             raise ValueError(f"Scene not found: {scene_id}")
 
+        repair = kwargs.get("repair_action") == "refine_dialogue_audio_delivery"
+        expected = None
+        if repair:
+            if kwargs.get("joint_dialogue_repair") is not True:
+                raise ValueError("Legacy dialogue repair must be requeued by the updated scheduler")
+            require_current_repair(db, project_id, task_id)
+            if (scene.dialogue or "") != (text or "") or (scene.character_name or "default").strip() != (speaker or "default").strip():
+                raise ValueError("Dialogue repair inputs changed; please requeue")
+            if already_published(scene, task_id):
+                raise Ignore("Dialogue repair pair already published")
+            expected = repair_snapshot(scene)
         if not has_spoken_dialogue(text):
+            if repair:
+                raise ValueError("Dialogue repair has no spoken dialogue")
             scene.audio_path = None
             scene.audio_duration = 0.0
             db.commit()
             return {"scene_id": scene_id, "audio_path": None, "duration": 0.0, "status": "skipped"}
 
-        audio_path = get_scene_audio_path(project_id, scene_id)
+        # A repaired scene must get a fresh media URL and must not overwrite
+        # the previously reviewed bytes. The TTS adapter requests MP3; draft
+        # silence is separately written as PCM WAV.
+        base_audio_path = Path(get_scene_audio_path(project_id, scene_id))
+        versioned_audio = base_audio_path.with_name(f"{base_audio_path.stem}_{uuid4().hex}")
+        audio_path = str(versioned_audio.with_suffix(".mp3"))
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "tts_generation"})
-        character = db.query(Character).filter(
-            Character.project_id == project_id,
-            Character.name == str(speaker or "").strip(),
-        ).first()
-        voice_profile = {}
-        if character:
-            asset_pack = get_character_manager().get_character_asset_pack(character.id, project_id)
-            if isinstance(asset_pack, dict) and asset_pack.get("status") == "frozen":
-                voice_profile = asset_pack.get("voice_profile") or {}
-        character_personality = getattr(character, "personality", None) if character else None
-        if not isinstance(character_personality, str):
-            character_personality = None
+        voice_profile, character_personality = _character_voice_inputs(db, project_id, speaker)
         profile = dialogue_audio_profile(
             text,
             kwargs.get("repair_action"),
             character_personality,
+            shot_spec=getattr(scene, "shot_spec", None),
+            speaker=speaker,
         )
         resolved_speaker, voice_source = resolve_speaker_id(speaker, voice_profile)
         profile = {
             **profile,
+            # Report exactly the controls sent to TTS, not only the inferred
+            # defaults. Requested controls do not prove acoustic delivery.
+            "emotion": kwargs.get("emotion", profile["emotion"]),
+            "speed": kwargs.get("speed", profile["speed"]),
+            "delivery_control_source": {
+                "emotion": "explicit_request" if "emotion" in kwargs else "inferred",
+                "speed": "explicit_request" if "speed" in kwargs else "inferred",
+            },
             "voice_id": resolved_speaker,
             "voice_source": voice_source,
             "requested_speaker": str(speaker or "default").strip() or "default",
         }
 
+        official_requested = False
+        director_cue = None
         try:
-            generated = get_tts_service().generate_speech(
+            service = get_tts_service()
+            official_requested = getattr(service, "protocol", None) == mimo_tts.PROTOCOL
+            # Do not send a conflicting old shot direction when the caller
+            # explicitly supplies an emotion or speed override.
+            if official_requested and "emotion" not in kwargs and "speed" not in kwargs:
+                director_cue = _speaker_shot_cue(getattr(scene, "shot_spec", None), speaker)
+            generated = service.generate_speech(
                 text=text,
                 output_path=audio_path,
                 speaker=resolved_speaker,
-                emotion=kwargs.get("emotion", profile["emotion"]),
-                speed=kwargs.get("speed", profile["speed"]),
+                emotion=profile["emotion"],
+                speed=profile["speed"],
+                **({"director_cue": director_cue} if official_requested else {}),
             )
             if isinstance(generated, tuple):
                 result_path, duration = generated
             else:
                 result_path = generated
-                duration = get_subtitle_generator()._get_audio_duration(result_path)
+                duration = None
         except Exception as exc:
             if not draft_fallback_enabled():
                 raise
             logger.warning("Real TTS failed; using draft silent audio: scene_id={}, error={}", scene_id, exc)
             result_path, duration = get_draft_media_service().generate_silent_audio(
                 text=text,
-                output_path=audio_path,
+                output_path=str(versioned_audio.with_suffix(".wav")),
             )
             profile = {
                 **profile,
@@ -295,17 +409,15 @@ def generate_audio_task(
                 "fallback_error": str(exc),
             }
 
-        reported_duration = duration
-        measured_duration = get_subtitle_generator()._get_audio_duration(result_path)
-        duration = measured_duration if measured_duration and measured_duration > 0 else 0.0
-        if not duration:
-            logger.warning("Generated audio duration could not be decoded: scene_id={}", scene_id)
-        if not duration or duration <= 0:
-            duration = get_draft_media_service().estimate_dialogue_duration(text)
+        expected_path = str(versioned_audio.with_suffix(".wav")) if profile.get("is_draft") else audio_path
+        measured_duration = _validate_audio_artifact(result_path, expected_path)
+        reported_duration = duration if duration is not None else measured_duration
+        duration = measured_duration
+        if official_requested and not profile.get("is_draft"):
+            profile["provider_receipt"] = mimo_tts.verify_receipt(
+                result_path, text, resolved_speaker, profile["emotion"], profile["speed"], director_cue,
+            )
 
-        scene.audio_path = result_path
-        scene.audio_duration = duration
-        scene.subtitle_path = None
         report = dialogue_audio_quality_report(
             scene,
             text,
@@ -316,10 +428,23 @@ def generate_audio_task(
             measured_duration=measured_duration,
             reported_duration=reported_duration,
         )
-        audio_quality_report_path(result_path).write_text(
-            json.dumps(report, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        paired_subtitle = None
+        if repair:
+            report["repair_task_id"] = task_id
+            paired_subtitle, subtitle_report = prepare_repair_subtitle(scene, task_id, result_path, report)
+            scene = lock_repair_scene(db, project_id, scene_id, task_id, expected)
+            current_voice, current_personality = _character_voice_inputs(db, project_id, speaker)
+            if (resolve_speaker_id(speaker, current_voice) != (resolved_speaker, voice_source)
+                    or current_personality != character_personality):
+                raise ValueError("Dialogue repair voice binding changed")
+            if (hashlib.sha256(Path(result_path).read_bytes()).hexdigest() != report["audio_sha256"]
+                    or hashlib.sha256(Path(paired_subtitle).read_bytes()).hexdigest() != subtitle_report["subtitle_sha256"]
+                    or json.loads(subtitle_quality_report_path(paired_subtitle).read_text(encoding="utf-8")) != subtitle_report):
+                raise ValueError("Dialogue repair candidate changed before publication")
+        write_report(audio_quality_report_path(result_path), report)
+        scene.audio_path = result_path
+        scene.audio_duration = duration
+        scene.subtitle_path = paired_subtitle
         db.commit()
 
         logger.info("Audio generation completed: scene_id={}, path={}, duration={}", scene_id, result_path, duration)

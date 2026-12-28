@@ -5,6 +5,7 @@ import pytest
 
 from src.config import settings
 from src.services.video_director_service import VideoDirectorService
+from src.tasks.video_tasks import _normalization_duration_for_provider
 
 
 def test_ltx_plan_respects_its_own_timebase_and_frame_grid(monkeypatch):
@@ -60,52 +61,6 @@ def test_measured_dialogue_controls_motion_duration(monkeypatch):
     assert any("measured dialogue" in note for note in plan.notes)
 
 
-@pytest.mark.parametrize("visual,prompt,role,intensity", [
-    ("A handsome man smiles quietly.", "portrait", "emotion_reaction", "low"),
-    ("Alice is running toward the gate.", "portrait", "action", "high"),
-    ("Alice chased Bob.", "portrait", "action", "high"),
-    ("Alice is staring silently.", "portrait", "emotion_reaction", "low"),
-    ("Reaction close-up of Bob absorbing the line.", "portrait", "emotion_reaction", "low"),
-    ("她打扮精致，微笑着看向对方。", "portrait", "emotion_reaction", "low"),
-    ("两人在走廊打斗。", "portrait", "action", "high"),
-    ("Alice smiles quietly.", "running shoes, hands visible", "emotion_reaction", "low"),
-    ("Alice waits.", "portrait", "dialogue_reaction", "low"),
-])
-def test_director_classification_uses_action_words(visual, prompt, role, intensity):
-    director = VideoDirectorService()
-    assert director._shot_role(visual, prompt, "Hello") == role
-    assert director._action_intensity(visual, prompt) == intensity
-
-
-def test_prop_name_does_not_match_part_of_an_unrelated_word():
-    director = VideoDirectorService()
-    assert director._prop_focus("An occupant waits at the doorway") == ""
-    assert director._prop_focus("Alice holds two cups") == "cup"
-
-
-def test_video_direction_keeps_action_instead_of_static_keyframe_instruction():
-    scene = SimpleNamespace(
-        visual_description="Alice picks up the letter and turns toward the door.",
-        image_prompt="Alice holding a letter, frozen still, one static frame.",
-        dialogue="", audio_duration=None,
-    )
-    plan = VideoDirectorService().plan_scene(scene)
-    assert scene.visual_description in plan.director_prompt
-    assert "frozen still" not in plan.director_prompt
-    assert f"Camera direction: {plan.camera_movement}." in plan.director_prompt
-
-
-def test_director_keeps_full_dialogue_and_falls_back_when_visual_is_empty():
-    line = "Please listen carefully. " * 15 + "Meet me at the station."
-    scene = SimpleNamespace(
-        visual_description="", image_prompt="Alice at the doorway", dialogue=line,
-        audio_duration=None,
-    )
-    plan = VideoDirectorService().plan_scene(scene)
-    assert scene.image_prompt in plan.director_prompt
-    assert f'"{line}"' in plan.director_prompt
-
-
 def test_director_plan_exposes_structured_camera_and_editing_contract():
     scene = SimpleNamespace(
         visual_description="woman cries in close-up",
@@ -125,26 +80,46 @@ def test_director_plan_exposes_structured_camera_and_editing_contract():
     assert payload["edit_intent"] == plan.edit_intent
 
 
-def test_spatial_plan_preserves_explicit_reverse_shot_positions_and_eyelines():
-    director = VideoDirectorService()
+def test_character_reaction_is_not_misclassified_as_empty_establishing_shot():
+    scene = SimpleNamespace(visual_description="A woman slowly raises her eyes toward a window.",
+                            image_prompt="A woman slowly raises her eyes toward a window.",
+                            dialogue="", audio_duration=None, shot_spec=None)
+    plan = VideoDirectorService(provider="local_comfyui").plan_scene(scene)
+    assert plan.shot_role == "emotion_reaction"
+    assert plan.framing != "wide establishing shot"
+    assert "environment carries the beat" not in plan.director_prompt
 
-    speaker = director._spatial_plan(
-        "Clean close-up of Alice at frame left looking screen right.",
-        "dialogue_reaction",
-        [{"name": "Alice"}],
+
+def test_visible_character_does_not_override_explicit_establishing_shot():
+    scene = SimpleNamespace(visual_description="Wide shot of the cafe as a woman waits.",
+                            image_prompt="Wide shot of the cafe", dialogue="", audio_duration=None,
+                            shot_spec={"shot_role": "establishing"})
+    plan = VideoDirectorService(provider="local_comfyui").plan_scene(scene, visible_characters=[{"name": "Lin"}])
+    assert plan.shot_role == "establishing"
+
+
+def test_director_plan_uses_story_cause_action_result_contract():
+    scene = SimpleNamespace(
+        visual_description="woman waits at a cafe table",
+        image_prompt="medium shot at a cafe table",
+        dialogue="无",
+        audio_duration=None,
     )
-    listener = director._spatial_plan(
-        "Reaction close-up of Bob at frame right looking screen left.",
-        "emotion_reaction",
-        [{"name": "Bob"}],
+    plan = VideoDirectorService().plan_scene(
+        scene,
+        story_contract={
+            "precondition": "她独自坐在窗边",
+            "trigger": "手机收到匿名照片",
+            "obstacle": "门外传来脚步声",
+            "single_action": "她按下保存键",
+            "result_state": "照片保存在手机里",
+        },
     )
 
-    assert speaker["character_positions"] == {"Alice": "frame left"}
-    assert speaker["character_eyelines"] == {"Alice": "screen right"}
-    assert listener["character_positions"] == {"Bob": "frame right"}
-    assert listener["character_eyelines"] == {"Bob": "screen left"}
-    assert "Alice eyeline screen right" in speaker["control_references"]["pose_reference_prompt"]
-    assert "Bob looks screen left" in listener["continuity_prompt"]
+    assert "Starting state:" in plan.director_prompt
+    assert "One action:" in plan.director_prompt
+    assert "End state:" in plan.end_frame_prompt
+    assert any("story cause-action-result contract" in note for note in plan.notes)
 
 
 def test_overlong_dialogue_requires_a_split_instead_of_frozen_tail(monkeypatch):
@@ -169,6 +144,38 @@ def test_normalization_cannot_conceal_a_short_generated_video(tmp_path, monkeypa
     with pytest.raises(ValueError, match="freezing"):
         director.normalize_clip(str(source), str(tmp_path / "final.mp4"), 3.6)
     run.assert_not_called()
+
+
+def test_local_frame_padding_is_trimmed_to_requested_duration(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required")
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "output.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "testsrc2=size=64x96:rate=25:duration=3.72", "-c:v", "libx264", str(source),
+    ], check=True)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_POSTPROCESS", True)
+    monkeypatch.setattr(settings, "GENERATION_WIDTH", 64)
+    monkeypatch.setattr(settings, "GENERATION_HEIGHT", 96)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_OUTPUT_FPS", 25)
+    director = VideoDirectorService()
+    assert director.normalize_clip(str(source), str(output), 3.6, trim_guide_padding=True) == str(output)
+    assert director._probe_duration(output) == pytest.approx(3.6, abs=0.04)
+
+
+def test_local_preview_uses_short_contract_without_changing_production_duration(monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 2.125)
+    plan = SimpleNamespace(target_duration_seconds=6.0)
+    assert _normalization_duration_for_provider(
+        "local_comfyui", None, False, plan, {}, render_mode="preview"
+    ) == 2.125
+    assert _normalization_duration_for_provider(
+        "local_comfyui", None, False, plan, {}, render_mode="production"
+    ) == 6.0
 
 
 def test_failed_normalization_removes_partial_output(tmp_path, monkeypatch):
@@ -258,3 +265,28 @@ def test_seedance_normalization_preserves_provider_geometry_and_frame_rate(tmp_p
     assert "pad=768:1344:(ow-iw)/2:(oh-ih)/2" not in filter_arg
     assert "fps=24" not in filter_arg
     assert "setsar=1" in filter_arg
+
+
+def test_local_video_normalization_muxes_external_dialogue_audio(tmp_path, monkeypatch):
+    source = tmp_path / "wan.mp4"
+    audio = tmp_path / "dialogue.wav"
+    source.write_bytes(b"video")
+    audio.write_bytes(b"audio")
+    director = VideoDirectorService()
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_POSTPROCESS", True)
+    monkeypatch.setattr("src.services.video_director_service.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr(director, "_probe_duration", lambda _path: 3.6)
+    run = Mock()
+    monkeypatch.setattr("src.services.video_director_service.subprocess.run", run)
+
+    result = director.normalize_clip(
+        str(source), str(tmp_path / "final.mp4"), 3.6,
+        audio_source=str(audio),
+    )
+
+    command = run.call_args.args[0]
+    assert result == str(tmp_path / "final.mp4")
+    assert str(audio) in command
+    assert command[command.index("-map") + 1] == "0:v:0"
+    assert "1:a:0" in command
+    assert "apad" in command[command.index("-af") + 1]

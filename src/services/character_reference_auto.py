@@ -10,7 +10,7 @@ from loguru import logger
 
 from src.config import settings
 from src.services.character_reference_generator import CharacterReferenceGenerator
-from src.services.comfyui_service import ComfyUIError, ComfyUIService, ComfyUIWaitTimeout
+from src.services.comfyui_service import ComfyUIError, ComfyUIService, ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout
 from src.services.generation_quality_policy import image_quality_budget
 from src.services.generation_review import ReviewError, file_hash, fingerprint, write_report
 from src.services.generation_provider import release_generation_resources
@@ -212,6 +212,7 @@ class CharacterReferenceAutoGenerator:
         save_dir: str = "./storage/characters",
         identity_spec: Optional[Dict] = None,
         identity_reference_image: Optional[str] = None,
+        review_front: bool = False,
     ) -> Dict:
         """
         Generate production character-sheet candidates and select the best image per view.
@@ -239,6 +240,20 @@ class CharacterReferenceAutoGenerator:
             quality_reports = {}
             candidate_images = {}
             for view, prompt_data in view_prompts.items():
+                # Reuse the master as a reference; it still needs independent
+                # turnaround validation before an album can be frozen.
+                # A frozen album requires the same independent feature review
+                # for the front view as for the other seven views.
+                if view == "front" and identity_reference_image and not review_front:
+                    selected_views[view] = identity_reference_image
+                    candidate_images[view] = [identity_reference_image]
+                    quality_reports[view] = {
+                        "kind": "identity_master_reuse",
+                        "status": "not_reviewed",
+                        "reference_image": identity_reference_image,
+                        "reason": "front turnaround reuses the identity master without a separate view review",
+                    }
+                    continue
                 selected = self._generate_and_select_reference(
                     character_name=character_name,
                     character_data=character_data,
@@ -256,6 +271,7 @@ class CharacterReferenceAutoGenerator:
                         "turnaround_contract": prompt_data["turnaround_contract"],
                         "identity_spec_hash": fingerprint(identity_spec) if identity_spec else None,
                     },
+                    honor_requested_count=True,
                 )
                 selected_views[view] = selected["reference_image_path"]
                 quality_reports[view] = selected["quality_report"]
@@ -270,10 +286,22 @@ class CharacterReferenceAutoGenerator:
                 "identity_reference_image": identity_reference_image,
                 "message": f"角色 '{character_name}' 生产级立体画册生成成功",
             }
+        except ReviewError as e:
+            logger.warning(f"生产级立体画册质量门禁未通过: {e}")
+            return {
+                "success": False,
+                "error_type": "quality_gate",
+                "character_data": {},
+                "selected_views": {},
+                "candidate_images": {},
+                "quality_reports": {},
+                "message": f"立体画册质量门禁未通过：{e}",
+            }
         except Exception as e:
             logger.error(f"生成生产级立体画册失败: {e}", exc_info=True)
             return {
                 "success": False,
+                "error_type": "internal",
                 "character_data": {},
                 "selected_views": {},
                 "candidate_images": {},
@@ -296,6 +324,7 @@ class CharacterReferenceAutoGenerator:
         turnaround_view: Optional[str] = None,
         generation_context: Optional[Dict] = None,
         reference_image: Optional[str] = None,
+        honor_requested_count: bool = False,
     ) -> Dict:
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", character_name).replace(" ", "_").strip(" .") or "character"
         character_dir = Path(save_dir) / safe_name
@@ -304,7 +333,11 @@ class CharacterReferenceAutoGenerator:
         selector = ImageQualitySelector()
         candidates = []
         quality_budget = image_quality_budget()
-        count = max(1, min(max(count, quality_budget.candidate_count), quality_budget.max_candidates))
+        count = (
+            max(1, min(count, quality_budget.max_candidates))
+            if honor_requested_count
+            else max(1, min(max(count, quality_budget.candidate_count), quality_budget.max_candidates))
+        )
         import hashlib
         from src.services.llm_service import cleanup_llm_service
         cleanup_llm_service()
@@ -332,8 +365,12 @@ class CharacterReferenceAutoGenerator:
                     output_path=str(output_path),
                     reference_image=reference_image,
                     use_ipadapter=bool(reference_image),
+                    ipadapter_weight=(
+                        0.45 if turnaround_view in {"three_quarter_left", "three_quarter_right", "side", "back"}
+                        else None
+                    ),
                 )
-            except ComfyUIWaitTimeout:
+            except (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout):
                 raise
             except (ComfyUIError, OSError) as exc:
                 release_generation_resources(self.comfyui)
@@ -380,18 +417,31 @@ class CharacterReferenceAutoGenerator:
             require_vlm=settings.GENERATION_REQUIRE_IMAGE_REVIEW,
         )
         if turnaround_view:
-            selected = next(
-                (candidate for candidate in selection.get("candidates", []) if candidate.get("index") == selection.get("best_index")),
-                {},
-            )
+            selected = _selected_turnaround_candidate(selection, turnaround_view)
             selection["turnaround_view"] = turnaround_view
-            selection["turnaround_gate"] = selected.get("turnaround_gate", {})
-            selection["turnaround_contract"] = selected.get("request", {}).get("turnaround_contract", {})
+            turnaround_gate = selected.get("turnaround_gate")
+            if not isinstance(turnaround_gate, dict):
+                raise ReviewError(
+                    f"Turnaround {turnaround_view} quality report is missing the turnaround gate; "
+                    "the candidate cannot be promoted"
+                )
+            request = selected.get("request")
+            if request is not None and not isinstance(request, dict):
+                raise ReviewError(
+                    f"Turnaround {turnaround_view} quality report has an invalid request payload"
+                )
+            selection["turnaround_gate"] = turnaround_gate
+            selection["turnaround_contract"] = (request or {}).get("turnaround_contract", {})
             write_report(report_path, selection)
-            if selection["turnaround_gate"].get("status") != "passed":
+            if turnaround_gate.get("status") != "passed":
+                missing = turnaround_gate.get("missing")
+                low = turnaround_gate.get("low")
+                failed_features = missing if isinstance(missing, list) and missing else (
+                    list(low) if isinstance(low, dict) else []
+                )
                 raise ReviewError(
                     f"Turnaround {turnaround_view} feature gate failed: "
-                    + ", ".join(selection["turnaround_gate"].get("missing") or selection["turnaround_gate"].get("low", {}).keys())
+                    + (", ".join(str(item) for item in failed_features) or "quality score below threshold")
                 )
         selection["requested_candidate_count"] = count
         selection["quality_budget"] = quality_budget.as_dict()
@@ -401,6 +451,7 @@ class CharacterReferenceAutoGenerator:
             "candidate_images": [candidate["path"] for candidate in candidates],
             "quality_report": selection,
         }
+
 
     def _turnaround_view_prompts(self, reference_prompts: Dict, character_data: Dict) -> Dict[str, Dict[str, str]]:
         negative = next(
@@ -413,21 +464,36 @@ class CharacterReferenceAutoGenerator:
             f"{character_data.get('hair', 'neat hair')}, {character_data.get('body_type', 'average build')}, "
             f"{character_data.get('outfit_details', 'consistent outfit')}"
         )
+        hair_text = str(character_data.get("hair") or "").lower()
+        hair_constraint = ""
+        if "short" in hair_text:
+            hair_constraint = (
+                ", hard hairstyle constraint: cropped short hair above the jawline, ears visible, "
+                "no bun, no ponytail, no shoulder-length hair, no long side locks"
+            )
         identity = _reference_identity_anchor(str(character_data.get("name") or ""), character_data)
         base = (
             "production character turnaround sheet, photorealistic short-drama character reference, "
             "plain neutral background, consistent hairstyle and wardrobe, "
-            f"{appearance}, identity anchor: {identity}"
+            f"{appearance}{hair_constraint}, identity anchor: {identity}"
         )
         prompts = {}
         prompt_map = {
             "front": {
-                "prompt": f"{base}, front view, facing camera, readable face, shoulders square, arms relaxed" + _turnaround_prompt_suffix("front"),
-                "negative": negative,
+                "prompt": (
+                    "single subject, straight-on front view, head level, symmetrical eye line, shoulders square, "
+                    f"{character_data.get('hair', '')}, {character_data.get('outfit_details', '')}, "
+                    f"{base}, facing camera, readable face, arms relaxed"
+                ) + _turnaround_prompt_suffix("front"),
+                "negative": negative + ", profile, tilted head, uneven eyes, missing shoulders"
+                + (", long hair, bun, ponytail, shoulder-length hair" if hair_constraint else ""),
             },
             "side": {
-                "prompt": f"{base}, strict side profile view, nose silhouette, hair outline, outfit side seam visible" + _turnaround_prompt_suffix("side"),
-                "negative": negative,
+                "prompt": (
+                    f"{base}, strict 90 degree side profile, head turned fully sideways, "
+                    "only one eye visible, nose silhouette clearly separated, hair outline and outfit side seam visible"
+                ) + _turnaround_prompt_suffix("side"),
+                "negative": negative + ", long hair, bun, ponytail, shoulder-length hair, front-facing symmetrical portrait" if hair_constraint else negative + ", front-facing symmetrical portrait",
             },
             "back": {
                 "prompt": (
@@ -435,21 +501,23 @@ class CharacterReferenceAutoGenerator:
                     f"{character_data.get('hair', '')}, {character_data.get('body_type', '')}, "
                     f"{character_data.get('outfit_details', '')}, hairstyle back shape, outfit back silhouette"
                 ) + _turnaround_prompt_suffix("back"),
-                "negative": negative,
+                "negative": negative + ", long hair, bun, ponytail, shoulder-length hair, front-facing symmetrical portrait" if hair_constraint else negative + ", front-facing symmetrical portrait",
             },
             "three_quarter_left": {
                 "prompt": (
-                    f"{base}, strict 45 degree left three-quarter view, both eyes readable, "
-                    "nose bridge contour visible, left cheek contour and hairstyle volume readable"
+                    f"{base}, strict 45 degree left three-quarter view, head turned 45 degrees left, "
+                    "left cheek foreshortened, nose bridge and left cheek contour clearly visible, "
+                    "both eyes readable but not symmetrical, hairstyle volume readable, not a front view"
                 ) + _turnaround_prompt_suffix("three_quarter_left"),
-                "negative": negative,
+                "negative": negative + ", long hair, bun, ponytail, shoulder-length hair, front-facing symmetrical portrait" if hair_constraint else negative + ", front-facing symmetrical portrait",
             },
             "three_quarter_right": {
                 "prompt": (
-                    f"{base}, strict 45 degree right three-quarter view, both eyes readable, "
-                    "nose bridge contour visible, right cheek contour and hairstyle volume readable"
+                    f"{base}, strict 45 degree right three-quarter view, head turned 45 degrees right, "
+                    "right cheek foreshortened, nose bridge and right cheek contour clearly visible, "
+                    "both eyes readable but not symmetrical, hairstyle volume readable, not a front view"
                 ) + _turnaround_prompt_suffix("three_quarter_right"),
-                "negative": negative,
+                "negative": negative + ", long hair, bun, ponytail, shoulder-length hair" if hair_constraint else negative,
             },
             "full_body": {
                 "prompt": (
@@ -479,6 +547,23 @@ class CharacterReferenceAutoGenerator:
             prompt_data["turnaround_contract"] = contract
             prompts[view] = prompt_data
         return prompts
+
+
+def _selected_turnaround_candidate(selection: object, turnaround_view: str) -> Dict:
+    """Fail closed when a selector result cannot identify its candidate."""
+    if not isinstance(selection, dict):
+        raise ReviewError(f"Turnaround {turnaround_view} selector returned an invalid result")
+    best_index = selection.get("best_index")
+    candidates = selection.get("candidates")
+    if not isinstance(candidates, list):
+        raise ReviewError(f"Turnaround {turnaround_view} selector result is missing candidates")
+    for candidate in candidates:
+        if isinstance(candidate, dict) and candidate.get("index") == best_index:
+            return candidate
+    raise ReviewError(
+        f"Turnaround {turnaround_view} selector result does not contain the selected candidate "
+        f"(index={best_index!r})"
+    )
 
 
 def _reference_identity_anchor(character_name: str, character_data: Dict) -> str:

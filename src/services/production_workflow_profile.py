@@ -193,8 +193,15 @@ class ProductionWorkflowProfileService:
     def validate_profile(self, profile_path: str | None = None) -> dict:
         profile_file = self._profile_path(profile_path)
         if not profile_file.is_file():
+            paths = self._current_workflow_paths()
+            detected = self._detect_workflow_capabilities(paths)
             return {
                 "status": "missing",
+                "missing_capabilities": sorted(
+                    name for name in self.required_capabilities if not detected.get(name, {}).get("present")
+                ),
+                "image_workflow_contract": self._image_workflow_contract(paths.get("image", "")),
+                "video_workflow_contract": self._video_workflow_contract(paths.get("video", "")),
                 "path": str(profile_file),
                 "missing": ["profile_file"],
                 "required_capabilities": sorted(self.required_capabilities),
@@ -306,12 +313,22 @@ class ProductionWorkflowProfileService:
         }
 
     def _current_workflow_paths(self) -> dict[str, str]:
+        local_model = str(getattr(settings, "LOCAL_VIDEO_MODEL", "auto") or "auto").strip().lower()
+        video_path_setting = {
+            "ltx": "COMFYUI_LTX_VIDEO_WORKFLOW_PATH",
+            "wan": "COMFYUI_WAN_VIDEO_WORKFLOW_PATH",
+            "svd": "COMFYUI_VIDEO_WORKFLOW_PATH",
+        }.get(local_model)
+        model_video_path = (
+            str(getattr(settings, video_path_setting, "") or "").strip()
+            if video_path_setting else ""
+        )
         paths = {
             "image": self._resolve_path(settings.COMFYUI_WORKFLOW_PATH),
             "reference": self._resolve_path(settings.COMFYUI_REFERENCE_WORKFLOW_PATH),
         }
         if not self.omni:
-            paths["video"] = self._resolve_path(settings.COMFYUI_VIDEO_WORKFLOW_PATH)
+            paths["video"] = self._resolve_path(model_video_path or settings.COMFYUI_VIDEO_WORKFLOW_PATH)
         if settings.COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH:
             paths["multi_reference"] = self._resolve_path(settings.COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH)
         video_path = paths.get("video")

@@ -10,6 +10,7 @@ export default function CharacterManager({projectId, locked = false}: {projectId
     const [plans, setPlans] = useState<Record<number, CharacterIdentityPlan>>({});
     const [identityScores, setIdentityScores] = useState<Record<string, CharacterIdentityImageScore>>({});
     const [albums, setAlbums] = useState<Record<number, CharacterTurnaroundGeneration>>({});
+    const [packStates, setPackStates] = useState<Record<number, Awaited<ReturnType<typeof characterApi.getAssetPack>>>>({});
     const [voiceProfiles, setVoiceProfiles] = useState<Record<number, CharacterVoiceProfile>>({});
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
@@ -29,9 +30,10 @@ export default function CharacterManager({projectId, locked = false}: {projectId
                 if (voice && typeof voice === 'object') {
                     setVoiceProfiles(current => ({...current, [c.id]: voice}));
                 }
-                return [c.id, refs] as const;
+                return { id: c.id, refs, pack };
             }));
-            setReferences(Object.fromEntries(entries));
+            setReferences(Object.fromEntries(entries.map(({id, refs}) => [id, refs])));
+            setPackStates(Object.fromEntries(entries.map(({id, pack}) => [id, pack])));
         } catch(e) { setError(errorText(e)); }
     }, [projectId]);
     useEffect(() => { load(); }, [load]);
@@ -67,10 +69,14 @@ export default function CharacterManager({projectId, locked = false}: {projectId
                     });
                     const frozen = result.asset_pack?.voice_profile;
                     if (frozen) setVoiceProfiles(current => ({...current, [c.id]: frozen}));
-                })}><BadgeCheck size={16}/>冻结定妆资产包</button>
+                })}><BadgeCheck size={16}/>冻结主参考与声音</button>
                 <button className="wb-icon" aria-label={`删除角色 ${c.name}`} title="删除角色" disabled={locked || busy} onClick={() => { if (window.confirm(`删除角色“${c.name}”？`)) operate(() => characterApi.deleteCharacter(projectId, c.id)); }}><Trash2 size={16}/></button>
             </div></div>
             <p>{c.description}</p><p className="wb-muted">{c.appearance}</p>
+            <div className="wb-row">
+                <span className="wb-badge">主参考：{packStates[c.id]?.status === 'frozen' ? '已有冻结记录' : '未冻结'}</span>
+                <span className="wb-badge">立体画册：{packStates[c.id]?.turnaround ? `${packStates[c.id].turnaround?.verified_views?.length ?? 0}/8 已验证${packStates[c.id].turnaround?.status === 'valid' ? ' · 可用' : ' · 待复核'}` : '待验证'}</span>
+            </div>
             <div className="wb-panel">
                 <div className="wb-row"><Mic2 size={16}/><strong>角色声音身份</strong><span className="wb-muted">冻结后用于跨场景保持同一声线</span></div>
                 <div className="wb-grid compact">
@@ -94,12 +100,12 @@ export default function CharacterManager({projectId, locked = false}: {projectId
                     )}
                 </details>
             </div>}
-            {albums[c.id] && <div className="wb-panel">
-                <div className="wb-row wb-between"><strong>生产级立体画册</strong><span className="wb-badge">{albums[c.id].album?.status || '已生成'}</span></div>
+            {(albums[c.id] || Object.keys(packStates[c.id]?.turnaround?.views || {}).length > 0) && <div className="wb-panel">
+                <div className="wb-row wb-between"><strong>生产级立体画册</strong><span className="wb-badge">{packStates[c.id]?.turnaround?.status === 'valid' ? '已验证' : '待复核'}</span></div>
                 <div className="wb-thumbnails">
-                    {Object.entries(albums[c.id].selected_views || {}).map(([view, path]) => <div key={view}>
+                    {Object.entries(packStates[c.id]?.turnaround?.views || albums[c.id]?.selected_views || {}).map(([view, path]) => <div key={view}>
                         <ProjectImage projectId={projectId} path={path} alt={`${c.name} ${view}`}/>
-                        <small className="wb-muted">{view}</small>
+                        <small className="wb-muted">{view} · {packStates[c.id]?.turnaround?.verified_views?.includes(view) ? "已验证" : "待复核"}</small>
                     </div>)}
                 </div>
             </div>}

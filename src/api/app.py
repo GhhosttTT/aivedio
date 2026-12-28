@@ -20,7 +20,7 @@ from uuid import uuid4
 from src.utils.logger import get_logger
 from src.api.auth import validate_auth_configuration
 from src.config import settings
-from src.database.database import engine
+from src.database.database import engine, create_tables
 
 logger = get_logger(__name__)
 READINESS_TIMEOUT_SECONDS = 5.0
@@ -35,6 +35,11 @@ async def lifespan(app: FastAPI):
     """
     # 启动时执行
     logger.info("FastAPI 应用启动中...")
+    # The project has existing SQLite databases created before newer models
+    # were added. ``create_all`` is idempotent and only creates missing
+    # tables, so a restart can repair an old database without touching user
+    # data or pretending that migrations were applied.
+    create_tables()
     validate_auth_configuration()
     from src.api.websocket import redis_event_listener
     # Do not start a background task before storage initialization succeeds.
@@ -71,11 +76,9 @@ def create_app() -> FastAPI:
         lifespan=lifespan
     )
     
-    # 配置 CORS
-    configure_cors(app)
-    
-    # 配置中间件
     configure_middlewares(app)
+    # CORS must wrap early 429 responses as well as normal route responses.
+    configure_cors(app)
     
     # 配置静态文件服务
     configure_static_files(app)
@@ -109,6 +112,7 @@ def configure_cors(app: FastAPI):
         allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
     )
     
     logger.info(

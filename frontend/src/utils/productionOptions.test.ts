@@ -39,3 +39,11 @@ it('uses independent scene timing for tracked local shots and restores remote se
     });
     expect(resolveProductionOptions(saved, 'local_comfyui', defaultOmniOptions, true).productionOptions).toEqual(saved);
 });
+
+it('does not submit remote settings for a regular local storyboard', () => {
+    for (const provider of ['', 'local_comfyui']) {
+        expect(resolveProductionOptions({...saved, provider}, 'local_comfyui', defaultOmniOptions)
+            .productionOptions).toMatchObject({model: '', native_audio: false, multi_shot: false,
+                output_format: 'mp4', resolution: '', duration_seconds: null, draft: false, bgm_path: 'music.wav'});
+    }
+});

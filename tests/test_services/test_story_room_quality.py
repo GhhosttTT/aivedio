@@ -1,5 +1,6 @@
 from src.database.models import Project, Scene
 from src.services.story_room_quality import StoryRoomQualityService
+import json
 
 
 def scene(number, visual, dialogue=""):
@@ -77,6 +78,35 @@ def test_story_room_quality_reads_locked_topic_brief(monkeypatch, tmp_path):
 
     assert report["signals"]["has_market_brief"] is True
     assert "market_brief" not in report["missing"]
+
+
+def test_story_room_quality_uses_persisted_structured_script_by_default():
+    project = Project(
+        id=1,
+        name="Structured script",
+        theme="都市悬疑女性受众抖音竖屏",
+        outline="秘密证据引发危机，最后揭开真相。",
+        description="platform: Douyin, audience: mystery viewers",
+        script=json.dumps({
+            "scenes": [{
+                "scene_number": 1,
+                "story_beat": "秘密证据出现",
+                "precondition": "女主独自在办公室",
+                "trigger": "手机收到匿名照片",
+                "obstacle": "反派立刻打来威胁电话",
+                "single_action": "女主按下保存键",
+                "result_state": "照片留在手机，电话仍在响",
+                "emotion": "震惊",
+            }]
+        }, ensure_ascii=False),
+    )
+    report = StoryRoomQualityService().evaluate(
+        project,
+        [scene(1, "办公室里有人等待。", "我看到了。")],
+    ).to_dict()
+
+    assert report["signals"]["early_hook"] is True
+    assert report["signals"]["emotion_signals"] >= 1
 
 
 def test_story_room_quality_requires_reversal_before_final_payoff():
@@ -172,3 +202,13 @@ def test_story_room_approval_invalidates_when_topic_brief_changes(monkeypatch, t
     )
 
     assert service.input_signature(project, scenes) != before
+
+def test_interface_run_stops_on_visible_reaction_or_number_gap():
+    from types import SimpleNamespace
+    from src.services.story_room_quality import StoryRoomQualityService
+    scenes = [SimpleNamespace(scene_number=i, visual_description=text)
+              for i, text in enumerate(["光标移动", "点击按钮", "屏幕插入", "他推开鼠标", "勾选", "点击"], 2)]
+    check = StoryRoomQualityService._interface_runs
+    assert check(scenes, {}) == [[2, 4]]
+    assert check(scenes, {3: {"single_action": "他抬眼看向老板"}}) == []
+    assert check(scenes[:2] + scenes[-2:], {}) == []

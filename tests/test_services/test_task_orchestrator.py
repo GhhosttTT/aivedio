@@ -325,18 +325,19 @@ class TestCreateProductionTask:
 
         assert celery_task_id == "audio-repair-task-id"
         assert generate.call_args.kwargs["repair_action"] == "refine_dialogue_audio_delivery"
-        subtitle.assert_called_once_with(scene.id, sample_project.id, ANY)
+        assert generate.call_args.kwargs["joint_dialogue_repair"] is True
+        subtitle.assert_not_called()
         build_chain.assert_called_once()
         orchestrator.db.refresh(scene)
-        assert scene.audio_path is None
-        assert scene.audio_duration is None
-        assert scene.subtitle_path is None
+        assert scene.audio_path == "old.mp3"
+        assert scene.audio_duration == 1.5
+        assert scene.subtitle_path == "old.srt"
         assert scene.video_path == "keep-video.mp4"
         workflow.apply_async.assert_called_once()
         task = orchestrator.db.query(TaskModel).filter(
             TaskModel.celery_task_id == celery_task_id
         ).one()
-        assert task.total_steps == 2
+        assert task.total_steps == 1
 
     def test_audio_repair_recomposes_when_episode_assets_are_complete(
         self, orchestrator, sample_project, sample_scenes, monkeypatch
@@ -370,7 +371,7 @@ class TestCreateProductionTask:
         task = orchestrator.db.query(TaskModel).filter(
             TaskModel.celery_task_id == celery_task_id
         ).one()
-        assert task.total_steps == 4
+        assert task.total_steps == 3
 
     def test_create_scene_repair_task_rerenders_video_after_keyframe_repair(
         self, orchestrator, sample_project, sample_scenes, monkeypatch

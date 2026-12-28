@@ -27,12 +27,37 @@ apiClient.interceptors.request.use((config) => {
     return config;
 });
 
+// Share simultaneous reads only. Never retain signed links or retry writes.
+const pendingLinks = new Map<string, Promise<{url: string}>>();
+function mediaLink(id: number, path: string) {
+    const key = JSON.stringify([localStorage.getItem('auth_token'), id, path]);
+    const pending = pendingLinks.get(key);
+    if (pending) return pending;
+    const request = apiClient.get<any, {url: string}>(`/projects/${id}/media-url`, {params: {path}})
+        .finally(() => pendingLinks.delete(key));
+    pendingLinks.set(key, request);
+    return request;
+}
+
 // 响应拦截器 - 处理错误和 401/403
 apiClient.interceptors.response.use(
     (response) => response.data,
     async (error) => {
-        const originalRequest = error.config as (typeof error.config & {_authRetry?: boolean}) | undefined;
+        const originalRequest = error.config as (typeof error.config & {_authRetry?: boolean; _rateRetry?: boolean}) | undefined;
         const requestUrl = String(originalRequest?.url || '');
+        if (error.response?.status === 429 && originalRequest?.method === 'get'
+            && requestUrl.startsWith('/projects/') && !originalRequest._rateRetry) {
+            const delay = Number(error.response.headers?.['retry-after'] ?? error.response.data?.retry_after);
+            const session = localStorage.getItem('auth_token');
+            if (delay > 0 && delay <= 5 && !originalRequest.signal?.aborted) {
+                originalRequest._rateRetry = true;
+                await new Promise(resolve => setTimeout(resolve, delay * 1000 + 150));
+                if (!originalRequest.signal?.aborted && session === localStorage.getItem('auth_token')
+                    && (!originalRequest.headers?.Authorization || originalRequest.headers.Authorization === `Bearer ${session}`)) {
+                    return apiClient(originalRequest);
+                }
+            }
+        }
         if (
             error.response?.status === 401 &&
             originalRequest &&
@@ -59,7 +84,6 @@ apiClient.interceptors.response.use(
             useAuthStore.getState().logout();
             if (!window.location.pathname.includes('/login')) window.location.href = '/login';
         }
-        console.error('API 请求失败:', error);
         return Promise.reject(error);
     }
 );
@@ -147,7 +171,7 @@ export const projectApi = {
     platformExport: (id: number, preset: string) => apiClient.post<any, {output_path: string; preset: string; label: string; width: number; height: number; fps: number; technical_metrics?: {status?: string}}>(`/projects/${id}/platform-export/${preset}`, undefined, {timeout: 600000}),
     qualityLoopPlan: (id: number, maxActions = 5, action?: string) => apiClient.get<any, QualityLoopPlanResponse>(`/projects/${id}/quality-loop/plan`, {params: {max_actions: maxActions, ...(action ? {action} : {})}}),
     runAutoRepairQueue: (id: number, data: {max_actions?: number; dry_run?: boolean; action?: string}) => apiClient.post<any, RepairQueueAutoRunResponse>(`/projects/${id}/repair-queue/auto`, data),
-    productionReadiness: (id: number, includeEnginePreflight = true, providerOverride?: string, modelOverride?: string, requestModeOverride?: string, resolutionOverride?: string, outputFormatOverride?: string, durationOverride?: number | null) => apiClient.get<any, ProductionReadinessReport>(`/projects/${id}/production-readiness`, {params: {include_engine_preflight: includeEnginePreflight, ...(providerOverride ? {provider_override: providerOverride} : {}), ...(modelOverride ? {model_override: modelOverride} : {}), ...(requestModeOverride ? {request_mode_override: requestModeOverride} : {}), ...(resolutionOverride ? {resolution_override: resolutionOverride} : {}), ...(outputFormatOverride ? {output_format_override: outputFormatOverride} : {}), ...(durationOverride !== null && durationOverride !== undefined ? {duration_override: durationOverride} : {})}}),
+    productionReadiness: (id: number, includeEnginePreflight = true, providerOverride?: string, modelOverride?: string, requestModeOverride?: string, resolutionOverride?: string, outputFormatOverride?: string, durationOverride?: number | null, signal?: AbortSignal) => apiClient.get<any, ProductionReadinessReport>(`/projects/${id}/production-readiness`, {signal, params: {include_engine_preflight: includeEnginePreflight, ...(providerOverride ? {provider_override: providerOverride} : {}), ...(modelOverride ? {model_override: modelOverride} : {}), ...(requestModeOverride ? {request_mode_override: requestModeOverride} : {}), ...(resolutionOverride ? {resolution_override: resolutionOverride} : {}), ...(outputFormatOverride ? {output_format_override: outputFormatOverride} : {}), ...(durationOverride !== null && durationOverride !== undefined ? {duration_override: durationOverride} : {})}}),
     approveStoryRoom: (id: number, notes = '') => apiClient.post<any, {project_id: number; status: string; approval: Record<string, any>}>(`/projects/${id}/approve-story-room`, {notes}),
     compileShotContracts: (id: number) => apiClient.post<any, {project_id: number; changed_scene_numbers: number[]; changed_count: number}>(`/projects/${id}/compile-shot-contracts`),
     freezeSpatialPlan: (id: number, notes = '') => apiClient.post<any, {project_id: number; status: string; asset_pack: Record<string, any>}>(`/projects/${id}/freeze-spatial-plan`, {notes}),
@@ -177,7 +201,11 @@ export const projectApi = {
             required_engine_capabilities: string[];
         }>;
     }>(`/projects/${id}/scenes/${scene}/decompose`, {dry_run: dryRun}),
-    mediaUrl: async (id: number, path: string, download = false) => { const data = await apiClient.get<any, {url: string}>(`/projects/${id}/media-url`, {params: {path}}); const url = new URL(data.url, apiOrigin); if (download) url.searchParams.set('download', 'true'); return url.href; },
+    mediaUrl: async (id: number, path: string, download = false) => { const data = await mediaLink(id, path); const url = new URL(data.url, apiOrigin); if (download) url.searchParams.set('download', 'true'); return url.href; },
+    startScenePreview: async (id: number, scene: number): Promise<{preview_token: string; status: string}> =>
+        apiClient.post(`/projects/${id}/scenes/${scene}/local-preview`),
+    scenePreview: async (id: number, scene: number, token: string): Promise<{status: string; video_path?: string; error?: string}> =>
+        apiClient.get(`/projects/${id}/scenes/${scene}/local-preview`, {params: {preview_token: token}}),
     /**
      * 获取项目列表
      */
@@ -257,6 +285,11 @@ export const projectApi = {
             scene_number: sceneNumber
         }, {timeout: 900000});
     },
+    splitScene: async (id: number, sceneNumber: number): Promise<Project> => {
+        return apiClient.post(`/projects/${id}/split-scene`, {
+            scene_number: sceneNumber,
+        }, {timeout: 120000});
+    },
 
     /**
      * 开始生产
@@ -276,6 +309,7 @@ export const projectApi = {
         camera_fixed?: boolean;
         watermark?: boolean;
         duration_seconds?: number | null;
+        video_render_mode?: 'preview' | 'production';
         add_bgm?: boolean;
         bgm_path?: string | null;
         bgm_volume?: number;
@@ -321,7 +355,7 @@ export const projectApi = {
         return apiClient.post(`/projects/${id}/regenerate-images`);
     },
 
-    repairScene: async (id: number, data: {scene_number: number; action: string}): Promise<{
+    repairScene: async (id: number, data: {scene_number: number; action: string; video_render_mode?: 'preview' | 'production'; provider?: string}): Promise<{
         task_id: string;
         project_id: number;
         status: string;
@@ -581,6 +615,8 @@ export interface VideoEnginePreflight {
         detected_profile?: string;
         label?: string;
         production_ready?: boolean;
+        width?: number;
+        height?: number;
         model_fps?: number;
         minimum_model_fps?: number;
         target_duration_seconds?: number;

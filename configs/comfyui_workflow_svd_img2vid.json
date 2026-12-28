@@ -17,9 +17,9 @@
       "clip_vision": ["1", 1],
       "init_image": ["2", 0],
       "vae": ["1", 2],
-      "width": 1024,
-      "height": 576,
-      "video_frames": 14,
+      "width": "{width}",
+      "height": "{height}",
+      "video_frames": "{video_frames}",
       "motion_bucket_id": "{motion_bucket_id}",
       "fps": "{fps}",
       "augmentation_level": "{noise_aug_strength}"

@@ -35,9 +35,10 @@ from src.services.sequence_plan import build_sequence_context
 from src.services.subtitle_generator import get_subtitle_generator
 from src.services.subtitle_quality_service import assess_subtitle_timeline
 from src.tasks.audio_tasks import has_spoken_dialogue
+from src.services.dialogue_voice_binding import expected_voice_binding, voice_binding_error
 from src.tasks.video_tasks import _apply_audio_quality_contract
 from src.utils.storage import get_project_final_video_path
-from src.utils.storage import storage_manager
+from src.utils.storage import storage_manager, is_diagnostic_media
 from src.utils.media_quality_paths import (
     existing_audio_quality_report_path,
     existing_subtitle_quality_report_path,
@@ -109,6 +110,8 @@ def composition_input_signature(
             {
                 "scene_number": getattr(scene, "scene_number", None),
                 "dialogue": getattr(scene, "dialogue", None),
+                "speaker_binding": expected_voice_binding(scene)
+                if isinstance(getattr(scene, "dialogue", None), str) and has_spoken_dialogue(scene.dialogue) else None,
                 "image": _video_version_signature(getattr(scene, "image_path", "")) if isinstance(getattr(scene, "image_path", None), (str, Path)) else None,
                 "video": _video_version_signature(getattr(scene, "video_path", "")) if isinstance(getattr(scene, "video_path", None), (str, Path)) else None,
                 "provider": _video_version_signature(Path(scene.video_path).with_suffix(".provider.json"))
@@ -116,6 +119,8 @@ def composition_input_signature(
                 "audio": _video_version_signature(getattr(scene, "audio_path", "")) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
                 "audio_quality": _video_version_signature(existing_audio_quality_report_path(scene.audio_path)) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
                 "subtitle": _video_version_signature(getattr(scene, "subtitle_path", "")) if isinstance(getattr(scene, "subtitle_path", None), (str, Path)) else None,
+                "subtitle_quality": _video_version_signature(existing_subtitle_quality_report_path(scene.subtitle_path))
+                if isinstance(getattr(scene, "subtitle_path", None), (str, Path)) and scene.subtitle_path else None,
             }
             for scene in sorted(scenes, key=lambda item: int(getattr(item, "scene_number", 0) or 0))
         ],
@@ -136,7 +141,7 @@ def _current_provider_metadata(video_path: str) -> dict:
     return {}
 
 
-def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_composer) -> bool:
+def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_composer, *, strict_timing: bool = False) -> bool:
     """Honor per-run native-audio intent without enabling it for old assets."""
     if not video_paths:
         return False
@@ -148,6 +153,13 @@ def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_compose
         metrics = video_candidate_metrics(video_path)
         audio_delta = metrics.get("audio_duration_delta_seconds")
         audio_start_delta = metrics.get("audio_video_start_delta_seconds")
+        if strict_timing and (
+            not isinstance(audio_start_delta, (int, float)) or isinstance(audio_start_delta, bool)
+            or not math.isfinite(audio_start_delta)
+            or not isinstance(audio_delta, (int, float)) or isinstance(audio_delta, bool)
+            or not math.isfinite(audio_delta) or metrics.get("audio_clipping_status") != "ok"
+        ):
+            return False
         if (
             metrics.get("status") != "available"
             or not metrics.get("audio_present")
@@ -168,7 +180,23 @@ def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native
     """Choose validated audio per shot, honoring explicitly repaired dialogue."""
     if not preserve_native:
         _require_passed_scene_audio(scenes)
-        return False, _require_audio_video_duration_alignment(scenes, video_composer, durations=durations)
+        segments = _require_audio_video_duration_alignment(scenes, video_composer, durations=durations)
+        frame_tolerance = 1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)
+        # A mixed episode does not make an individually verified, non-dialogue
+        # original track disposable. Never combine it with TTS or guess a stem.
+        for index, (scene, (path, duration)) in enumerate(zip(scenes, segments)):
+            if path is not None or has_spoken_dialogue(scene.dialogue) or not scene.video_path:
+                continue
+            try:
+                if not _native_audio_is_ready_for_video_paths([scene.video_path], video_composer, strict_timing=True):
+                    continue
+                source_duration = video_composer._get_duration(scene.video_path)
+                if not math.isfinite(source_duration) or abs(source_duration - duration) > frame_tolerance:
+                    continue
+                segments[index] = (scene.video_path, duration)
+            except (OSError, ValueError, TypeError):
+                logger.warning("Non-dialogue original audio verification unavailable: scene={}", scene.scene_number)
+        return False, segments
     repaired = []
     for scene in scenes:
         if not scene.audio_path or not has_spoken_dialogue(scene.dialogue):
@@ -656,6 +684,9 @@ def _require_passed_scene_audio(scenes: list[Scene]) -> None:
         except (OSError, ValueError) as exc:
             failed.append(f"{scene.scene_number}: invalid audio quality report: {exc}")
             continue
+        if not isinstance(report, dict):
+            failed.append(f"{scene.scene_number}: invalid audio quality report")
+            continue
         if report.get("status") != "passed":
             failed.append(f"{scene.scene_number}: audio quality status={report.get('status') or 'unknown'}")
             continue
@@ -665,17 +696,9 @@ def _require_passed_scene_audio(scenes: list[Scene]) -> None:
         if report.get("dialogue_fingerprint") != _dialogue_fingerprint(scene.dialogue):
             failed.append(f"{scene.scene_number}: audio quality report is stale for current dialogue")
             continue
-        reported_speaker = report.get("speaker")
-        expected_speaker = getattr(scene, "character_name", None)
-        expected_speaker = (
-            str(expected_speaker).strip()
-            if isinstance(expected_speaker, str) and expected_speaker.strip()
-            else "default"
-        )
-        if reported_speaker is not None and str(reported_speaker).strip() != expected_speaker:
-            failed.append(
-                f"{scene.scene_number}: audio voice binding is {reported_speaker!r}, expected {expected_speaker!r}"
-            )
+        binding_error = voice_binding_error(scene, report)
+        if binding_error:
+            failed.append(f"{scene.scene_number}: {binding_error}")
             continue
         reported_hash = report.get("audio_sha256")
         current_hash = file_hash(audio_path)
@@ -760,6 +783,11 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations
         if not isinstance(reported_hash, str) or reported_hash.strip().lower() != current_hash:
             failed.append(f"{scene.scene_number}: subtitle quality report is stale for current file")
             continue
+        if "source_audio_sha256" in quality_report:
+            if (not scene.audio_path or not Path(scene.audio_path).is_file()
+                    or quality_report["source_audio_sha256"] != file_hash(Path(scene.audio_path))):
+                failed.append(f"{scene.scene_number}: subtitle timing belongs to different dialogue audio")
+                continue
         subtitle_duration = quality_report.get("total_duration_seconds")
         if (
             video_composer is not None
@@ -1583,7 +1611,7 @@ def _episode_style_consistency_gate(scenes: list[Scene]) -> dict | None:
 
 def _read_scene_image_quality_report(scene: Scene) -> dict | None:
     image_path = _scene_image_path(scene)
-    if image_path is None:
+    if image_path is None or is_diagnostic_media(image_path):
         return None
     path = Path(image_path).with_suffix(".quality.json")
     if not path.is_file():

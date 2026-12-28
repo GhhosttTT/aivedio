@@ -64,7 +64,9 @@ class RateLimiter:
         self,
         rate: int = 10,
         period: int = 60,
-        redis_client: Optional[object] = None
+        redis_client: Optional[object] = None,
+        *,
+        scope: str = "",
     ):
         """
         初始化速率限制器
@@ -76,6 +78,7 @@ class RateLimiter:
         """
         self.rate = rate
         self.period = period
+        self.scope = scope
         self.redis_client = redis_client
         
         # 本地内存存储（用于单机限流）
@@ -95,6 +98,17 @@ class RateLimiter:
         """Clear local counters for every in-process limiter instance."""
         for limiter in list(cls._instances):
             limiter.reset()
+            # API tests may share the development Redis instance with a
+            # previously started backend.  Clearing only the in-memory
+            # fallback leaves stale distributed counters behind and makes a
+            # fresh test receive 429 before its route is exercised.
+            if limiter.redis_client:
+                try:
+                    keys = list(limiter.redis_client.scan_iter(match="rate_limit:*") or [])
+                    if keys:
+                        limiter.redis_client.delete(*keys)
+                except Exception as exc:
+                    logger.debug("Could not reset distributed rate-limit keys: {}", exc)
 
     def _get_key(self, identifier: str) -> str:
         """
@@ -106,7 +120,8 @@ class RateLimiter:
         Returns:
             Redis 键
         """
-        return f"rate_limit:{identifier}"
+        prefix = f"{self.scope}:" if self.scope else ""
+        return f"rate_limit:{prefix}{identifier}"
 
     def _check_rate_limit_local(self, identifier: str) -> tuple[bool, int]:
         """
@@ -248,16 +263,29 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.default_limiter = RateLimiter(
             rate=default_rate,
             period=default_period,
-            redis_client=redis_client
+            redis_client=redis_client,
+            scope="default",
         )
         self.redis_client = redis_client
         
         # 特定路径的速率限制配置
         self.path_limiters = {
-            "/api/auth/login": RateLimiter(5, 60, redis_client),  # 登录：5次/分钟
-            "/api/auth/register": RateLimiter(3, 60, redis_client),  # 注册：3次/分钟
-            "/api/projects": RateLimiter(30, 60, redis_client),  # 项目列表：30次/分钟
+            "/api/auth/login": RateLimiter(5, 60, redis_client, scope="login"),
+            "/api/auth/register": RateLimiter(3, 60, redis_client, scope="register"),
+            "/api/projects": RateLimiter(30, 60, redis_client, scope="projects"),
         }
+        # A running preview polls every three seconds. Keep read-only polling
+        # separate from project edits and submissions, shared across all IDs.
+        self.preview_status_limiter = RateLimiter(30, 60, redis_client, scope="preview-status")
+        # Reading a project also fetches metadata, signed URLs and byte ranges.
+        # Each class has a bounded budget shared across projects, never per URL.
+        self.workspace_reads = RateLimiter(90, 60, redis_client, scope="workspace-read")
+        self.media_links = RateLimiter(120, 60, redis_client, scope="media-links")
+        self.media_reads = RateLimiter(240, 60, redis_client, scope="media-reads")
+        self.status_reads = RateLimiter(60, 60, redis_client, scope="project-status")
+        # Heavy, read-only readiness checks get their own bounded shared
+        # budget rather than consuming project mutation requests.
+        self.readiness_reads = RateLimiter(12, 60, redis_client, scope="engine-readiness")
 
     def _get_identifier(self, request: Request) -> str:
         """
@@ -290,7 +318,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         
         return f"ip:{ip}"
 
-    def _get_limiter(self, path: str) -> RateLimiter:
+    def _get_limiter(self, path: str, method: str = "GET") -> RateLimiter:
         """
         获取路径对应的速率限制器
 
@@ -300,6 +328,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         Returns:
             速率限制器
         """
+        if method == "GET" and re.fullmatch(r"/api/projects/\d+/scenes/\d+/local-preview/?", path):
+            return self.preview_status_limiter
+        if method in {"GET", "HEAD"}:
+            if (path.rstrip("/") == "/api/projects/video-engine/preflight"
+                    or re.fullmatch(r"/api/projects/\d+/production-readiness/?", path)):
+                return self.readiness_reads
+            if path.rstrip("/") == "/api/media":
+                return self.media_reads
+            if re.fullmatch(r"/api/projects/\d+/media-url/?", path):
+                return self.media_links
+            if re.fullmatch(r"/api/projects/\d+/(?:local-previews|production-task)/?", path):
+                return self.status_reads
+            if re.fullmatch(r"/api/projects/\d+(?:/(?:topic-brief(?:/market-signals)?|generation-review))?/?", path):
+                return self.workspace_reads
         # 检查是否有精确匹配的路径
         if path in self.path_limiters:
             return self.path_limiters[path]
@@ -335,7 +377,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         
         # 获取标识符和限制器
         identifier = self._get_identifier(request)
-        limiter = self._get_limiter(request.url.path)
+        limiter = self._get_limiter(request.url.path, request.method)
         
         # 检查速率限制
         allowed, retry_after = limiter.check(identifier)

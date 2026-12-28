@@ -293,6 +293,52 @@ def test_repair_queue_maps_video_identity_drift_to_motion_repair():
     assert queue[0]["scene_number"] == 4
 
 
+def test_repair_queue_maps_local_face_identity_audit_failure_to_auto_video_repair():
+    report = {
+        "status": "needs_review",
+        "candidates": [{
+            "index": 1,
+            "scene": {"scene_number": 2},
+            "technical_metrics": {
+                "face_identity_audit": {
+                    "status": "needs_review",
+                    "similarity_min": 0.47,
+                    "missing_frame_indices": [13, 14],
+                },
+            },
+        }],
+    }
+
+    queue = build_repair_queue(report, "video")
+
+    assert queue[0]["action"] == "lower_motion_and_regenerate_video"
+    assert queue[0]["execution"] == "auto"
+    assert queue[0]["stage"] == "video"
+
+
+def test_repair_queue_maps_face_safe_area_failure_to_auto_video_repair():
+    report = {
+        "status": "needs_review",
+        "candidates": [{
+            "index": 2,
+            "scene": {"scene_number": 3},
+            "technical_metrics": {
+                "face_identity_audit": {
+                    "status": "needs_review",
+                    "safe_frame_ratio": 0.5,
+                    "min_safe_frame_ratio": 0.75,
+                    "edge_margin_min": 0.0,
+                },
+            },
+        }],
+    }
+
+    queue = build_repair_queue(report, "video")
+
+    assert queue[0]["action"] == "lower_motion_and_regenerate_video"
+    assert queue[0]["execution"] == "auto"
+
+
 def test_repair_queue_classifies_video_motion_failures():
     report = {
         "status": "needs_review",

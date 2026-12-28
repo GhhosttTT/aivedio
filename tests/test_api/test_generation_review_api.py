@@ -41,7 +41,7 @@ def test_review_api_returns_score_evidence(tmp_path, monkeypatch):
     root = storage_manager.get_project_path(1) / "reviews"
     write_report(root / "story.json", {"status": "needs_review", "average": 2.5, "reason": "prop continuity"})
     db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=1)
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=1, script=None, scenes=[])
     result = get_generation_review(1, SimpleNamespace(id=2), db)
     assert result["reports"]["story"]["status"] == "needs_review"
     assert result["reports"]["story"]["average"] == 2.5
@@ -53,7 +53,7 @@ def test_review_api_audit_fingerprint_changes_when_quality_gate_changes(tmp_path
     monkeypatch.setattr(storage_manager, "base_path", tmp_path)
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=None, scenes=[]
+        id=1, final_video_path=None, scenes=[], script=None
     )
 
     monkeypatch.setattr(
@@ -85,7 +85,7 @@ def test_review_api_includes_final_composition_report(tmp_path, monkeypatch):
     )
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -103,7 +103,7 @@ def test_review_api_blocks_final_video_without_composition_evidence(tmp_path, mo
     final_video.write_bytes(b"video")
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -209,7 +209,7 @@ def test_review_api_marks_final_composition_stale_after_video_changes(tmp_path, 
     project_root = storage_manager.get_project_path(1)
     final_video = project_root / "final.mp4"
     final_video.write_bytes(b"new-final-video")
-    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[])
+    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[], script=None)
     final_video.with_suffix(".composition_review.json").write_text(
         json.dumps({
             "status": "passed",
@@ -220,7 +220,7 @@ def test_review_api_marks_final_composition_stale_after_video_changes(tmp_path, 
     )
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -235,7 +235,7 @@ def test_review_api_marks_final_composition_stale_when_content_hash_changes(tmp_
     project_root = storage_manager.get_project_path(1)
     final_video = project_root / "final.mp4"
     final_video.write_bytes(b"current-final-video")
-    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[])
+    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[], script=None)
     final_video.with_suffix(".composition_review.json").write_text(
         json.dumps({
             "status": "passed",
@@ -248,7 +248,7 @@ def test_review_api_marks_final_composition_stale_when_content_hash_changes(tmp_
     )
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -262,7 +262,7 @@ def test_review_api_revalidates_manually_approved_final_composition(tmp_path, mo
     project_root = storage_manager.get_project_path(1)
     final_video = project_root / "final.mp4"
     final_video.write_bytes(b"current-final-video")
-    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[])
+    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[], script=None)
     final_video.with_suffix(".composition_review.json").write_text(
         json.dumps({
             "status": "needs_review",
@@ -278,7 +278,7 @@ def test_review_api_revalidates_manually_approved_final_composition(tmp_path, mo
     )
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -292,7 +292,7 @@ def test_review_api_marks_old_final_composition_stale_without_temporal_evidence(
     project_root = storage_manager.get_project_path(1)
     final_video = project_root / "final.mp4"
     final_video.write_bytes(b"current-final-video")
-    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[])
+    project = SimpleNamespace(id=1, final_video_path=str(final_video), scenes=[], script=None)
     final_video.with_suffix(".composition_review.json").write_text(
         json.dumps({
             "status": "passed",
@@ -309,7 +309,7 @@ def test_review_api_marks_old_final_composition_stale_without_temporal_evidence(
     )
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[],
+        id=1, final_video_path=str(final_video), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -324,7 +324,7 @@ def test_human_review_endpoint_records_decision_for_owned_report(tmp_path, monke
     write_report(root / "generation.json", {"status": "needs_review", "average": 3.0})
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, user_id=2, final_video_path=None, scenes=[],
+        id=1, user_id=2, final_video_path=None, scenes=[], script=None,
     )
 
     result = record_human_review(
@@ -472,7 +472,7 @@ def test_review_api_marks_old_seedance_baseline_stale_after_candidate_changes(tm
     })
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(candidate), scenes=[],
+        id=1, final_video_path=str(candidate), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -493,7 +493,7 @@ def test_review_api_rejects_mismatched_accepted_video_evidence(tmp_path, monkeyp
     })
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=None, scenes=[],
+        id=1, final_video_path=None, scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -513,7 +513,7 @@ def test_review_api_contains_corrupt_report_as_unavailable(tmp_path, monkeypatch
     corrupt.write_text("{not-json", encoding="utf-8")
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=None, scenes=[],
+        id=1, final_video_path=None, scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -542,7 +542,7 @@ def test_review_api_marks_baseline_stale_when_project_has_no_current_candidate(t
     })
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=None, scenes=[],
+        id=1, final_video_path=None, scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -571,7 +571,7 @@ def test_review_api_rejects_incomplete_passed_baseline_evidence(tmp_path, monkey
     })
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(candidate), scenes=[],
+        id=1, final_video_path=str(candidate), scenes=[], script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -598,7 +598,7 @@ def test_review_api_summarizes_repair_queue_from_quality_reports(tmp_path, monke
         ],
     })
     db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=1)
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=1, script=None, scenes=[])
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
 
@@ -865,7 +865,7 @@ def test_generation_review_api_loads_sequence_manifest(tmp_path, monkeypatch):
     }), encoding="utf-8")
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, scenes=[], final_video_path=None,
+        id=1, scenes=[], final_video_path=None, script=None,
     )
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
@@ -978,7 +978,7 @@ def test_review_reuses_audits_while_inputs_are_unchanged(tmp_path, monkeypatch):
     from src.utils.storage import storage_manager
 
     monkeypatch.setattr(storage_manager, "base_path", tmp_path)
-    project = SimpleNamespace(id=1, final_video_path=None, scenes=[])
+    project = SimpleNamespace(id=1, final_video_path=None, scenes=[], script=None)
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = project
 
@@ -1070,7 +1070,12 @@ def test_comparison_never_reads_outside_project(tmp_path, monkeypatch, role):
     foreign.write_bytes(b"other")
     if role == "linked":
         link = own.with_name("link.mp4")
-        link.symlink_to(foreign)
+        try:
+            link.symlink_to(foreign)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows symlink privilege is unavailable")
+            raise
         foreign = link
     db = Mock()
     db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(

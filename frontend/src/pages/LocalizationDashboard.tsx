@@ -59,12 +59,13 @@ export function LocalizationDashboard() {
     }, [isCurrentJob]);
     useEffect(() => {
         let active = true;
+        const selectionGeneration = selection.current;
         projectApi.listProjects({page_size: 100}).then(data => {
             if (!active) return;
             setProjects(data.projects);
             setProjectId(Number(data.projects[0]?.id) || 0);
         }).catch(e => { if (active) setError(errorText(e)); });
-        return () => { active = false; selection.current++; };
+        return () => { active = false; if (selection.current === selectionGeneration) selection.current++; };
     }, []);
     useEffect(() => {
         let active = true;

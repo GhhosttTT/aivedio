@@ -110,3 +110,25 @@
 .wb-union .wb-button[aria-pressed="true"] { color: #73dfc0; border-color: #4dc7a4; background: #183b33; }
 .wb-union .wb-video { max-height: 320px; margin-bottom: 8px; border-radius: 6px; }
 .wb-union input[hidden] { display: none; }
+
+/* Keep controls and their labels in the same hit area. */
+.workbench label.wb-check { flex-direction:row; align-items:center; gap:11px; cursor:pointer; }
+.workbench .wb-check input[type=checkbox] { flex:none; width:17px; height:17px; margin:0; accent-color:#65d8b4; cursor:inherit; }
+.video-config h3,.video-config h4 { margin:0; font-weight:600; }
+.video-config h3 { font-size:18px; }
+.video-config h4 { font-size:15px; margin-bottom:5px; }
+.vc-settings,.vc-checks { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px 24px; margin:20px 0 4px; }
+.workbench .vc-settings>label,.vc-settings>div { display:flex; flex-direction:column; gap:8px; font-size:14px; color:#bdc3c7; }
+.vc-settings strong,.workbench .vc-settings select { display:flex; align-items:center; min-height:44px; font-weight:500; font-size:15px; color:#f4f6f7; border-radius:7px; }
+.vc-settings strong { padding:9px 13px; background:#242729; }
+.workbench .vc-settings select { border-color:#54595d; background:#191b1c; }
+.vc-block { border-top:1px solid #36393b; margin-top:23px; padding-top:19px; }
+.vc-checks { gap:18px 24px; margin-top:16px; }
+.workbench .video-config .wb-check { color:#f4f6f7; font-size:15px; }
+.video-config small { display:block; margin-top:4px; color:#abb2b6; font-size:13px; }
+.video-config input[hidden] {display:none;}
+.vc-volume { margin-top:14px; gap:36px; }
+.workbench .vc-volume label {flex-direction:row;align-items:center;white-space:nowrap;}
+.workbench .vc-volume input[type=range] {padding:0;accent-color:#65d8b4;max-width:170px;}
+@media(max-width:870px){.vc-settings,.vc-checks{grid-template-columns:repeat(2,minmax(0,1fr));}}
+@media(max-width:570px){.vc-settings,.vc-checks{grid-template-columns:1fr;gap:15px;}}

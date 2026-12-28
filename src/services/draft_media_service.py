@@ -88,9 +88,12 @@ class DraftMediaService:
         return output_path, duration
 
     def generate_video_from_image(self, image_path: str, output_path: str, duration: float = 4.0, fps: int = 24) -> str:
+        # Invalid images would otherwise loop indefinitely before the first decoded frame.
+        with Image.open(image_path) as opening:
+            opening.verify()
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         cmd = [
-            "ffmpeg",
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror",
             "-loop",
             "1",
             "-i",
@@ -106,7 +109,7 @@ class DraftMediaService:
             "-y",
             output_path,
         ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True, timeout=120)
         return output_path
 
 

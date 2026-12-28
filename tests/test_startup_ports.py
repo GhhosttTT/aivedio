@@ -39,3 +39,15 @@ def test_log_launcher_delegates_port_check(monkeypatch):
     monkeypatch.setattr(start_services, "check_port", fake_check)
     assert start_services_with_logs.check_port(8080, timeout=3) is True
     assert calls == [(8080, 3)]
+
+
+def test_windows_comfy_uses_conservative_memory_flags(monkeypatch, tmp_path):
+    monkeypatch.setattr(start_services.sys, "platform", "win32")
+    cmd = start_services.comfy_command(tmp_path)
+    assert cmd[1:5] == ["-X", "faulthandler", "-u", "main.py"]
+    assert cmd[cmd.index("--reserve-vram") + 1] == "1.5"
+    assert {"--lowvram", "--disable-async-offload", "--disable-pinned-memory",
+            "--disable-cuda-malloc"}.issubset(cmd)
+    monkeypatch.setattr(start_services.sys, "platform", "linux")
+    assert start_services.comfy_command(tmp_path)[1:] == [
+        "main.py", "--listen", "127.0.0.1", "--port", "8188", "--lowvram"]

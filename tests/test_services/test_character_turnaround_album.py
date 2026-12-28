@@ -1,3 +1,4 @@
+from tests.turnaround_fixture import reviewed_views
 import json
 
 from PIL import Image
@@ -24,13 +25,7 @@ def test_turnaround_album_freezes_front_side_back_views(tmp_path, monkeypatch):
         appearance=spec["identity_anchor"],
         visual_description=json.dumps(spec),
     )
-    views = {
-        view: _image(tmp_path / f"{view}.png", color)
-        for view, color in zip(
-            PRODUCTION_TURNAROUND_VIEWS,
-            ("red", "orange", "yellow", "green", "blue", "purple", "white", "black"),
-        )
-    }
+    views = reviewed_views(character)
     service = CharacterTurnaroundAlbumService()
 
     album = service.freeze_album(character, views, notes="approved production character sheet")
@@ -56,13 +51,7 @@ def test_turnaround_album_detects_changed_identity_spec(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
     spec = CharacterIdentityService().build_identity_spec("Alice", "lead", project_id=1)
     character = Character(id=7, project_id=1, name="Alice", visual_description=json.dumps(spec))
-    views = {
-        view: _image(tmp_path / f"{view}.png", color)
-        for view, color in zip(
-            PRODUCTION_TURNAROUND_VIEWS,
-            ("red", "orange", "yellow", "green", "blue", "purple", "white", "black"),
-        )
-    }
+    views = reviewed_views(character)
     service = CharacterTurnaroundAlbumService()
     service.freeze_album(character, views)
 
@@ -94,3 +83,36 @@ def test_turnaround_album_rejects_legacy_three_view_only_pack(tmp_path, monkeypa
 
     assert "three_quarter_left" in message
     assert "expression_intense" in message
+
+
+def test_unreviewed_or_duplicate_views_keep_existing_album(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
+    spec = CharacterIdentityService().build_identity_spec("Alice", "lead", project_id=1)
+    character = Character(id=7, project_id=1, name="Alice", visual_description=json.dumps(spec))
+    service = CharacterTurnaroundAlbumService()
+    views = reviewed_views(character)
+    good = service.freeze_album(character, views)
+    album_path = service._album_path(1,7)
+    original = album_path.read_bytes()
+    from pathlib import Path
+    report_path = Path(views['side']).with_name('turnaround_side_quality.json')
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    report['status'] = 'needs_review'
+    report_path.write_text(json.dumps(report), encoding='utf-8')
+    with pytest.raises(ValueError, match='side'):
+        service.freeze_album(character, views)
+    assert album_path.read_bytes() == original
+    assert service.validate_album(character)['status'] == 'stale'
+    duplicates = reviewed_views(character, duplicate=True)
+    with pytest.raises(ValueError, match='distinct'):
+        service.freeze_album(character, duplicates)
+    assert album_path.read_bytes() == original
+    good['version'] = 2
+    good['production_required_views'] = ['front','side','back']
+    for item in good['views'].values(): item.pop('review_evidence')
+    album_path.write_text(json.dumps(good),encoding='utf-8')
+    status=service.validate_album(character)
+    assert status['status']=='stale'
+    assert not status['verified_views']
+    assert service.get_album(1,7)['version']==2

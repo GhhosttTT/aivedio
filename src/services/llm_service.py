@@ -62,10 +62,16 @@ class LLMService:
             verbose: 是否输出详细日志
         """
         # 优先检查是否配置了API
-        self.api_key = api_key or settings.DEEPSEEK_API_KEY or os.getenv("DEEPSEEK_API_KEY")
+        explicit_api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
+        self.api_key = explicit_api_key or settings.DEEPSEEK_API_KEY
         self.api_base = api_base or settings.DEEPSEEK_BASE_URL or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
         self.api_model = api_model or settings.DEEPSEEK_MODEL or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-        self.use_api = use_api or bool(self.api_key)
+        # A usable GGUF path is an intentional local-backend selection. A key
+        # loaded only through application settings must not silently override
+        # it; remote mode is explicit or enabled by an environment/API key.
+        candidate_model_path = model_path or os.getenv("LLM_MODEL_PATH") or ""
+        local_model_available = bool(candidate_model_path and os.path.exists(candidate_model_path))
+        self.use_api = bool(use_api) or (not local_model_available and bool(explicit_api_key))
 
         if self.use_api:
             # API模式
@@ -87,10 +93,7 @@ class LLMService:
         else:
             # 本地模型模式
             env_model_path = os.getenv("LLM_MODEL_PATH")
-            settings_model_path = settings.LLM_MODEL_PATH
-            if settings_model_path == DEFAULT_LLM_MODEL_PATH and not os.path.exists(settings_model_path):
-                settings_model_path = ""
-            self.model_path = model_path or env_model_path or settings_model_path
+            self.model_path = model_path or env_model_path or ""
             self.n_gpu_layers = n_gpu_layers
             self.n_ctx = n_ctx
             self.n_threads = n_threads
@@ -643,12 +646,14 @@ def get_llm_service() -> LLMService:
         try:
             # 创建服务实例
             _llm_service_instance = LLMService(
+                model_path=settings.LLM_MODEL_PATH,
                 n_gpu_layers=settings.LLM_N_GPU_LAYERS,
                 n_ctx=settings.LLM_N_CTX,
                 n_threads=settings.LLM_N_THREADS,
                 api_key=settings.DEEPSEEK_API_KEY,
                 api_base=settings.DEEPSEEK_BASE_URL,
                 api_model=settings.DEEPSEEK_MODEL,
+                use_api=settings.LLM_USE_API,
             )
 
             logger.info("全局 LLM 服务实例创建成功")

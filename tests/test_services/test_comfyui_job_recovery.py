@@ -8,7 +8,12 @@ import httpx
 import pytest
 from PIL import Image
 
-from src.services.comfyui_service import ComfyUIError, ComfyUIService, ComfyUIWaitTimeout
+from src.services.comfyui_service import (
+    ComfyUIError,
+    ComfyUIRecoverableWaitTimeout,
+    ComfyUIService,
+    ComfyUIWaitTimeout,
+)
 
 
 @pytest.fixture
@@ -100,6 +105,14 @@ def test_observation_timeout_keeps_recoverable_prompt_id(service, monkeypatch, t
     assert job["prompt_id"] == "pending-123"
 
 
+def test_observation_timeout_uses_celery_recoverable_error(service, monkeypatch):
+    service.timeout = 0
+    with pytest.raises(ComfyUIRecoverableWaitTimeout) as caught:
+        service._wait_for_completion("pending-789")
+    assert caught.value.prompt_id == "pending-789"
+    assert not isinstance(caught.value, ComfyUIWaitTimeout)
+
+
 def test_recoverable_job_resumes_without_resubmitting(service, monkeypatch, tmp_path):
     output = tmp_path / "candidate.png"
     workflow = {"9": {"class_type": "SaveImage", "inputs": {}}}
@@ -113,6 +126,7 @@ def test_recoverable_job_resumes_without_resubmitting(service, monkeypatch, tmp_
     }), encoding="utf-8")
     submit = Mock(side_effect=AssertionError("recovery must not submit a duplicate job"))
     monkeypatch.setattr(service, "_submit_workflow", submit)
+    monkeypatch.setattr(service, "_prompt_is_live", Mock(return_value=True))
     monkeypatch.setattr(service, "_wait_for_completion", Mock(return_value={"outputs": {}}))
     download = Mock(return_value=str(output))
 
@@ -122,6 +136,39 @@ def test_recoverable_job_resumes_without_resubmitting(service, monkeypatch, tmp_
     job = json.loads(output.with_suffix(".job.json").read_text())
     assert job["status"] == "completed"
     assert job["prompt_id"] == "pending-456"
+
+
+@pytest.mark.parametrize("response", [httpx.Response(503), httpx.Response(200, json={})])
+def test_unverifiable_persisted_prompt_never_resubmits(service, monkeypatch, tmp_path, response):
+    from src.services.generation_review import fingerprint
+
+    output = tmp_path / "candidate.png"
+    workflow = {"9": {"class_type": "SaveImage", "inputs": {}}}
+    job_file = output.with_suffix(".job.json")
+    job_file.write_text(json.dumps({
+        "status": "observation_required", "kind": "image", "server": service.base_url,
+        "workflow_sha256": fingerprint(workflow), "prompt_id": "pending-456",
+    }), encoding="utf-8")
+    transport(service, lambda request: response)
+    submit = Mock(side_effect=AssertionError("must not duplicate an uncertain job"))
+    monkeypatch.setattr(service, "_submit_workflow", submit)
+    with pytest.raises(ComfyUIWaitTimeout):
+        service._run_submitted_job(workflow, str(output), "image", "9", Mock())
+    submit.assert_not_called()
+    assert json.loads(job_file.read_text())["prompt_id"] == "pending-456"
+
+
+def test_recoverable_timeout_preserves_job_state(service, monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_submit_workflow", Mock(return_value="pending-123"))
+    monkeypatch.setattr(service, "_wait_for_completion", Mock(
+        side_effect=ComfyUIRecoverableWaitTimeout("still running", prompt_id="pending-123")
+    ))
+    output = tmp_path / "candidate.png"
+    with pytest.raises(ComfyUIRecoverableWaitTimeout):
+        service._run_submitted_job({}, str(output), "image", "9", Mock())
+    job = json.loads(output.with_suffix(".job.json").read_text())
+    assert job["status"] == "observation_required"
+    assert job["prompt_id"] == "pending-123"
 
 
 def test_stale_job_state_is_not_resumed(service, monkeypatch, tmp_path):
@@ -186,3 +233,11 @@ def test_execution_failure_does_not_resubmit_the_same_image(service, monkeypatch
     with pytest.raises(ComfyUIError, match="Out of memory"):
         service.generate_image("an actor")
     submit.assert_called_once()
+
+
+def test_windows_memory_error_is_actionable(service):
+    error = ["execution_error", {"exception_message": "paging file too small (os error 1455)"}]
+    status = {"status_str": "error", "messages": [error]}
+    transport(service, lambda _: httpx.Response(200, json={"job": {"status": status}}))
+    with pytest.raises(ComfyUIError, match="可提交内存不足.*1455.*FP8"):
+        service._wait_for_completion("job")

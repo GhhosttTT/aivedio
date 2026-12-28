@@ -68,6 +68,20 @@ CELERY_WORKER_CONCURRENCY=1
 阶段才发生OOM。示例中的FP8和CPU offload只是工作流合同；ComfyUI图本身仍必须实际加载
 对应量化权重并启用卸载节点。
 
+本机已实测的低显存预览路线是 `ltxv-2b-0.9.8-distilled.safetensors`：它能在 RTX 3060
+12GB 上生成提示词驱动的视频，但目前只登记为 `ltxv_2b_preview`，不能通过正式生产门槛。
+使用它时必须把 LTXV 的帧数按 `8n+1` 绑定，并使用 25fps；否则 ComfyUI 会静默把 16 帧
+截成 9 帧。它适合验证轻微运镜和动作提示词，不能替代多关键帧、身份锁定或表演驱动模型。
+路由器只把它登记为 `motion_control`，不会把输入图误报成 `identity_reference`；对白、情绪
+特写和需要保持演员脸部的镜头会被挡在正式生产链之外。
+
+本机也已实测 `wan2.1_fun_inp_1.3B_bf16.safetensors` 的 Wan I2V 路线。为了适配 12GB
+显存，默认使用 FP8 权重加载、`320x576` 原生画布、8 步、25fps、单任务串行；后处理会
+放大到 `768x1344` 并严格补齐到目标时长。一次 3.6 秒样片已生成 89 帧，经过后处理为
+90 帧/3.6 秒，人物从正面转向窗边的身份和动作比 LTXV 更稳定。没有明确末帧时，运行时
+会把 `WanFirstLastFrameToVideo` 自动切换成 `WanImageToVideo`，避免首镜头尾部雾化淡出。
+该路线仍是本地候选预览，不宣称具备 Seedance 的口型、表演驱动或多关键帧能力。
+
 默认制图图已升级为串行生产链：
 
 1. SDXL基础构图采样，确定角色、机位、光线和主体关系。
@@ -286,3 +300,14 @@ python -m scripts.validate_local_generation acceptance-package
 - [llama-cpp-python 对话调用](https://llama-cpp-python.readthedocs.io/en/latest/#chat-completion)：使用 GGUF 的对话模板。
 - [llama.cpp 多模态文档](https://raw.githubusercontent.com/ggml-org/llama.cpp/master/docs/multimodal.md)：`llama-server` 支持图片输入和 OpenAI-compatible `/chat/completions`。
 - [llama-cpp-python OpenAI 兼容服务](https://llama-cpp-python.readthedocs.io/en/latest/)：可作为本地 OpenAI API 替代，并提供 Vision API 支持。
+
+## Windows 低内存模式下的 Wan 2.2
+
+当前 5B 工作流使用预先转换的 FP8 权重。首次部署请在项目根目录用带 PyTorch 和 safetensors 的 Python 执行以下命令。先停止推理任务，预留 5 GB 以上磁盘空间。转换按张量读取原文件，保留原件，目标已存在时停止。
+
+```powershell
+python scripts/prepare_wan_fp8.py ComfyUI/models/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors ComfyUI/models/diffusion_models/wan2.2_ti2v_5B_fp8_local.safetensors
+./scripts/start_comfyui_windows.ps1
+```
+
+低显存启动方式使用原生显存分配并关闭异步卸载、锁页内存。若出现 Windows 1455，请查看任务管理器的内存「已提交」和正在加载的模型。分开运行视觉审核和视频生成，等任务完成并释放模型后再切换。原 FP16 权重仍可在单独的工作流中使用。

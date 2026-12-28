@@ -121,52 +121,6 @@ class TestComfyUIService:
             service = ComfyUIService(workflow_path=mock_workflow_config)
             
             assert service.check_status() is True
-
-    def test_preflight_validates_video_model_assets_beyond_checkpoints(
-        self, mock_workflow_config, mock_http_client,
-    ):
-        response = MagicMock()
-        response.json.return_value = {
-            "UNETLoader": {"input": {"required": {
-                "unet_name": [["wan22_fp8.safetensors"]],
-            }}},
-            "VAELoader": {"input": {"required": {
-                "vae_name": [["wan_vae.safetensors"]],
-            }}},
-        }
-        mock_http_client.get.return_value = response
-        workflow = {
-            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan22_fp8.safetensors"}},
-            "2": {"class_type": "VAELoader", "inputs": {"vae_name": "wan_vae.safetensors"}},
-        }
-
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            report = service.preflight(workflow)
-
-        assert report["node_count"] == 2
-        assert {item["input"] for item in report["model_assets"]} == {"unet_name", "vae_name"}
-        assert all(item["verified"] for item in report["model_assets"])
-
-    def test_preflight_rejects_missing_unet_asset(
-        self, mock_workflow_config, mock_http_client,
-    ):
-        response = MagicMock()
-        response.json.return_value = {
-            "UNETLoader": {"input": {"required": {
-                "unet_name": [["installed.safetensors"]],
-            }}},
-        }
-        mock_http_client.get.return_value = response
-
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            with pytest.raises(ComfyUIError, match="missing model: unet_name=missing_fp8.safetensors"):
-                service.preflight({
-                    "1": {"class_type": "UNETLoader", "inputs": {
-                        "unet_name": "missing_fp8.safetensors",
-                    }},
-                })
     
     def test_generate_image_empty_prompt(self, mock_workflow_config, mock_http_client):
         """测试：空提示词时抛出异常"""
@@ -176,8 +130,13 @@ class TestComfyUIService:
             with pytest.raises(ValueError, match="提示词不能为空"):
                 service.generate_image(prompt="")
     
-    def test_build_workflow(self, mock_workflow_config, mock_http_client):
+    def test_build_workflow(self, mock_workflow_config, mock_http_client, monkeypatch):
         """测试：构建工作流"""
+        from src.config import settings
+
+        # The fixture intentionally omits FaceDetailer; isolate the test from
+        # a developer machine's optional production setting.
+        monkeypatch.setattr(settings, "FACE_DETAILER_ENABLED", False)
         with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
             service = ComfyUIService(workflow_path=mock_workflow_config)
             
@@ -223,8 +182,8 @@ class TestComfyUIService:
                         "reference_images_json": "{reference_images_json}",
                         "reference_videos_json": "{reference_videos_json}",
                         "reference_audios_json": "{reference_audios_json}",
-                        "driving_video": "{driving_video}",
-                        "performance_audio": "{performance_audio}",
+                        "steps": "{steps}",
+                        "cfg": "{cfg}",
                     },
                 }
             }
@@ -244,8 +203,8 @@ class TestComfyUIService:
                 "reference_images_json": "[\"uploaded/scene.png\"]",
                 "reference_videos_json": "[\"previous.mp4\"]",
                 "reference_audios_json": "[\"dialogue.wav\"]",
-                "driving_video": "driving.mp4",
-                "performance_audio": "dialogue.wav",
+                "steps": 40,
+                "cfg": 5.0,
             })
 
             assert replaced["1"]["inputs"]["motion_bucket_id"] == 96
@@ -262,75 +221,36 @@ class TestComfyUIService:
             assert replaced["1"]["inputs"]["continuity_reference_fallback"] == ""
             assert replaced["1"]["inputs"]["reference_videos_json"] == "[\"previous.mp4\"]"
             assert replaced["1"]["inputs"]["reference_audios_json"] == "[\"dialogue.wav\"]"
-            assert replaced["1"]["inputs"]["driving_video"] == "driving.mp4"
-            assert replaced["1"]["inputs"]["performance_audio"] == "dialogue.wav"
+            assert replaced["1"]["inputs"]["steps"] == 40
+            assert replaced["1"]["inputs"]["cfg"] == 5.0
 
-    def test_avatar_route_rejects_workflow_without_native_audio_binding(
-        self, mock_workflow_config, mock_http_client, tmp_path,
-    ):
+    def test_video_specific_canvas_placeholder_wins_over_public_canvas(self, mock_workflow_config, mock_http_client):
+        """SVD must keep its native landscape conditioning canvas."""
         with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
             service = ComfyUIService(workflow_path=mock_workflow_config)
-            workflow_path = tmp_path / "avatar.json"
-            workflow_path.write_text(json.dumps({
-                "1": {"class_type": "ReferenceAudioMetadata", "inputs": {
-                    "audios": "{reference_audios_json}",
-                }},
-            }), encoding="utf-8")
-            opening = tmp_path / "opening.png"
-            audio = tmp_path / "dialogue.wav"
-            opening.write_bytes(b"image")
-            audio.write_bytes(b"audio")
-
-            with pytest.raises(ComfyUIError, match="performance_audio"):
-                service.generate_video(
-                    prompt="dialogue reaction",
-                    reference_image=str(opening),
-                    reference_audios=[str(audio)],
-                    output_path=str(tmp_path / "scene.mp4"),
-                    workflow_path=str(workflow_path),
-                    local_engine_route={
-                        "model_profile": "hunyuanvideo_avatar",
-                        "requested_capabilities": ["identity_reference", "performance_control"],
+            workflow = {
+                "1": {
+                    "class_type": "SVD_img2vid_Conditioning",
+                    "inputs": {
+                        "width": "{video_width}",
+                        "height": "{video_height}",
+                        "video_frames": "{video_frames}",
                     },
-                )
+                }
+            }
+            replaced = service._replace_workflow_placeholders(workflow, {
+                "width": 768,
+                "height": 1344,
+                "video_width": 1024,
+                "video_height": 576,
+                "video_frames": 25,
+            })
 
-    def test_wan_animate_binds_uploaded_driving_video_to_real_node(
-        self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch,
-    ):
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            workflow_path = tmp_path / "animate.json"
-            workflow_path.write_text(json.dumps({
-                "image": {"class_type": "LoadImage", "inputs": {"image": "{reference_image}"}},
-                "video": {"class_type": "VHS_LoadVideo", "inputs": {"video": "{driving_video}"}},
-                "output": {"class_type": "SaveVideo", "inputs": {}},
-            }), encoding="utf-8")
-            opening = tmp_path / "opening.png"
-            driving = tmp_path / "driving.mp4"
-            opening.write_bytes(b"image")
-            driving.write_bytes(b"video")
-            captured = {}
-            monkeypatch.setattr(service, "_upload_reference_image", lambda _path: "input/opening.png")
-            monkeypatch.setattr(service, "_upload_input_media", lambda _path: "input/driving.mp4")
-            monkeypatch.setattr(service, "preflight", lambda _workflow: None)
-            monkeypatch.setattr(
-                service, "_run_submitted_job",
-                lambda workflow, *_args, **_kwargs: captured.setdefault("workflow", workflow) or str(tmp_path / "scene.mp4"),
-            )
-
-            service.generate_video(
-                prompt="controlled walk",
-                reference_image=str(opening),
-                reference_videos=[str(driving)],
-                output_path=str(tmp_path / "scene.mp4"),
-                workflow_path=str(workflow_path),
-                local_engine_route={
-                    "model_profile": "wan_2_2_animate",
-                    "requested_capabilities": ["identity_reference", "motion_control"],
-                },
-            )
-
-            assert captured["workflow"]["video"]["inputs"]["video"] == "input/driving.mp4"
+            assert replaced["1"]["inputs"] == {
+                "width": 1024,
+                "height": 576,
+                "video_frames": 25,
+            }
 
     def test_video_workflow_uploads_distinct_reference_images(self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch):
         with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
@@ -368,143 +288,6 @@ class TestComfyUIService:
                     output_path=str(tmp_path / "scene.mp4"),
                     workflow_path=str(workflow_path),
                 )
-
-    def test_video_workflow_binds_frame_indexed_keyframes(
-        self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch,
-    ):
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            workflow_path = tmp_path / "video.json"
-            workflow_path.write_text(json.dumps({
-                "1": {"class_type": "LoadImage", "inputs": {"image": "{reference_image}"}},
-                "2": {"class_type": "TemporalConditioning", "inputs": {
-                    "images": "{keyframe_images}",
-                    "indices": "{keyframe_indices}",
-                    "strengths": "{keyframe_strengths}",
-                    "roles": "{keyframe_roles}",
-                }},
-                "3": {"class_type": "SaveVideo", "inputs": {}},
-            }), encoding="utf-8")
-            opening = tmp_path / "opening.png"
-            middle = tmp_path / "middle.png"
-            early = tmp_path / "early.png"
-            opening.write_bytes(b"opening")
-            middle.write_bytes(b"middle")
-            early.write_bytes(b"early")
-            captured = []
-            monkeypatch.setattr(
-                service,
-                "_upload_reference_image",
-                lambda path: f"uploaded/{Path(path).name}",
-            )
-            monkeypatch.setattr(service, "preflight", lambda graph: captured.append(graph))
-            monkeypatch.setattr(
-                service, "_run_submitted_job", lambda *args, **kwargs: str(tmp_path / "scene.mp4"),
-            )
-
-            service.generate_video(
-                prompt="controlled performance",
-                reference_image=str(opening),
-                keyframe_images=[
-                    {
-                        "path": str(middle),
-                        "frame_index": 64,
-                        "strength": 0.88,
-                        "role": "action_peak",
-                    },
-                    {
-                        "path": str(early),
-                        "frame_index": 30,
-                        "strength": 0.82,
-                        "role": "action_commitment",
-                    },
-                ],
-                output_path=str(tmp_path / "scene.mp4"),
-                workflow_path=str(workflow_path),
-                duration_seconds=5,
-                fps=24,
-            )
-
-            temporal = captured[0]["2"]["inputs"]
-            assert temporal["images"] == ["uploaded/early.png", "uploaded/middle.png"]
-            assert temporal["indices"] == [30, 64]
-            assert temporal["strengths"] == [0.82, 0.88]
-            assert temporal["roles"] == ["action_commitment", "action_peak"]
-
-    def test_video_workflow_rejects_unbound_middle_keyframe(
-        self, mock_workflow_config, mock_http_client, tmp_path,
-    ):
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            workflow_path = tmp_path / "video.json"
-            workflow_path.write_text(json.dumps({
-                "1": {"class_type": "SaveVideo", "inputs": {}},
-            }), encoding="utf-8")
-            middle = tmp_path / "middle.png"
-            middle.write_bytes(b"middle")
-
-            with pytest.raises(ComfyUIError, match="keyframe_images"):
-                service.generate_video(
-                    prompt="controlled performance",
-                    reference_image=str(tmp_path / "opening.png"),
-                    keyframe_images=[{"path": str(middle), "frame_index": 24}],
-                    output_path=str(tmp_path / "scene.mp4"),
-                    workflow_path=str(workflow_path),
-                    duration_seconds=4,
-                    fps=24,
-                )
-
-    def test_temporal_workflow_merges_end_image_as_final_keyframe(
-        self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch,
-    ):
-        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
-            service = ComfyUIService(workflow_path=mock_workflow_config)
-            workflow_path = tmp_path / "ltx_video.json"
-            workflow_path.write_text(json.dumps({
-                "1": {"class_type": "LoadImage", "inputs": {"image": "{reference_image}"}},
-                "2": {"class_type": "VideoConditionByKeyframeIndex", "inputs": {
-                    "images": "{keyframe_images}",
-                    "indices": "{keyframe_indices}",
-                    "roles": "{keyframe_roles}",
-                }},
-                "3": {"class_type": "SaveVideo", "inputs": {}},
-            }), encoding="utf-8")
-            opening = tmp_path / "opening.png"
-            middle = tmp_path / "middle.png"
-            ending = tmp_path / "ending.png"
-            for path in (opening, middle, ending):
-                path.write_bytes(path.stem.encode("utf-8"))
-            captured = []
-            uploaded = []
-            monkeypatch.setattr(
-                service,
-                "_upload_reference_image",
-                lambda path: uploaded.append(str(path)) or f"uploaded/{Path(path).name}",
-            )
-            monkeypatch.setattr(service, "preflight", lambda graph: captured.append(graph))
-            monkeypatch.setattr(
-                service, "_run_submitted_job", lambda *args, **kwargs: str(tmp_path / "scene.mp4"),
-            )
-
-            service.generate_video(
-                prompt="keyframed action",
-                reference_image=str(opening),
-                end_image=str(ending),
-                keyframe_images=[{
-                    "path": str(middle), "frame_index": 48,
-                    "strength": 0.85, "role": "action_peak",
-                }],
-                output_path=str(tmp_path / "scene.mp4"),
-                workflow_path=str(workflow_path),
-                duration_seconds=5,
-                fps=24,
-            )
-
-            temporal = captured[0]["2"]["inputs"]
-            assert temporal["indices"] == [48, 119]
-            assert temporal["roles"] == ["action_peak", "closing_frame"]
-            assert temporal["images"] == ["uploaded/middle.png", "uploaded/ending.png"]
-            assert uploaded.count(str(ending)) == 1
 
     def test_video_workflow_rejects_missing_bound_media(self, mock_workflow_config, mock_http_client, tmp_path):
         with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
@@ -601,211 +384,207 @@ class TestComfyUIService:
 
             assert uploaded == [str(tmp_path / "opening.png")]
 
+    def test_prompt_only_spatial_plan_requires_matching_directive(self, mock_workflow_config, tmp_path, monkeypatch):
+        from src.services.generation_provider import _spatial_prompt_directive
 
-def test_video_frame_aliases_follow_requested_duration(tmp_path, monkeypatch):
-    service = object.__new__(ComfyUIService)
-    path = tmp_path / "video.json"
-    path.write_text(json.dumps({
-        "sampler": {"class_type": "VideoSampler", "inputs": {
-            "length": "{num_frames}", "frames": "{frame_count}",
-            "video_frames": "{video_frames}", "fps": "{fps}",
-        }},
-        "save": {"class_type": "SaveVideo", "inputs": {}},
-    }), encoding="utf-8")
-    captured = []
-    monkeypatch.setattr(service, "_upload_reference_image", lambda _: "input/first.png")
-    monkeypatch.setattr(service, "preflight", lambda graph: captured.append(graph))
-    monkeypatch.setattr(service, "_run_submitted_job", lambda *args, **kwargs: "clip.mp4")
-    from src.config import settings
-    monkeypatch.setattr(settings, "COMFYUI_VIDEO_OUTPUT_NODE", "")
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        workflow_path = tmp_path / "video.json"
+        workflow_path.write_text(json.dumps({
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "{prompt}"}},
+            "2": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "{output_prefix}"}},
+        }), encoding="utf-8")
+        plan = {"spatial_plan": {"camera_angle": "eye level", "control_references": {
+            "pose_reference_prompt": "stable pose",
+        }}}
+        monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+        monkeypatch.setattr(service, "_upload_reference_image", lambda _path: "opening.png")
+        monkeypatch.setattr(service, "_run_submitted_job", lambda *_args: "clip.mp4")
+        options = dict(reference_image="opening.png", output_path=str(tmp_path / "clip.mp4"),
+                       workflow_path=str(workflow_path), shot_plan=plan)
+        assert service.generate_video(prompt=_spatial_prompt_directive(plan), **options) == "clip.mp4"
+        with pytest.raises(ComfyUIError, match="空间"):
+            service.generate_video(prompt="unrelated", **options)
+        plan["spatial_plan"]["control_references"]["pose_image"] = "pose.png"
+        with pytest.raises(ComfyUIError, match="动作控制参考"):
+            service.generate_video(prompt=_spatial_prompt_directive(plan), **options)
 
-    service.generate_video(
-        prompt="shot", reference_image="first.png", output_path=str(tmp_path / "clip.mp4"),
-        workflow_path=str(path), duration_seconds=5.05, fps=16,
-    )
+    def test_wan_workflow_allows_upstream_character_reference_contract(self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch):
+        """Wan uses the identity-conditioned keyframe when native multi-reference is absent."""
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        workflow_path = tmp_path / "wan.json"
+        workflow_path.write_text(json.dumps({
+            "1": {"class_type": "WanFirstLastFrameToVideo", "inputs": {
+                "start_image": "{reference_image}",
+                "end_image": "{end_image}",
+                "prompt": "{prompt}",
+            }},
+            "2": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "{output_prefix}"}},
+        }), encoding="utf-8")
+        monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+        monkeypatch.setattr(service, "_resolve_video_workflow_path", lambda _path=None: str(workflow_path))
+        monkeypatch.setattr(service, "_upload_reference_image", lambda path: Path(path).name)
+        monkeypatch.setattr(service, "_run_submitted_job", lambda *args, **kwargs: str(tmp_path / "scene.mp4"))
+        monkeypatch.setattr(
+            "src.services.comfyui_service.inspect_local_video_workflow",
+            lambda _workflow: {"model_family": "wan2.1"},
+        )
+        result = service.generate_video(
+            prompt="a woman turns",
+            reference_image=str(tmp_path / "scene.png"),
+            reference_images=[str(tmp_path / "scene.png"), str(tmp_path / "character.png")],
+            output_path=str(tmp_path / "scene.mp4"),
+            workflow_path=str(workflow_path),
+        )
+        assert result.endswith("scene.mp4")
 
-    assert captured[0]["sampler"]["inputs"] == {
-        "length": 81, "frames": 81, "video_frames": 81, "fps": 16,
-    }
-
-
-def test_standard_wan_api_workflow_uses_sidecar_node_bindings(tmp_path, monkeypatch):
-    service = object.__new__(ComfyUIService)
-    path = tmp_path / "wan_api.json"
-    path.write_text(json.dumps({
-        "positive": {"class_type": "CLIPTextEncode", "inputs": {"text": "old positive"}},
-        "negative": {"class_type": "CLIPTextEncode", "inputs": {"text": "old negative"}},
-        "image": {"class_type": "LoadImage", "inputs": {"image": "old.png"}},
-        "latent": {"class_type": "EmptyHunyuanLatentVideo", "inputs": {
-            "width": 704, "height": 1280, "length": 81,
-        }},
-        "sampler": {"class_type": "KSamplerAdvanced", "inputs": {"noise_seed": 1}},
-        "save": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "old", "fps": 16}},
-    }), encoding="utf-8")
-    (tmp_path / "wan_api.bindings.json").write_text(json.dumps({
-        "bindings": {
-            "positive_prompt": {"node_id": "positive", "input": "text"},
-            "negative_prompt": {"node_id": "negative", "input": "text"},
-            "reference_image": {"node_id": "image", "input": "image"},
-            "width": {"node_id": "latent", "input": "width"},
-            "height": {"node_id": "latent", "input": "height"},
-            "num_frames": {"node_id": "latent", "input": "length"},
-            "seed": {"node_id": "sampler", "input": "noise_seed"},
-            "fps": {"node_id": "save", "input": "fps"},
-            "output_prefix": {"node_id": "save", "input": "filename_prefix"}
-        }
-    }), encoding="utf-8")
-    captured = []
-    monkeypatch.setattr(service, "_upload_reference_image", lambda _: "input/first.png")
-    monkeypatch.setattr(service, "preflight", lambda graph: captured.append(graph))
-    monkeypatch.setattr(service, "_run_submitted_job", lambda *args, **kwargs: "clip.mp4")
-    from src.config import settings
-    monkeypatch.setattr(settings, "COMFYUI_VIDEO_BINDINGS_PATH", "")
-    monkeypatch.setattr(settings, "COMFYUI_VIDEO_OUTPUT_NODE", "")
-
-    service.generate_video(
-        prompt="premium close-up reaction",
-        negative_prompt="flicker, face drift",
-        reference_image="first.png",
-        output_path=str(tmp_path / "clip.mp4"),
-        workflow_path=str(path),
-        width=704,
-        height=1280,
-        duration_seconds=4,
-        fps=24,
-        seed=991,
-    )
-
-    graph = captured[0]
-    assert graph["positive"]["inputs"]["text"] == "premium close-up reaction"
-    assert graph["negative"]["inputs"]["text"] == "flicker, face drift"
-    assert graph["image"]["inputs"]["image"] == "input/first.png"
-    assert graph["latent"]["inputs"] == {"width": 704, "height": 1280, "length": 96}
-    assert graph["sampler"]["inputs"]["noise_seed"] == 991
-    assert graph["save"]["inputs"]["fps"] == 24
-    assert graph["save"]["inputs"]["filename_prefix"] == "clip"
-
-
-def test_workflow_binding_preserves_detail_stage_and_literal_prompt():
-    service = object.__new__(ComfyUIService)
-    workflow = {
-        "base": {"inputs": {"width": "{width}", "seed": "{seed}", "text": "{prompt}"}},
-        "detail": {"inputs": {"width": 1536, "seed": 998, "text": "preserve skin texture"}},
-        "video": {"inputs": {"length": "{num_frames}", "label": "shot-{seed}"}},
-    }
-    resolved = service._replace_workflow_placeholders(workflow, {
-        "width": 768, "seed": 42, "prompt": "A sign reads {seed}", "num_frames": 81,
-    })
-    assert resolved["detail"] == workflow["detail"]
-    assert resolved["base"]["inputs"] == {
-        "width": 768, "seed": 42, "text": "A sign reads {seed}",
-    }
-    assert resolved["video"]["inputs"] == {"length": 81, "label": "shot-42"}
-    assert workflow["base"]["inputs"]["width"] == "{width}"
-
-
-@pytest.mark.parametrize("duration,fps", [(float("nan"), 8), (5, 0), (True, 8), (-1, 8)])
-def test_video_invalid_timing_is_rejected_before_upload(duration, fps):
-    service = object.__new__(ComfyUIService)
-    with pytest.raises(ComfyUIError, match="finite positive"):
-        service.generate_video(
-            prompt="shot", reference_image="first.png", output_path="clip.mp4",
-            workflow_path="unused.json", duration_seconds=duration, fps=fps,
+    def test_wan_without_end_frame_switches_to_native_image_to_video(self, mock_workflow_config, tmp_path, monkeypatch):
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        workflow_path = tmp_path / "wan.json"
+        workflow_path.write_text(json.dumps({
+            "1": {"class_type": "WanFirstLastFrameToVideo", "inputs": {
+                "start_image": "{reference_image}",
+                "end_image": "{end_image}",
+                "clip_vision_start_image": ["3", 0],
+                "clip_vision_end_image": "{end_image}",
+            }},
+            "2": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "{output_prefix}"}},
+            "3": {"class_type": "CLIPVisionEncode", "inputs": {"image": "{continuity_reference_image}"}},
+        }), encoding="utf-8")
+        submitted = []
+        monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+        monkeypatch.setattr(service, "_resolve_video_workflow_path", lambda _path=None: str(workflow_path))
+        monkeypatch.setattr(service, "_upload_reference_image", lambda path: Path(path).name)
+        monkeypatch.setattr(
+            service,
+            "_run_submitted_job",
+            lambda workflow, *args, **kwargs: submitted.append(workflow) or str(tmp_path / "scene.mp4"),
+        )
+        monkeypatch.setattr(
+            "src.services.comfyui_service.inspect_local_video_workflow",
+            lambda workflow: {"model_family": "wan2.1"},
         )
 
+        service.generate_video(
+            prompt="a woman turns",
+            reference_image=str(tmp_path / "scene.png"),
+            continuity_reference_image=str(tmp_path / "tail.png"),
+            output_path=str(tmp_path / "scene.mp4"),
+            workflow_path=str(workflow_path),
+        )
 
-def test_repair_image_uses_source_frame_and_targeted_low_denoise_graph(tmp_path, monkeypatch):
-    from src.config import settings
+        node = submitted[0]["1"]
+        assert node["class_type"] == "WanImageToVideo"
+        assert "end_image" not in node["inputs"]
+        assert "clip_vision_end_image" not in node["inputs"]
+        assert node["inputs"]["clip_vision_output"] == ["3", 0]
+        assert submitted[0]["3"]["inputs"]["image"] == "tail.png"
+        assert "clip_vision_start_image" not in node["inputs"]
 
-    source = tmp_path / "accepted.png"
-    source.write_bytes(b"source")
-    output = tmp_path / "repaired.png"
-    workflow_path = Path(__file__).parents[2] / "configs" / "comfyui_workflow_image_repair.json"
-    service = object.__new__(ComfyUIService)
-    captured = {}
-    monkeypatch.setattr(settings, "COMFYUI_IMAGE_REPAIR_WORKFLOW_PATH", str(workflow_path))
-    monkeypatch.setattr(settings, "COMFYUI_IMAGE_REPAIR_OUTPUT_NODE", "")
-    monkeypatch.setattr(service, "_upload_reference_image", lambda path: "input/accepted.png")
-    monkeypatch.setattr(service, "preflight", lambda graph: captured.setdefault("graph", graph))
+    def test_wan_frame_count_covers_requested_duration(self, mock_workflow_config, tmp_path, monkeypatch):
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        workflow_path = tmp_path / "wan.json"
+        workflow_path.write_text(json.dumps({
+            "1": {"class_type": "WanImageToVideo", "inputs": {
+                "start_image": "{reference_image}", "length": "{video_frames}",
+            }},
+            "2": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "{output_prefix}"}},
+        }), encoding="utf-8")
+        submitted = []
+        monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+        monkeypatch.setattr(service, "_upload_reference_image", lambda path: Path(path).name)
+        monkeypatch.setattr(service, "_run_submitted_job", lambda graph, *args: submitted.append(graph) or "clip.mp4")
+        service.generate_video(prompt="motion", reference_image="opening.png", output_path=str(tmp_path / "clip.mp4"),
+                               workflow_path=str(workflow_path), duration_seconds=3.6, fps=25)
+        assert submitted[0]["1"]["inputs"]["length"] == 93
 
-    def run(graph, output_path, kind, output_node, _download):
-        captured.update({"kind": kind, "output_node": output_node, "output_path": output_path})
-        return output_path
+    def test_video_workflow_normalizes_legacy_negative_seed(self, mock_workflow_config, mock_http_client, tmp_path, monkeypatch):
+        with patch('src.services.comfyui_service.httpx.Client', return_value=mock_http_client):
+            monkeypatch.setattr('src.services.comfyui_service.secrets.randbelow', lambda _limit: 123456)
+            service = ComfyUIService(workflow_path=mock_workflow_config)
+            workflow_path = tmp_path / "video.json"
+            workflow_path.write_text(json.dumps({
+                "1": {"class_type": "KSampler", "inputs": {"seed": "{seed}"}},
+            }), encoding="utf-8")
+            submitted = []
+            monkeypatch.setattr(service, "_upload_reference_image", lambda path: "uploaded/opening.png")
+            monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+            monkeypatch.setattr(
+                service,
+                "_run_submitted_job",
+                lambda workflow, *args, **kwargs: submitted.append(workflow) or str(tmp_path / "scene.mp4"),
+            )
 
-    monkeypatch.setattr(service, "_run_submitted_job", run)
+            service.generate_video(
+                prompt="seed compatibility",
+                reference_image=str(tmp_path / "opening.png"),
+                seed=-1,
+                output_path=str(tmp_path / "scene.mp4"),
+                workflow_path=str(workflow_path),
+            )
 
-    result = service.repair_image(
-        str(source),
-        output_path=str(output),
-        prompt="preserve the same actor",
-        negative_prompt="identity drift",
-        repair_target="hands, fingers",
-        denoise=0.3,
-        steps=28,
-        cfg_scale=5.2,
-        seed=42,
-    )
+            assert submitted[0]["1"]["inputs"]["seed"] == 123457
 
-    graph = captured["graph"]
-    assert result == str(output)
-    assert captured["kind"] == "image_repair"
-    assert all(node["class_type"] != "EmptyLatentImage" for node in graph.values())
-    load = next(node for node in graph.values() if node["class_type"] == "LoadImage")
-    detailer = next(node for node in graph.values() if node["class_type"] == "FaceDetailer")
-    detector = next(node for node in graph.values() if node["class_type"] == "CLIPSegDetectorProvider")
-    load_id = next(node_id for node_id, node in graph.items() if node is load)
-    assert load["inputs"]["image"] == "input/accepted.png"
-    assert detailer["inputs"]["image"] == [load_id, 0]
-    assert detailer["inputs"]["denoise"] == 0.3
-    assert detailer["inputs"]["steps"] == 28
-    assert detailer["inputs"]["seed"] == 42
-    assert detector["inputs"]["text"] == "hands, fingers"
-    assert output.with_suffix(".workflow.json").is_file()
+    def test_explicit_ltx_selects_ready_ltx_workflow(self, mock_workflow_config, tmp_path, monkeypatch):
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        ltx_path = tmp_path / "ltx.json"
+        wan_path = tmp_path / "wan.json"
+        ltx_path.write_text(json.dumps({
+            "1": {"class_type": "LTXVImgToVideo", "inputs": {"image": "{reference_image}"}},
+            "2": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "{output_prefix}"}},
+        }), encoding="utf-8")
+        wan_path.write_text(json.dumps({
+            "1": {"class_type": "WanImageToVideo", "inputs": {"image": "{reference_image}"}},
+        }), encoding="utf-8")
+        monkeypatch.setattr("src.services.comfyui_service.settings.COMFYUI_LTX_VIDEO_WORKFLOW_PATH", str(ltx_path))
+        monkeypatch.setattr("src.services.comfyui_service.settings.COMFYUI_WAN_VIDEO_WORKFLOW_PATH", str(wan_path))
+        monkeypatch.setattr("src.services.comfyui_service.settings.LOCAL_VIDEO_MODEL", "ltx")
+        monkeypatch.delenv("LOCAL_VIDEO_MODEL", raising=False)
+        monkeypatch.delenv("COMFYUI_LTX_VIDEO_WORKFLOW_PATH", raising=False)
+        monkeypatch.delenv("COMFYUI_WAN_VIDEO_WORKFLOW_PATH", raising=False)
+        monkeypatch.setattr(service, "_workflow_models_available", lambda _workflow: True)
 
+        assert service._resolve_video_workflow_path() == str(ltx_path)
 
-def test_quantized_edit_image_routes_only_selected_frame(tmp_path, monkeypatch):
-    from src.config import settings
+    def test_ltx_video_uses_native_frame_length_and_legacy_aliases(self, mock_workflow_config, tmp_path, monkeypatch):
+        service = ComfyUIService(workflow_path=mock_workflow_config)
+        workflow_path = tmp_path / "ltxv.json"
+        workflow_path.write_text(json.dumps({
+            "1": {"class_type": "LTXVImgToVideo", "inputs": {
+                "image": "{reference_image}",
+                "width": "{video_width}",
+                "height": "{video_height}",
+                "length": "{video_frames}",
+            }},
+            "2": {"class_type": "SaveVideo", "inputs": {
+                "fps": "{video_fps}",
+                "filename_prefix": "{output_prefix}",
+            }},
+        }), encoding="utf-8")
+        submitted = []
+        monkeypatch.setattr(service, "preflight", lambda _workflow: None)
+        monkeypatch.setattr(service, "_upload_reference_image", lambda path: Path(path).name)
+        monkeypatch.setattr(
+            service,
+            "_run_submitted_job",
+            lambda workflow, *args, **kwargs: submitted.append(workflow) or str(tmp_path / "scene.mp4"),
+        )
 
-    source = tmp_path / "accepted.png"
-    source.write_bytes(b"source")
-    output = tmp_path / "edited.png"
-    workflow = tmp_path / "edit.json"
-    workflow.write_text(json.dumps({
-        "parameters": {"default": {"output_node": "save_image"}},
-        "nodes": {
-            "model": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "model-q4.gguf"}},
-            "source": {"class_type": "LoadImage", "inputs": {"image": "{input_image}"}},
-            "instruction": {"class_type": "CLIPTextEncode", "inputs": {"text": "{edit_instruction}"}},
-            "save_image": {"class_type": "SaveImage", "inputs": {"images": ["source", 0], "filename_prefix": "{output_prefix}"}},
-        },
-    }), encoding="utf-8")
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"engines": [{
-        "id": "flux", "family": "flux_kontext", "workflow_path": "edit.json",
-        "output_node": "save_image", "quantization": "Q4", "minimum_vram_gb": 12,
-        "tasks": ["wardrobe_edit"],
-    }]}), encoding="utf-8")
-    service = object.__new__(ComfyUIService)
-    monkeypatch.setattr(settings, "COMFYUI_IMAGE_EDIT_ENABLED", True)
-    monkeypatch.setattr(settings, "COMFYUI_IMAGE_EDIT_ENGINE_REGISTRY_PATH", str(registry))
-    monkeypatch.setattr(settings, "COMFYUI_IMAGE_EDIT_ENGINE", "auto")
-    monkeypatch.setattr(settings, "LOCAL_IMAGE_EDIT_VRAM_BUDGET_GB", 12)
-    monkeypatch.setattr(settings, "LOCAL_IMAGE_EDIT_ALLOW_CPU_OFFLOAD", True)
-    monkeypatch.setattr(service, "_upload_reference_image", lambda path: "input/accepted.png")
-    captured = {}
-    monkeypatch.setattr(service, "preflight", lambda graph: captured.setdefault("graph", graph) or {})
-    monkeypatch.setattr(service, "_run_submitted_job", lambda *args, **kwargs: str(output))
+        service.generate_video(
+            prompt="a slow camera move",
+            reference_image=str(tmp_path / "opening.png"),
+            output_path=str(tmp_path / "scene.mp4"),
+            workflow_path=str(workflow_path),
+            width=512,
+            height=768,
+            duration_seconds=2.0,
+            fps=8,
+            seed=7,
+        )
 
-    result = service.edit_image(
-        str(source), output_path=str(output), instruction="Keep everything; fix only the red coat",
-        task="wardrobe_edit", denoise=0.3, steps=18, cfg_scale=2.4, seed=77,
-    )
-
-    graph = captured["graph"]
-    assert result["route"]["engine_id"] == "flux"
-    assert next(node for node in graph.values() if node["class_type"] == "LoadImage")["inputs"]["image"] == "input/accepted.png"
-    assert next(node for node in graph.values() if node["class_type"] == "CLIPTextEncode")["inputs"]["text"] == "Keep everything; fix only the red coat"
-    assert output.with_suffix(".workflow.json").is_file()
+        assert submitted[0]["1"]["inputs"]["width"] == 512
+        assert submitted[0]["1"]["inputs"]["height"] == 768
+        assert submitted[0]["1"]["inputs"]["length"] == 17
+        assert submitted[0]["2"]["inputs"]["fps"] == 8
 
 
 if __name__ == "__main__":

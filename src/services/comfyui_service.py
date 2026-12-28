@@ -10,6 +10,7 @@ import json
 import math
 import mimetypes
 import re
+import secrets
 import time
 import tempfile
 import uuid
@@ -40,6 +41,7 @@ from src.services.video_workflow_binding import (
     load_video_workflow_bindings,
     validate_video_workflow_bindings,
 )
+from src.services.local_video_model_profile import inspect_local_video_workflow
 
 
 COMFYUI_MODEL_ASSET_INPUTS = frozenset({
@@ -63,6 +65,19 @@ class ComfyUIWaitTimeout(ComfyUIError):
         super().__init__(message)
         self.prompt_id = prompt_id
         self.client_id = client_id
+
+
+class ComfyUIRecoverableWaitTimeout(ComfyUIError):
+    """Observation exceeded the local wait budget and may be resumed safely.
+
+    This is deliberately not a ``ComfyUIWaitTimeout``: Celery may retry this
+    case, and the persisted ``.job.json`` prompt id prevents a duplicate GPU
+    submission when the service comes back.
+    """
+
+    def __init__(self, message: str, *, prompt_id: str | None = None):
+        super().__init__(message)
+        self.prompt_id = prompt_id
 
 
 class ComfyUIService:
@@ -193,6 +208,31 @@ class ComfyUIService:
         except Exception as e:
             logger.error(f"ComfyUI 服务不可用: {e}")
             return False
+
+    def _resolve_video_workflow_path(self, path: Optional[str] = None) -> str:
+        """Resolve explicit or legacy model-specific local video workflow paths."""
+        if path:
+            return str(path)
+        model = str(getattr(settings, "LOCAL_VIDEO_MODEL", "auto") or "auto").strip().lower()
+        if model in {"ltx", "wan", "svd"}:
+            setting_name = {
+                "ltx": "COMFYUI_LTX_VIDEO_WORKFLOW_PATH",
+                "wan": "COMFYUI_WAN_VIDEO_WORKFLOW_PATH",
+                "svd": "COMFYUI_VIDEO_WORKFLOW_PATH",
+            }[model]
+            candidate = str(getattr(settings, setting_name, "") or "").strip()
+            if candidate:
+                return candidate
+        return str(settings.COMFYUI_VIDEO_WORKFLOW_PATH or "").strip()
+
+    def _workflow_models_available(self, workflow: Dict[str, Any]) -> bool:
+        """Check that the local ComfyUI endpoint exposes workflow assets."""
+        try:
+            self.preflight(workflow)
+            return True
+        except Exception as exc:
+            logger.warning("本地视频工作流模型预检失败: %s", exc)
+            return False
     
     def generate_image(
         self,
@@ -206,6 +246,7 @@ class ComfyUIService:
         output_path: Optional[str] = None,
         reference_image: Optional[str] = None,  # 新增参数
         use_ipadapter: bool = True,  # 新增参数
+        ipadapter_weight: Optional[float] = None,
         # 优化器相关参数
         scene_type: Optional[str] = None,  # 场景类型（portrait, landscape, action等）
         quality_mode: Optional[str] = None,  # 质量模式（fast, normal, high_quality, ultra）
@@ -402,6 +443,7 @@ class ComfyUIService:
             seed=seed,
             reference_image=reference_image,
             use_ipadapter=use_ipadapter,
+            ipadapter_weight=ipadapter_weight,
             character_references=character_references,
             spatial_plan=spatial_plan,
             spatial_control_references=spatial_control_references,
@@ -436,6 +478,7 @@ class ComfyUIService:
         seed: int,
         reference_image: Optional[str] = None,
         use_ipadapter: bool = True,
+        ipadapter_weight: Optional[float] = None,
         character_references: Optional[List[Dict]] = None,
         spatial_plan: Optional[Dict] = None,
         spatial_control_references: Optional[Dict] = None,
@@ -582,11 +625,16 @@ class ComfyUIService:
                 adapter_id, loader_id = graph.reference_binding(ksampler_id)
                 graph.require_identity_stages(sampling_stages, {adapter_id})
                 workflow[loader_id]["inputs"]["image"] = self._upload_reference_image(reference_image)
-                weight = workflow_config.parameters.default.get("ipadapter_weight")
+                weight = ipadapter_weight
+                if weight is None:
+                    weight = workflow_config.parameters.default.get("ipadapter_weight")
                 if weight is None:
                     weight = getattr(settings, "FACEID_WEIGHT", None)
                 if weight is not None:
                     workflow[adapter_id]["inputs"]["weight"] = weight
+                if ipadapter_weight is None:
+                    from src.services.screen_direction import adjust_screen_reference
+                    adjust_screen_reference(prompt, workflow[adapter_id])
             workflow[save_image_id]["inputs"]["filename_prefix"] = f"short_drama_{uuid.uuid4().hex[:8]}"
         except ImageWorkflowGraphError as exc:
             raise ComfyUIError(str(exc)) from exc
@@ -1039,7 +1087,7 @@ class ComfyUIService:
         local_engine_route: Optional[dict] = None,
     ) -> str:
         """Run a user-supplied ComfyUI image-to-video API workflow."""
-        path = workflow_path or settings.COMFYUI_VIDEO_WORKFLOW_PATH
+        path = self._resolve_video_workflow_path(workflow_path)
         if not path:
             raise ComfyUIError("未配置 COMFYUI_VIDEO_WORKFLOW_PATH，无法使用 ComfyUI 视频工作流")
         if not reference_image:
@@ -1054,6 +1102,17 @@ class ComfyUIService:
         ):
             raise ComfyUIError("Video duration and fps must be finite positive numbers")
         num_frames = math.ceil(duration_seconds * fps)
+        # LTXV's latent length is constrained to 8n+1 frames. Passing an
+        # arbitrary count such as 16 makes ComfyUI silently clamp to 9 frames,
+        # producing a clip much shorter than the dialogue contract. Round to
+        # the nearest valid length before binding the workflow.
+        workflow_hint = str(path or "").lower()
+        if "ltx" in workflow_hint:
+            num_frames = max(9, 8 * round((num_frames - 1) / 8) + 1)
+        elif "wan" in workflow_hint:
+            num_frames = max(5, 4 * math.ceil((num_frames - 1) / 4) + 1)
+        if seed == -1:
+            seed = secrets.randbelow(2**32 - 1) + 1
         normalized_keyframes = self._normalize_video_keyframes(keyframe_images, num_frames)
         workflow_file = Path(path)
         if not workflow_file.is_absolute():
@@ -1114,14 +1173,25 @@ class ComfyUIService:
             raise ComfyUIError(
                 "ComfyUI 视频工作流未接入连续帧占位符，无法安全使用上一镜头尾帧"
             )
+        directive = ""
+        if spatial_plan and (not has_control({"spatial_plan_json"}) or not has_control({"spatial_control_references_json"})):
+            from src.services.generation_provider import _spatial_prompt_directive
+            directive = _spatial_prompt_directive(plan)
         if spatial_plan and not has_control({"spatial_plan_json"}):
-            raise ComfyUIError(
-                "ComfyUI 视频工作流未接入 {spatial_plan_json}，无法安全使用镜头空间契约"
-            )
+            if not directive or directive not in prompt or not has_control({"prompt", "positive_prompt"}):
+                raise ComfyUIError(
+                    "ComfyUI 视频工作流未接入 {spatial_plan_json} 或完整的空间提示词，无法安全使用镜头空间契约"
+                )
         if spatial_plan.get("control_references") and not has_control({"spatial_control_references_json"}):
-            raise ComfyUIError(
-                "ComfyUI 视频工作流未接入 {spatial_control_references_json}，无法安全使用动作控制参考"
+            controls = spatial_plan["control_references"]
+            prompt_only = isinstance(controls, dict) and all(
+                key.endswith("_prompt") and isinstance(value, str)
+                for key, value in controls.items()
             )
+            if not prompt_only or not directive or directive not in prompt:
+                raise ComfyUIError(
+                    "ComfyUI 视频工作流未接入 {spatial_control_references_json}，无法安全使用动作控制参考"
+                )
         spatial_asset_pack = plan.get("spatial_asset_pack") if isinstance(plan.get("spatial_asset_pack"), dict) else {}
         if spatial_asset_pack and not has_control({"spatial_asset_pack_json", "spatial_scene_contract_hash"}):
             raise ComfyUIError(
@@ -1211,9 +1281,21 @@ class ComfyUIService:
             and len({str(Path(path).resolve()) for path in reference_images if path}) > 1
             and not has_control({"reference_images_json"})
         ):
-            raise ComfyUIError(
-                "ComfyUI 视频工作流未接入 {reference_images_json}，无法安全使用多张参考图"
-            )
+            profile = inspect_local_video_workflow(workflow)
+            if str(profile.get("model_family") or "").startswith("wan"):
+                # Wan 1.x's start/end image conditioning is not an arbitrary
+                # character-sheet stack. The accepted opening frame already
+                # contains the frozen identity, so discard extra references
+                # instead of claiming they were consumed by the graph.
+                logger.warning(
+                    "Wan 工作流未接入多参考图控制，将仅使用已审核的首帧: %s",
+                    ", ".join(str(path) for path in reference_images[1:]),
+                )
+                reference_images = [reference_image]
+            else:
+                raise ComfyUIError(
+                    "ComfyUI 视频工作流未接入 {reference_images_json}，无法安全使用多张参考图"
+                )
         uploaded_reference = self._upload_reference_image(reference_image)
         uploaded_references = [uploaded_reference]
         seen_reference_paths = {str(Path(reference_image).resolve())}
@@ -1289,12 +1371,19 @@ class ComfyUIService:
             "image": uploaded_reference,
             "width": width,
             "height": height,
+            # Keep compatibility with older API workflows that used the
+            # video_* names before the shared video contract was introduced.
+            "video_width": width,
+            "video_height": height,
             "duration_seconds": duration_seconds,
             "num_frames": num_frames,
             "video_frames": num_frames,
             "frame_count": num_frames,
             "fps": fps,
+            "video_fps": fps,
             "seed": seed,
+            "steps": int(getattr(settings, "GENERATION_VIDEO_STEPS", getattr(settings, "GENERATION_STEPS", 28))),
+            "cfg": float(getattr(settings, "GENERATION_VIDEO_CFG", getattr(settings, "GENERATION_CFG", 6.0))),
             "output_prefix": Path(output_path).stem,
             "motion_bucket_id": motion_bucket_id,
             "noise_aug_strength": noise_aug_strength,
@@ -1318,6 +1407,26 @@ class ComfyUIService:
             "spatial_scene_contract_hash": str(spatial_asset_pack.get("scene_contract_hash") or ""),
         }
         workflow = self._replace_workflow_placeholders(workflow, replacements)
+        # A first/last-frame Wan graph cannot be used without an approved end
+        # frame. Fall back to its native image-to-video variant when the graph
+        # is a legacy export and the previous tail is the only continuity cue.
+        if not end_image:
+            for node in workflow.values():
+                # Never feed the opening back as a synthetic ending on a single-frame shot.
+                if isinstance(node, dict) and node.get("class_type") == "ShortDramaWanEndLatent":
+                    node["inputs"].pop("ending", None)
+                    continue
+                if not isinstance(node, dict) or node.get("class_type") != "WanFirstLastFrameToVideo":
+                    continue
+                node["class_type"] = "WanImageToVideo"
+                inputs = node.get("inputs") or {}
+                start_vision = inputs.get("clip_vision_start_image")
+                inputs.pop("end_image", None)
+                inputs.pop("clip_vision_end_image", None)
+                inputs.pop("clip_vision_start_image", None)
+                if (continuity_reference_image and isinstance(start_vision, list)
+                        and len(start_vision) == 2):
+                    inputs["clip_vision_output"] = start_vision
         if binding_manifest.get("status") == "configured":
             try:
                 workflow = apply_video_workflow_bindings(workflow, binding_manifest, replacements)
@@ -1398,6 +1507,33 @@ class ComfyUIService:
             })
         return sorted(normalized, key=lambda item: item["frame_index"])
 
+    def _prompt_is_live(self, prompt_id: str) -> bool | None:
+        """Check whether a persisted ComfyUI prompt can be safely resumed.
+
+        ``None`` means the server could not be queried. That is different from
+        ``False``: an unavailable server must not cause a second submission for
+        a job whose first submission outcome is still unknown.
+        """
+        try:
+            response = self.client.get(f"{self.base_url}/history/{prompt_id}", timeout=15)
+            response.raise_for_status()
+            history = response.json()
+            if isinstance(history, dict) and prompt_id in history:
+                return True
+            queue = self.client.get(f"{self.base_url}/queue", timeout=15)
+            queue.raise_for_status()
+            payload = queue.json()
+            if isinstance(payload, dict):
+                for key in ("queue_pending", "queue_running"):
+                    for item in payload.get(key) or []:
+                        if isinstance(item, (list, tuple)) and prompt_id in item:
+                            return True
+            # History can be cleared or lost after a restart; an empty queue
+            # alone cannot establish that resubmission is safe.
+            return None
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
+
     def _run_submitted_job(self, workflow, output_path, kind, output_node, download):
         from src.services.generation_review import fingerprint, write_report
 
@@ -1425,6 +1561,20 @@ class ComfyUIService:
             "output_path": str(output_path) if output_path else None,
             "output_node": output_node, "workflow_sha256": workflow_sha256,
         }
+        if existing_job:
+            live = self._prompt_is_live(str(existing_job["prompt_id"]))
+            if live is None:
+                raise ComfyUIWaitTimeout(
+                    "ComfyUI is unavailable while checking a persisted prompt; "
+                    "the job was not resubmitted",
+                    prompt_id=str(existing_job["prompt_id"]),
+                )
+            if not live:
+                raise ComfyUIWaitTimeout(
+                    "Cannot establish the persisted prompt's outcome; the job was not resubmitted",
+                    prompt_id=str(existing_job["prompt_id"]),
+                )
+
         if existing_job:
             job.update(existing_job)
             job.update(status="resuming", output_node=output_node)
@@ -1454,11 +1604,11 @@ class ComfyUIService:
                     if attempt + 1 == self.max_retries:
                         raise
                     time.sleep(2 ** attempt)
-        except ComfyUIWaitTimeout as exc:
+        except (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout) as exc:
             job.update(status="observation_required", error=str(exc))
             if exc.prompt_id:
                 job["prompt_id"] = exc.prompt_id
-            if exc.client_id:
+            if getattr(exc, "client_id", None):
                 job["client_id"] = exc.client_id
             record()
             raise
@@ -1576,11 +1726,13 @@ class ComfyUIService:
             ComfyUIError: 如果执行失败或超时
         """
         start_time = time.monotonic()
+        unavailable_since: float | None = None
+        unavailable_failures = 0
         
         while True:
             # 检查超时
             if time.monotonic() - start_time > self.timeout:
-                raise ComfyUIWaitTimeout(
+                raise ComfyUIRecoverableWaitTimeout(
                     f"ComfyUI job {prompt_id} observation timed out; inspect /history/{prompt_id} before retrying",
                     prompt_id=prompt_id,
                 )
@@ -1599,6 +1751,11 @@ class ComfyUIService:
                     continue
                 
                 history = response.json()
+                # A successful response means the service is alive again. The
+                # grace window only applies to a continuous outage after the
+                # prompt was accepted.
+                unavailable_since = None
+                unavailable_failures = 0
                 
                 # 检查是否完成
                 if prompt_id in history:
@@ -1608,6 +1765,16 @@ class ComfyUIService:
                     status = result.get("status", {})
                     
                     if status.get("status_str") == "error":
+                        for entry in status.get("messages") or []:
+                            if (not isinstance(entry, (list, tuple)) or len(entry) != 2
+                                    or entry[0] != "execution_error" or not isinstance(entry[1], dict)):
+                                continue
+                            detail = str(entry[1].get("exception_message", "")).lower()
+                            if "winerror 1455" in detail or "os error 1455" in detail or "页面文件太小" in detail:
+                                raise ComfyUIError(
+                                    "Windows 可提交内存不足（1455）。请释放闲置模型后重试，"
+                                    "并检查视频工作流是否使用预转换的 FP8 权重。"
+                                )
                         raise ComfyUIError(f"工作流执行失败: {status.get('messages', [])}")
                     if status.get("completed"):
                         logger.debug(f"工作流执行完成: prompt_id={prompt_id}")
@@ -1619,6 +1786,27 @@ class ComfyUIService:
                 
             except ComfyUIError:
                 raise
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                now = time.monotonic()
+                unavailable_since = unavailable_since or now
+                unavailable_failures += 1
+                grace = max(1.0, float(getattr(settings, "COMFYUI_UNAVAILABLE_GRACE_SECONDS", 30)))
+                max_failures = max(1, int(getattr(settings, "COMFYUI_UNAVAILABLE_MAX_FAILURES", 5)))
+                logger.warning(
+                    "ComfyUI unavailable while observing prompt {} ({}/{}): {}",
+                    prompt_id, unavailable_failures, max_failures, exc,
+                )
+                if (
+                    unavailable_failures >= max_failures
+                    and now - unavailable_since >= grace
+                ):
+                    raise ComfyUIWaitTimeout(
+                        f"ComfyUI became unavailable while observing job {prompt_id}; "
+                        "the worker may have crashed or run out of VRAM. Inspect ComfyUI logs "
+                        "before retrying; the prompt was not resubmitted.",
+                        prompt_id=prompt_id,
+                    ) from exc
+                time.sleep(min(poll_interval, max(0.05, grace - (now - unavailable_since))))
             except Exception as e:
                 logger.warning(f"查询工作流状态异常: {e}")
                 time.sleep(poll_interval)
@@ -1837,7 +2025,7 @@ class ComfyUIService:
                 image_path = self.generate_image(prompt=prompt, **kwargs)
                 image_paths.append(image_path)
                 
-            except ComfyUIWaitTimeout:
+            except (ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout):
                 raise
             except Exception as e:
                 logger.error(f"生成第 {i + 1} 张图像失败: {e}")

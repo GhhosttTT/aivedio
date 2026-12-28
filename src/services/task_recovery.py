@@ -6,6 +6,7 @@ import json
 import hashlib
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
@@ -55,6 +56,19 @@ _PRODUCTION_OPTION_ALIASES = {
     "sequence_output_path": "SEQUENCE_OUTPUT_PATH",
 }
 
+_OPTIONS_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_OPTIONS_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(path: Path) -> threading.RLock:
+    key = str(path.resolve()).lower()
+    with _OPTIONS_THREAD_LOCKS_GUARD:
+        lock = _OPTIONS_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _OPTIONS_THREAD_LOCKS[key] = lock
+        return lock
+
 
 def _production_options_path(project_id: int) -> Path:
     return storage_manager.get_project_path(project_id) / "production_options.json"
@@ -71,14 +85,15 @@ def _task_options_path(project_id: int, task_id: int | str) -> Path:
 def _options_lock(path: Path):
     lock_path = path.with_name(f".{path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as stream:
-        if fcntl is not None:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+    with _thread_lock_for(path):
+        with lock_path.open("a+", encoding="utf-8") as stream:
             if fcntl is not None:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def save_production_video_options(project_id: int, task_id: int | str, options: dict) -> None:

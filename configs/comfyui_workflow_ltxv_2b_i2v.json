@@ -1,0 +1,128 @@
+{
+  "44": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "ltxv-2b-0.9.8-distilled.safetensors"
+    }
+  },
+  "38": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+      "type": "ltxv"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "{reference_image}"
+    }
+  },
+  "82": {
+    "class_type": "LTXVPreprocess",
+    "inputs": {
+      "image": ["4", 0],
+      "img_compression": 0
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "{prompt}",
+      "clip": ["38", 0]
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "{negative_prompt}",
+      "clip": ["38", 0]
+    }
+  },
+  "95": {
+    "class_type": "LTXVImgToVideo",
+    "inputs": {
+      "positive": ["6", 0],
+      "negative": ["7", 0],
+      "vae": ["44", 2],
+      "image": ["82", 0],
+      "width": "{width}",
+      "height": "{height}",
+      "length": "{video_frames}",
+      "batch_size": 1,
+      "strength": 0.8
+    }
+  },
+  "69": {
+    "class_type": "LTXVConditioning",
+    "inputs": {
+      "positive": ["95", 0],
+      "negative": ["95", 1],
+      "frame_rate": "{fps}"
+    }
+  },
+  "99": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "model": ["44", 0],
+      "positive": ["69", 0],
+      "negative": ["69", 1],
+      "cfg": "{cfg}"
+    }
+  },
+  "97": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler_ancestral"
+    }
+  },
+  "98": {
+    "class_type": "LTXVScheduler",
+    "inputs": {
+      "steps": "{steps}",
+      "max_shift": 2.05,
+      "base_shift": 0.95,
+      "stretch": true,
+      "terminal": 0.1
+    }
+  },
+  "102": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": "{seed}"
+    }
+  },
+  "101": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": ["102", 0],
+      "guider": ["99", 0],
+      "sampler": ["97", 0],
+      "sigmas": ["98", 0],
+      "latent_image": ["95", 2]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["101", 1],
+      "vae": ["44", 2]
+    }
+  },
+  "12": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": ["8", 0],
+      "fps": "{fps}"
+    }
+  },
+  "13": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": ["12", 0],
+      "filename_prefix": "{output_prefix}",
+      "format": "mp4",
+      "codec": "h264"
+    }
+  }
+}

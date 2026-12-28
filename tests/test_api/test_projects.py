@@ -7,6 +7,7 @@
 import pytest
 import json
 from pathlib import Path
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from unittest.mock import Mock, patch
 from datetime import datetime
@@ -801,8 +802,25 @@ def test_normalized_production_options_accepts_and_normalizes_controls():
         "return_last_frame": False,
         "camera_fixed": True,
         "watermark": True,
+        "video_render_mode": None,
         "sequence_level_multi_shot": None,
     }
+
+
+def test_normalized_production_options_rejects_unsupported_preview_mode():
+    with pytest.raises(HTTPException) as error:
+        _normalized_production_options(ProductionOptions(video_render_mode="preview"))
+    assert error.value.status_code == 422
+
+
+@pytest.mark.parametrize("overrides", [{"provider": "local_omni"}, {"video_render_mode": "preview"}])
+def test_repair_scene_rejects_unsupported_overrides(overrides):
+    from src.api.routes.projects import repair_scene_generation
+    from src.api.schemas import RepairSceneRequest
+
+    with pytest.raises(HTTPException) as error:
+        repair_scene_generation(1, RepairSceneRequest(scene_number=1, action="regenerate_video", **overrides), Mock())
+    assert error.value.status_code == 422
 
 
 def test_normalized_production_options_rejects_4k_for_native_seedance_25(monkeypatch):

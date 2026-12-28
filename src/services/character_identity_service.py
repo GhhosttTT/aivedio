@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -232,12 +233,64 @@ class CharacterIdentityService:
         for index, field in enumerate(FACIAL_FIELDS):
             spec[field] = self._pick(field, base, index * 3, used)
         spec["wardrobe"] = self._pick("wardrobe", base, 31, used)
+        self._apply_role_constraints(spec, role)
         spec["identity_anchor"] = self.identity_anchor(spec)
         spec["negative_identity"] = (
             "do not merge this character with another role, no face swapping, no random hair color, "
             "no changed eye shape, no changed nose bridge, no changed distinctive mark"
         )
         return spec
+
+    @staticmethod
+    def _apply_role_constraints(spec: dict[str, Any], role: str) -> None:
+        """Honor explicit casting anchors before adding deterministic variety.
+
+        The choice bank is useful for generic characters, but it must never
+        override facts already present in the script such as gender, age,
+        hairstyle, or wardrobe. Those facts are continuity constraints, not
+        creative suggestions.
+        """
+        source = str(role or "")
+        age_match = re.search(r"(\d{2})\s*岁", source)
+        if age_match:
+            spec["age_range"] = int(age_match.group(1))
+
+        if re.search(r"男|先生|男性", source):
+            spec["gender_presentation"] = "male"
+        elif re.search(r"女|女士|女性", source):
+            spec["gender_presentation"] = "female"
+
+        hair = []
+        if re.search(r"短黑发|黑色短发|短发", source):
+            hair.append("short black hair")
+        elif re.search(r"长黑发|黑色长发|长发", source):
+            hair.append("long black hair")
+        elif re.search(r"齐肩", source):
+            hair.append("shoulder-length black hair")
+        if re.search(r"卷发|波浪", source):
+            hair.append("wavy hair")
+        if hair:
+            spec["hair"] = ", ".join(hair)
+
+        wardrobe_match = re.search(
+            r"((?:深灰|灰色|蓝色|深蓝|黑色|白色|浅蓝|藏蓝|灰)"
+            r"(?:西装|衬衫|外套|夹克|风衣|毛衣|裙子|长裤))",
+            source,
+        )
+        if wardrobe_match:
+            wardrobe_map = {
+                "深灰西装": "dark gray business suit",
+                "灰色西装": "gray business suit",
+                "蓝色衬衫": "blue button-up shirt",
+                "深蓝西装": "navy business suit",
+                "黑色外套": "black jacket",
+                "白色衬衫": "white button-up shirt",
+                "浅蓝衬衫": "light blue button-up shirt",
+                "藏蓝外套": "navy jacket",
+            }
+            spec["wardrobe"] = wardrobe_map.get(
+                wardrobe_match.group(1), wardrobe_match.group(1)
+            )
 
     @staticmethod
     def identity_anchor(spec: dict[str, Any]) -> str:

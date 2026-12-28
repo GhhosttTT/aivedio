@@ -11,6 +11,37 @@ from src.services.generation_review import file_hash, ReviewError
 from src.tasks import composition_tasks, video_tasks as tasks
 
 
+@pytest.mark.parametrize("source", ["endpoints", "adjacent"])
+def test_story_mismatch_survives_acceptance_summary(source):
+    evidence = "文件夹到末帧仍然敞开"
+    report = {"status": "needs_review",
+              "scene": {"scene_number": 24, "story_contract": {"single_action": "合上文件夹"}}}
+    if source == "endpoints":
+        report["action_transition"] = {"status": "needs_review", "story_match": {"evidence": evidence}}
+    else:
+        report["batches"] = [{"story_mismatch": evidence}]
+    message = tasks._story_mismatch_message(report)
+    assert "第 24 镜" in message and "合上文件夹" in message and evidence in message
+    summary = {"story_mismatch": message, "status": "needs_review", "average": 5}
+    assert tasks._final_video_acceptance_error(summary, True, True, True, True, True, 5, 5) == message
+    assert tasks._story_mismatch_message({**report, "status": "passed"}) is None
+
+
+def test_rejected_action_is_explained_without_overwriting_previous_video(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    monkeypatch.setattr(tasks, "_attach_video_technical_metrics", lambda *args: None)
+    previous, take, report_path = tmp_path / "previous.mp4", tmp_path / "take.mp4", tmp_path / "gate.json"
+    previous.write_bytes(b"approved")
+    take.write_bytes(b"bad blocking")
+    reason = "第 21 镜与画面不符，需复核。演员在签字，笔没有推到桌对面。"
+    candidate = {"path": str(take), "index": 1, "status": "needs_review", "average": 4.8,
+                 "scene": {"scene_number": 21}, "story_mismatch": reason}
+    with pytest.raises(ReviewError, match="笔没有推到桌对面"):
+        tasks._select_best_video_candidate([candidate], str(previous), report_path)
+    assert json.loads(report_path.read_text("utf8"))["error"] == reason
+    assert previous.read_bytes() == b"approved"
+
+
 @pytest.fixture
 def shot(tmp_path, monkeypatch):
     original = tmp_path / "scene.mp4"
@@ -24,6 +55,7 @@ def shot(tmp_path, monkeypatch):
     Path(scene.image_path).write_bytes(b"keyframe")
     db = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = scene
+    monkeypatch.setattr(tasks, "_current_scene_story_contract", lambda *a: {})
     monkeypatch.setattr(tasks, "get_db", lambda: iter([db]))
     monkeypatch.setattr(tasks.generate_video_task, "update_state", MagicMock())
     monkeypatch.setattr("src.services.comfyui_service.get_comfyui_service", MagicMock())
@@ -39,7 +71,7 @@ def shot(tmp_path, monkeypatch):
     plan = MagicMock(num_frames=49, fps=24, motion_bucket_id=80, noise_aug_strength=0.05,
                      target_duration_seconds=2)
     plan.as_dict.return_value = {}
-    monkeypatch.setattr(tasks.VideoDirectorService, "plan_scene", lambda *a: plan)
+    monkeypatch.setattr(tasks.VideoDirectorService, "plan_scene", lambda *a, **kwargs: plan)
     monkeypatch.setattr(tasks, "_extract_video_last_frame", lambda *a: None)
 
     def select(*args, selection_path, **kwargs):
