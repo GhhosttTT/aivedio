@@ -1148,7 +1148,8 @@ class _ComfyVideoGenerator:
             # into an invalid multi-image task (or silently changes its mode).
             provider_reference_images = []
         provider_name = getattr(getattr(self.provider, "name", None), "value", "")
-        local_video_canvas = provider_name == "local_comfyui"
+        # Track coordinates and Union references were validated on the project canvas.
+        local_video_canvas = provider_name == "local_comfyui" and not independent
         if (local_video_canvas and self.local_preview and self.shot_plan and not independent
                 and not multi_shot and not active_end_image and not active_keyframes
                 and str(self.scene.dialogue or "").strip() in ("", "无")
