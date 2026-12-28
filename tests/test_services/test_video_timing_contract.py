@@ -167,6 +167,18 @@ def test_local_frame_padding_is_trimmed_to_requested_duration(tmp_path, monkeypa
     assert director._probe_duration(output) == pytest.approx(3.6, abs=0.04)
 
 
+def test_wan_detail_sampling_is_opt_in_and_route_specific(monkeypatch):
+    from src.config import settings
+
+    wan = "configs/comfyui_workflow_wan22_ti2v_5b.json"
+    monkeypatch.setattr(settings, "COMFYUI_VIDEO_WORKFLOW_PATH", wan)
+    monkeypatch.setattr(settings, "WAN_DETAIL_ENABLED", False)
+    original = settings.video_sampling(None)
+    monkeypatch.setattr(settings, "WAN_DETAIL_ENABLED", True)
+    assert settings.video_sampling(None) == (448, 800, 16)
+    assert settings.video_sampling("ltx.json") == original
+
+
 def test_local_preview_uses_short_contract_without_changing_production_duration(monkeypatch):
     monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 2.125)
     plan = SimpleNamespace(target_duration_seconds=6.0)

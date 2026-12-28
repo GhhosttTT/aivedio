@@ -204,7 +204,7 @@ export const projectApi = {
     mediaUrl: async (id: number, path: string, download = false) => { const data = await mediaLink(id, path); const url = new URL(data.url, apiOrigin); if (download) url.searchParams.set('download', 'true'); return url.href; },
     startScenePreview: async (id: number, scene: number): Promise<{preview_token: string; status: string}> =>
         apiClient.post(`/projects/${id}/scenes/${scene}/local-preview`),
-    scenePreview: async (id: number, scene: number, token: string): Promise<{status: string; video_path?: string; error?: string}> =>
+    scenePreview: async (id: number, scene: number, token: string): Promise<{status: string; video_path?: string; error?: string; take_rejected?: boolean}> =>
         apiClient.get(`/projects/${id}/scenes/${scene}/local-preview`, {params: {preview_token: token}}),
     /**
      * 获取项目列表

@@ -103,6 +103,16 @@ class Settings(BaseSettings):
     # post-processing, which keeps Wan/LTX usable on a 12GB card.
     GENERATION_VIDEO_WIDTH: int = 320
     GENERATION_VIDEO_HEIGHT: int = 576
+    WAN_DETAIL_ENABLED: bool = False
+
+    def video_sampling(self, workflow: str | None) -> tuple[int, int, int]:
+        from pathlib import Path
+
+        path = workflow or self.COMFYUI_VIDEO_WORKFLOW_PATH
+        if self.WAN_DETAIL_ENABLED and Path(path).name == "comfyui_workflow_wan22_ti2v_5b.json":
+            return 448, 800, 16
+        return self.GENERATION_VIDEO_WIDTH, self.GENERATION_VIDEO_HEIGHT, self.GENERATION_VIDEO_STEPS
+
     GENERATION_STEP_VARIATION: int = 0  # 新增：Steps变化量，0表示固定
     GENERATION_CFG_VARIATION: float = 0.0  # 新增：CFG变化量，0表示固定
     GENERATION_IMAGE_CANDIDATES: int = 5

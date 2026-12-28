@@ -109,13 +109,20 @@ def preview_opening(scene) -> Path:
 
 
 def scene_signature(scene) -> str:
+    from src.config import settings
     from src.services.generation_review import fingerprint, file_hash
     opening = preview_opening(scene)
+    workflow = Path(settings.COMFYUI_VIDEO_WORKFLOW_PATH)
     return fingerprint({
         "image_path": str(opening), "image_sha256": file_hash(opening),
         "description": scene.visual_description, "dialogue": scene.dialogue,
         "character_name": scene.character_name, "image_prompt": scene.image_prompt,
         "script": scene.project.script if scene.project else None,
+        "shot_spec": getattr(scene, "shot_spec", None),
+        "sampling": settings.video_sampling(None),
+        "cfg": settings.GENERATION_VIDEO_CFG,
+        "workflow": str(workflow),
+        "workflow_sha256": file_hash(workflow) if workflow.is_file() else None,
     })
 
 
@@ -197,6 +204,10 @@ def horizontal_tearing(frames) -> bool:
     return bool(np.any(bad[:-2] & bad[1:-1] & bad[2:]))
 
 
+class TrialVideoRejected(ValueError):
+    """An isolated bad take can be skipped without retrying the GPU job."""
+
+
 def validate_trial_video(path: Path):
     import subprocess
     import numpy as np
@@ -206,7 +217,7 @@ def validate_trial_video(path: Path):
         "-vf", "fps=5,scale=160:288", "-pix_fmt", "gray", "-f", "rawvideo", "-"
     ], capture_output=True, timeout=40, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode or not result.stdout or len(result.stdout) % (160 * 288):
-        raise ValueError("试拍视频无法完整解码，请重新试拍")
+        raise TrialVideoRejected("试拍视频无法完整解码，请重新试拍")
     frames = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 288, 160)
     if horizontal_tearing(frames):
-        raise ValueError("画面疑似横向撕裂，已排除出自动剪辑，请重新试拍")
+        raise TrialVideoRejected("画面疑似横向撕裂，已排除出自动剪辑，请重新试拍")

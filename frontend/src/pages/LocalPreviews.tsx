@@ -97,7 +97,7 @@ export function LocalPreviews() {
                 {data.device.remaining ? `本机队列 · ${data.device.remaining} 个任务未完成` : '本机队列空闲'}
             </span>}
             {!editing && data && <button className="wb-button" disabled={!coverage} onClick={()=>setEditing('script')}>
-                按剧本剪辑（{coverage}/{data.scene_count}）</button>}
+                {coverage < data.scene_count ? '剪辑片段' : '按剧本剪辑'}（{coverage}/{data.scene_count}）</button>}
             {!editing && data?.takes?.some(t=>!t.take.startsWith('scene/')) &&
                 <button className="wb-button" onClick={()=>setEditing('takes')}>素材剪辑</button>}
             {!editing && clip?.edit && <button className="wb-button cut-save" onClick={()=>setEditing('edit')}>重新剪辑</button>}

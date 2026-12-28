@@ -1382,7 +1382,7 @@ class ComfyUIService:
             "fps": fps,
             "video_fps": fps,
             "seed": seed,
-            "steps": int(getattr(settings, "GENERATION_VIDEO_STEPS", getattr(settings, "GENERATION_STEPS", 28))),
+            "steps": settings.video_sampling(str(workflow_file))[2],
             "cfg": float(getattr(settings, "GENERATION_VIDEO_CFG", getattr(settings, "GENERATION_CFG", 6.0))),
             "output_prefix": Path(output_path).stem,
             "motion_bucket_id": motion_bucket_id,

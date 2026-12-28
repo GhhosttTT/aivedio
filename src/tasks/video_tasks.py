@@ -1176,14 +1176,12 @@ class _ComfyVideoGenerator:
                 prompt = _append_prompt_directive(motion[0], _spatial_prompt_directive(shot_plan_payload))
                 prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
                 negative_prompt = _append_terms(motion[1], pipeline.negative_directive)
-        video_width = (
-            int(getattr(settings, "GENERATION_VIDEO_WIDTH", settings.GENERATION_WIDTH))
-            if local_video_canvas else int(settings.GENERATION_WIDTH)
-        )
-        video_height = (
-            int(getattr(settings, "GENERATION_VIDEO_HEIGHT", settings.GENERATION_HEIGHT))
-            if local_video_canvas else int(settings.GENERATION_HEIGHT)
-        )
+        workflow = (active_route.get("workflow_path") if active_route else self._provider_setting("WORKFLOW_PATH", "")) or None
+        video_width, video_height = settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT
+        sampling = pipeline.as_dict()
+        if local_video_canvas:
+            video_width, video_height, steps = settings.video_sampling(workflow)
+            sampling = {**sampling, "video_steps": steps, "video_cfg": settings.GENERATION_VIDEO_CFG}
         request = VideoGenerationRequest(
             prompt=prompt,
             negative_prompt=negative_prompt,
@@ -1203,7 +1201,7 @@ class _ComfyVideoGenerator:
             output_format=self._provider_setting("OUTPUT_FORMAT", "") or None,
             resolution=self._provider_setting("RESOLUTION", "") or None,
             model=self._provider_setting("MODEL", "") or None,
-            workflow_path=(active_route.get("workflow_path") if active_route else self._provider_setting("WORKFLOW_PATH", "")) or None,
+            workflow_path=workflow,
             bindings_path=(active_route.get("bindings_path") if active_route else self._provider_setting("BINDINGS_PATH", "")) or None,
             local_engine_route=active_route,
             request_mode=request_mode,
@@ -1222,7 +1220,7 @@ class _ComfyVideoGenerator:
             noise_aug_strength=noise_aug_strength,
             quality_mode=settings.GENERATION_QUALITY_PROFILE,
             repair_action=getattr(self, "repair_action", None),
-            quality_pipeline=pipeline.as_dict(),
+            quality_pipeline=sampling,
             local_task_id=self.provider_options.get("LOCAL_TASK_ID"),
             resume_from_task_id=self.provider_options.get("RESUME_FROM_TASK_ID"),
             progress_callback=self.provider_options.get("PROGRESS_CALLBACK"),

@@ -121,6 +121,13 @@ def test_trial_frame_is_scoped_and_separate_from_production(tmp_path, monkeypatc
     path.write_bytes(b"first")
     sig = scene_signature(scene)
     assert scene.image_path is None and preview_opening(scene) == path
+    from src.config import settings
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_CFG", settings.GENERATION_VIDEO_CFG + 1)
+    assert scene_signature(scene) != sig
+    sig = scene_signature(scene)
+    scene.shot_spec = {"continuity": "right hand"}
+    assert scene_signature(scene) != sig
+    sig = scene_signature(scene)
     path.write_bytes(b"second")
     assert scene_signature(scene) != sig
     scene.visual_description = "侧身"
@@ -130,6 +137,18 @@ def test_trial_frame_is_scoped_and_separate_from_production(tmp_path, monkeypatc
     (tmp_path / "other.png").touch()
     with pytest.raises(ValueError):
         preview_opening(scene)
+
+
+def test_bad_take_is_distinct_from_worker_outage(monkeypatch, tmp_path):
+    import subprocess
+    from src.services.local_previews import TrialVideoRejected, validate_trial_video
+
+    monkeypatch.setattr(subprocess, "run", MagicMock(return_value=SimpleNamespace(returncode=1)))
+    with pytest.raises(TrialVideoRejected):
+        validate_trial_video(tmp_path / "broken.mp4")
+    monkeypatch.setattr(subprocess, "run", MagicMock(side_effect=FileNotFoundError))
+    with pytest.raises(FileNotFoundError):
+        validate_trial_video(tmp_path / "broken.mp4")
 
 
 def test_tearing_detection_requires_persistent_change_from_opening():

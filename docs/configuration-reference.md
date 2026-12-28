@@ -7,7 +7,7 @@
 
 另有少量由脚本或适配器直接读取、不属于 `Settings` 的变量（如 `DEFAULT_ADMIN_*`、`ENCRYPTION_KEY`），见 `.env.example`。
 
-共 336 项，按变量前缀分组。
+共 337 项，按变量前缀分组。
 
 ## 目录
 
@@ -74,6 +74,7 @@
 - [TRUST](#trust)（1 项）
 - [TTS](#tts)（2 项）
 - [VSR](#vsr)（1 项）
+- [WAN](#wan)（1 项）
 
 ## API
 
@@ -725,3 +726,9 @@
 | 变量 | 类型 | 默认值 |
 | --- | --- | --- |
 | `VSR_COMMAND` | `str` | `""` |
+
+## WAN
+
+| 变量 | 类型 | 默认值 |
+| --- | --- | --- |
+| `WAN_DETAIL_ENABLED` | `bool` | `False` |

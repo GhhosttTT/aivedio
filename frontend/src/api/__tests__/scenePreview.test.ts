@@ -30,6 +30,16 @@ describe('preview status recovery', () => {
         expect(update).toHaveBeenCalledWith({status: 'failed', error: 'expired'});
     });
 
+    it('preserves a rejected take without resubmitting it', async () => {
+        const failure = {status: 'failed', error: 'bad take', take_rejected: true};
+        api.scenePreview.mockResolvedValueOnce(failure);
+        const update = vi.fn();
+        await watchPreview(6, 1, 'job', new AbortController().signal, update);
+        expect(update).toHaveBeenCalledWith(failure);
+        expect(api.scenePreview).toHaveBeenCalledTimes(1);
+        expect(api.startScenePreview).not.toHaveBeenCalled();
+    });
+
     it('ignores a late result when navigating away', async () => {
         const controller = new AbortController();
         const update = vi.fn();

@@ -70,7 +70,8 @@ def edit_preview(project_id: int, cut: Cut, user=Depends(get_current_user), db: 
     if not RENDER.acquire(blocking=False):
         raise HTTPException(409, "正在合成另一部试拍，请稍后再试")
     try:
-        return {"path": render(root / "previews", available, cut)}
+        return {"path": render(root / "previews", available, cut,
+                               expected_scenes=[item["number"] for item in inventory])}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except (OSError, subprocess.SubprocessError) as exc:

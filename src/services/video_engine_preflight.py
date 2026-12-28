@@ -1292,8 +1292,8 @@ def preflight_production_video_engine(
             "status": "not_applicable",
             "reason": "The selected video provider is not the local ComfyUI path.",
         }
-    report["local_model"] = {**local_model_report, "width": settings.GENERATION_VIDEO_WIDTH,
-                             "height": settings.GENERATION_VIDEO_HEIGHT}
+    width, height, steps = settings.video_sampling(workflow_path)
+    report["local_model"] = {**local_model_report, "width": width, "height": height, "steps": steps}
     motion_library_report = preflight_motion_reference_library()
     report["motion_reference_library"] = motion_library_report
     end_frame_report = preflight_end_frame_workflow(provider_report.get("provider"))

@@ -28,7 +28,12 @@ def test_silent_cut_round_trip(tmp_path):
                     "-c:v","libx264",str(takes/"take.mp4")],check=True)
     request = Cut(title="重剪", shots=[Beat(take="take.mp4",start=.2,seconds=.6),
                                       Beat(take="take.mp4",voice="silent",line="不要签。")])
-    result = render(tmp_path, sources(tmp_path,[]),request)
+    available = sources(tmp_path, [])
+    available[0]["number"] = 2
+    result = render(tmp_path, available, request, expected_scenes=[1, 2, 3])
+    note = json.loads((tmp_path/"reels.json").read_text("utf8"))[0]["note"]
+    assert "覆盖 1/3 镜" in note and "缺镜 1、3" in note
+    assert "最小素材 320×576" in note and "导出 720×1280" in note
     clips = [{"path":result}]
     attach_edits(clips)
     assert clips[0]["edit"] == request.model_dump()

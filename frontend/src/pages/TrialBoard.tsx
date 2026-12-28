@@ -74,9 +74,10 @@ export function TrialBoard({id, inventory, online, refresh}: {
         stopShots.current = false;
         setFilming(true);
         setBusy(true);
-        let path: string | undefined;
+        const failed: number[] = [];
         try {
             while (numbers.length && !current.signal.aborted) {
+                let path: string | undefined;
                 const number = numbers[0];
                 setMessage('第 '+number+' 镜正在排队');
                 const token = savedToken || (await projectApi.startScenePreview(id, number)).preview_token;
@@ -84,15 +85,22 @@ export function TrialBoard({id, inventory, online, refresh}: {
                 if (current.signal.aborted) return;
                 sessionStorage.setItem(key, JSON.stringify({numbers, token}));
                 let failure = '';
+                let rejected = false;
                 await watchPreview(id, number, token, current.signal, result=>{
-                    if (result.status==='failed') failure = result.error || '生成失败';
+                    if (result.status==='failed') {
+                        failure = result.error || '生成失败';
+                        rejected = result.take_rejected === true;
+                    }
                     if (result.status==='completed') path = result.video_path;
                     if (!stopShots.current) setMessage('第 '+number+' 镜 · '+(result.status==='reconnecting'?'正在重新连接':
                         result.status==='queued'?'排队中':'试拍中'));
                 });
                 if (current.signal.aborted) return;
                 sessionStorage.removeItem(key);
-                if (failure) throw new Error('第 '+number+' 镜 · '+failure);
+                if (failure) {
+                    failed.push(number);
+                    if (!rejected || failed.length >= 2) throw new Error('已暂停，试拍异常镜号：'+failed.join('、')+' · '+failure);
+                }
                 numbers = numbers.slice(1);
                 refreshRef.current(path);
                 if (stopShots.current && numbers.length) {
@@ -100,7 +108,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
                     return;
                 }
             }
-            setMessage('试拍完成，可按剧本剪辑');
+            if (!current.signal.aborted) setMessage(failed.length ? '待补拍镜号：'+failed.join('、') : '试拍完成，可按剧本剪辑');
         } catch(e) {
             if (!current.signal.aborted) setMessage(errorText(e));
         } finally {

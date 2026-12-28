@@ -99,8 +99,13 @@ def subtitle_lines(text: str, width: int = 14) -> str:
     return "\n".join([*lines, text])
 
 
-def render(folder, takes, cut):
+def render(folder, takes, cut, *, expected_scenes=()):
     files = {row["take"]: Path(row["path"]) for row in takes}
+    selected = {shot.take for shot in cut.shots}
+    covered = {row.get("number") for row in takes if row["take"] in selected}
+    expected = set(expected_scenes)
+    missing = sorted(expected - covered)
+    dimensions = set()
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         work = Path(temp)
         lengths = []
@@ -109,10 +114,16 @@ def render(folder, takes, cut):
             if not path or path.resolve() != path or not path.is_file() or not path.is_relative_to(folder):
                 raise ValueError(f"第 {i} 镜素材已失效，请重新选择")
             raw = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                       "stream=duration", "-of", "csv=p=0", str(path)], work)
-            if not re.fullmatch(rb"[0-9]+(?:\.[0-9]+)?", raw.strip()) or not 0.4 <= float(raw) <= 30:
+                       "stream=duration,width,height", "-of", "json", str(path)], work)
+            streams = json.loads(raw).get("streams", [])
+            if not streams:
+                raise ValueError(f"第 {i} 镜没有视频轨道")
+            stream = streams[0]
+            duration = float(stream.get("duration", 0))
+            if not 0.4 <= duration <= 30:
                 raise ValueError(f"第 {i} 镜时长无效或超过 30 秒")
-            lengths.append(clip_frames(shot, float(raw), i))
+            dimensions.add((int(stream["width"]), int(stream["height"])))
+            lengths.append(clip_frames(shot, duration, i))
         if sum(lengths) > 4500:
             raise ValueError("试拍合计最多 180 秒")
         lines = [s.line if s.voice != "silent" else "" for s in cut.shots]
@@ -161,8 +172,16 @@ def render(folder, takes, cut):
                 or abs(float(tracks.get("audio",{}).get("duration",0))-offset/25) > .05):
             raise ValueError("导出时长与分镜不一致，未保存副本")
         name = "edit-" + uuid.uuid4().hex + ".mp4"
-        entry = {"file":name, "title":cut.title, "chapters":chapters,
-                 "note":f"{offset/25:.1f} 秒 · {len(lengths)} 镜 · {sum(bool(x) for x in lines)} 句本地配音 · 内部试拍"}
+        notes = [f"{offset/25:.2f} 秒", f"{len(lengths)} 段", "内部试拍"]
+        if expected:
+            notes.append(f"覆盖 {len(expected)-len(missing)}/{len(expected)} 镜")
+        if any(lines):
+            notes.append(f"{sum(map(bool, lines))} 句画外配音（未同步口型）")
+        width, height = min(dimensions, key=lambda pair: pair[0]*pair[1])
+        notes.append(f"最小素材 {width}×{height}，导出 720×1280")
+        if missing:
+            notes.append("缺镜 " + "、".join(map(str, missing)))
+        entry = {"file":name, "title":cut.title, "chapters":chapters, "note":" · ".join(notes)}
         index = folder/"reels.json"
         with json_update_lock(index):
             if index.resolve() != index:

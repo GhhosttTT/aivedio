@@ -160,7 +160,10 @@ def get_local_scene_preview(project_id: int, scene_number: int, preview_token: s
             raise HTTPException(404, "预览文件不存在")
         return {"status": "completed", "video_path": str(path), "reviewed": False}
     if result.state in {"FAILURE", "REVOKED"}:
-        return {"status": "failed", "error": str(result.result)[:500] or "预览生成失败"}
+        from src.services.local_previews import TrialVideoRejected
+        error = result.result
+        return {"status": "failed", "error": str(error)[:500] or "预览生成失败",
+                "take_rejected": isinstance(error, TrialVideoRejected)}
     return {"status": "running" if result.state in {"STARTED", "PROGRESS"} else "queued"}
 
 
