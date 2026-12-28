@@ -6,7 +6,7 @@ import { apiClient, projectApi, errorText } from '../api/client';
 import { watchPreview } from '../api/scenePreview';
 import { useAuthStore } from '../store/authStore';
 
-export type SceneStatus = {number: number; keyframe: boolean; trial?: boolean; prompt?: string; frame?: string; versions: number; older: number; action: string};
+import { canBatch, compatibleCatalog, restoreTrial, signatureVersion, stateLabel, type SceneStatus } from '../api/trialInventory';
 
 function FrameImage({id, path}: {id:number; path:string}) {
     const {url, error} = useMediaUrl(id, path);
@@ -39,7 +39,8 @@ export function TrialBoard({id, inventory, online, refresh}: {
                 const number = item.number;
                 let description = prompt;
                 if (onlyMissing) {
-                    const latest = await apiClient.get<unknown,{inventory: SceneStatus[]}>('/projects/'+id+'/local-previews');
+                    const latest = await apiClient.get<unknown,{inventory: SceneStatus[]; signature_version: number; guarded_submissions: boolean}>('/projects/'+id+'/local-previews');
+                    if (!compatibleCatalog(latest)) throw new Error('试拍服务版本已变化，请刷新后核对');
                     const row = latest.inventory.find(s=>s.number===number);
                     if (!row?.trial || row.keyframe || !row.prompt || stopFrames.current) continue;
                     if (row.action!==item.action || row.prompt!==item.prompt) throw new Error('分镜已修改，请刷新后继续');
@@ -57,17 +58,23 @@ export function TrialBoard({id, inventory, online, refresh}: {
     }
     const controller = useRef<AbortController | null>(null);
     const missing = inventory.filter(s=>!s.versions);
-    const ready = missing.filter(s=>s.keyframe);
+    const ready = missing.filter(canBatch);
+    const noFrame = missing.filter(s=>!s.keyframe).length;
+    const review = missing.length - noFrame - ready.length;
+    const currentInventory = useRef(inventory);
+    useEffect(()=>{ currentInventory.current = inventory; }, [inventory]);
     const [sheet, setSheet] = useState(false);
     const [excluded, setExcluded] = useState<number[]>([]);
     const stopShots = useRef(false);
+    const batchAllowed = useRef(online);
+    useEffect(()=>{ batchAllowed.current = online; }, [online]);
     const [filming, setFilming] = useState(false);
     const queue = ready.filter(s=>!excluded.includes(s.number));
     const userId = useAuthStore(state=>state.user?.id);
     const key = 'trialQueue:'+userId+':'+id;
     const refreshRef = useRef(refresh);
     useEffect(() => { refreshRef.current = refresh; }, [refresh]);
-    const submit = useCallback(async (numbers: number[], savedToken?: string) => {
+    const submit = useCallback(async (items: SceneStatus[], onlyMissing: boolean, savedToken?: string) => {
         if (controller.current) return;
         const current = new AbortController();
         controller.current = current;
@@ -75,15 +82,25 @@ export function TrialBoard({id, inventory, online, refresh}: {
         setFilming(true);
         setBusy(true);
         const failed: number[] = [];
+        const restored = !!savedToken;
         try {
-            while (numbers.length && !current.signal.aborted) {
+            while (items.length && !current.signal.aborted) {
                 let path: string | undefined;
-                const number = numbers[0];
+                const {number, revision} = items[0];
                 setMessage('第 '+number+' 镜正在排队');
-                const token = savedToken || (await projectApi.startScenePreview(id, number)).preview_token;
+                if (!savedToken && onlyMissing && !batchAllowed.current) {
+                    throw new Error('当前服务状态待确认，请刷新后继续');
+                }
+                if (!savedToken && (!revision || (onlyMissing && !canBatch(items[0])))) {
+                    throw new Error('分镜状态已变化，请刷新后重新选择');
+                }
+                const token = savedToken || (await projectApi.startScenePreview(id, number, {
+                    signature_version: signatureVersion, revision: revision!, only_missing: onlyMissing,
+                })).preview_token;
                 savedToken = undefined;
                 if (current.signal.aborted) return;
-                sessionStorage.setItem(key, JSON.stringify({numbers, token}));
+                try { sessionStorage.setItem(key, JSON.stringify({numbers: [number], token})); }
+                catch { /* Keep watching a submitted job even if browser storage is disabled. */ }
                 let failure = '';
                 let rejected = false;
                 await watchPreview(id, number, token, current.signal, result=>{
@@ -96,21 +113,25 @@ export function TrialBoard({id, inventory, online, refresh}: {
                         result.status==='queued'?'排队中':'试拍中'));
                 });
                 if (current.signal.aborted) return;
-                sessionStorage.removeItem(key);
+                try { sessionStorage.removeItem(key); } catch { /* Read-only storage. */ }
+                refreshRef.current(path);
                 if (failure) {
                     failed.push(number);
-                    if (!rejected || failed.length >= 2) throw new Error('已暂停，试拍异常镜号：'+failed.join('、')+' · '+failure);
+                    if (!rejected || failed.length >= 2) throw new Error('试拍异常镜号：'+failed.join('、')+' · '+failure);
                 }
-                numbers = numbers.slice(1);
-                refreshRef.current(path);
-                if (stopShots.current && numbers.length) {
-                    setMessage('已暂停，剩余 '+numbers.length+' 镜未提交');
+                items = items.slice(1);
+                if (stopShots.current && items.length) {
+                    setMessage('已暂停，剩余 '+items.length+' 镜未提交');
                     return;
                 }
             }
-            if (!current.signal.aborted) setMessage(failed.length ? '待补拍镜号：'+failed.join('、') : '试拍完成，可按剧本剪辑');
+            if (!current.signal.aborted) setMessage(failed.length ? '待补拍镜号：'+failed.join('、') :
+                restored ? '已恢复当前镜头，后续补拍请重新选择' : '试拍完成，可按剧本剪辑');
         } catch(e) {
-            if (!current.signal.aborted) setMessage(errorText(e));
+            if (!current.signal.aborted) {
+                refreshRef.current();
+                setMessage('已暂停，' + errorText(e));
+            }
         } finally {
             if (controller.current===current) {
                 controller.current = null;
@@ -121,17 +142,16 @@ export function TrialBoard({id, inventory, online, refresh}: {
     }, [id, key]);
     useEffect(()=>{
         try {
-            const saved = JSON.parse(sessionStorage.getItem(key)||'null');
-            if (saved?.token && Array.isArray(saved.numbers) && saved.numbers.length) {
-                void submit(saved.numbers,saved.token);
-            }
-        } catch {sessionStorage.removeItem(key);}
+            const saved = restoreTrial(sessionStorage.getItem(key), currentInventory.current);
+            const scene = currentInventory.current.find(item=>item.number === saved?.number);
+            if (saved && scene) void submit([scene], false, saved.token);
+        } catch { setMessage('无法读取本机试拍进度，请刷新核对'); }
         return ()=>{controller.current?.abort();controller.current=null;};
     },[key, submit]);
     if (!inventory.length) return null;
     return <div className="trial-board">
         <details>
-            <summary>剧本分镜 · {inventory.length-missing.length} 镜可剪辑 · {ready.length} 镜待试拍 · {missing.length-ready.length} 镜缺关键帧</summary>
+            <summary>剧本分镜 · {inventory.length-missing.length} 镜可剪辑 · {ready.length} 镜待试拍 · {review} 镜待核对 · {noFrame} 镜缺关键帧</summary>
             <div className="trial-scenes">
                 {inventory.map(s=><div key={s.number}>
                     <span>第 {s.number} 镜</span>
@@ -140,9 +160,9 @@ export function TrialBoard({id, inventory, online, refresh}: {
                         setFrameNumber(s.number===frameNumber ? undefined : s.number);
                         setPrompt(s.prompt || '');
                     }}>{s.trial && !s.keyframe ? '生成首帧' : '查看首帧'}</button>
-                    <span>{s.versions ? s.versions+' 个可用版本' : !s.keyframe ? '缺关键帧' : s.older ? '旧版待重拍' : '待试拍'}</span>
-                    {s.keyframe ? <button className="wb-button" disabled={busy || !online}
-                        onClick={()=>void submit([s.number])}>{s.versions?'重新试拍':'试拍'}</button> :
+                    <span>{stateLabel(s)}</span>
+                    {s.keyframe ? <button className="wb-button" disabled={busy || !online || !s.revision || s.state === 'incompatible'}
+                        onClick={()=>void submit([s], false)}>{!canBatch(s)?'重新试拍':'试拍'}</button> :
                         <Link to={`/projects/${id}#scene-${s.number}`}>查看分镜</Link>}
                 </div>)}
             </div>
@@ -171,7 +191,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
             disabled={!online || busy} onClick={()=>void createFrames(unframed)}>补齐 {unframed.length} 张首帧</button>}
         {filming && <button className="wb-button" onClick={()=>{stopShots.current=true;setMessage('当前镜头完成后暂停');}}>暂停后续试拍</button>}
         {!filming && ready.length>0 && <button disabled={!online || busy || !queue.length} className="wb-button cut-save"
-            onClick={()=>void submit(queue.map(s=>s.number))}>补拍 {queue.length} 镜</button>}
+            onClick={()=>void submit(queue, true)}>补拍 {queue.length} 镜</button>}
         {message && <span role="status">{message}</span>}
         {sheet && <TrialContactSheet id={id} inventory={inventory} busy={busy} revision={revision}
             excluded={excluded} toggle={number=>setExcluded(items=>items.includes(number)

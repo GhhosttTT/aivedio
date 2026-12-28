@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ProjectImage } from '../components/ProjectMedia';
 import { projectApi, errorText } from '../api/client';
-import type { SceneStatus } from './TrialBoard';
+import { canBatch, stateLabel, type SceneStatus } from '../api/trialInventory';
 
 type Line = {scene_number: number; character_name?: string | null; dialogue?: string | null};
 
@@ -29,10 +29,10 @@ export function TrialContactSheet({id, inventory, excluded, toggle, busy, revisi
             const skip = excluded.includes(s.number);
             return <article key={s.number} data-skip={skip}>
                 <header><strong>第 {s.number} 镜</strong>
-                    {s.versions ? <span>可剪辑</span> : s.keyframe ?
+                    {canBatch(s) ?
                         <label><input type="checkbox" disabled={busy} checked={!skip}
                             aria-label={'第 '+s.number+' 镜加入补拍'} onChange={()=>toggle(s.number)}/>补拍</label>
-                        : <span>待补图</span>}
+                        : <span>{stateLabel(s)}</span>}
                 </header>
                 <div className="trial-photo">
                     {s.frame ? <ProjectImage key={s.frame+(revision[s.number]||0)} projectId={id} path={s.frame}
