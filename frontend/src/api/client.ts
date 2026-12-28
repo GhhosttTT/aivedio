@@ -781,6 +781,13 @@ export interface ProductionReadinessReport {
             path?: string;
         };
         reviewer?: {
+            probe?: {
+                status: string;
+                health?: string;
+                retryable?: boolean;
+                http_status?: number | null;
+                vision_inference?: string;
+            };
             backend: string;
             configured: boolean;
             image_review_required: boolean;

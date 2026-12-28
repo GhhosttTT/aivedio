@@ -8,6 +8,8 @@ import json
 import os
 import re
 import time
+from concurrent.futures import Future
+from threading import Lock
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,8 +55,22 @@ _READY_REPORT_CACHE_MAX_ENTRIES = 64
 _READY_REPORT_CACHE: dict[tuple, tuple[float, dict]] = {}
 
 
-def clear_production_readiness_cache() -> None:
-    _READY_REPORT_CACHE.clear()
+_READY_REPORT_LOCK = Lock()
+_READY_IN_FLIGHT: dict[tuple, Future] = {}
+
+
+def clear_production_readiness_cache(project_id: int | None = None) -> None:
+    with _READY_REPORT_LOCK:
+        if project_id is not None:
+            for cache in (_READY_REPORT_CACHE, _READY_IN_FLIGHT):
+                for key in list(cache):
+                    if key[0] == project_id:
+                        del cache[key]
+            return
+        _READY_REPORT_CACHE.clear()
+        # Existing waiters still receive their reply. A later request starts a
+        # fresh probe and the detached producer cannot refill the cache.
+        _READY_IN_FLIGHT.clear()
 
 
 def get_cached_production_readiness(
@@ -88,26 +104,43 @@ def get_cached_production_readiness(
         output_format_override or "",
         duration_override,
     )
-    now = time.monotonic()
-    cached = _READY_REPORT_CACHE.get(key)
-    if cached is not None and now - cached[0] < _READY_REPORT_TTL_SECONDS:
-        return copy.deepcopy(cached[1])
+    with _READY_REPORT_LOCK:
+        cached = _READY_REPORT_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _READY_REPORT_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+        future = _READY_IN_FLIGHT.get(key)
+        owner = future is None
+        if owner:
+            future = _READY_IN_FLIGHT[key] = Future()
+    if not owner:
+        return copy.deepcopy(future.result())
 
-    report = ProductionReadinessService(db_session).build_report(
-        project_id,
-        include_engine_preflight=include_engine_preflight,
-        provider_override=provider_override,
-        model_override=model_override,
-        request_mode_override=request_mode_override,
-        resolution_override=resolution_override,
-        output_format_override=output_format_override,
-        duration_override=duration_override,
-    )
-    if report.get("status") == "ready":
-        if len(_READY_REPORT_CACHE) >= _READY_REPORT_CACHE_MAX_ENTRIES:
-            _READY_REPORT_CACHE.clear()
-        _READY_REPORT_CACHE[key] = (now, copy.deepcopy(report))
-    return report
+    try:
+        report = ProductionReadinessService(db_session).build_report(
+            project_id,
+            include_engine_preflight=include_engine_preflight,
+            provider_override=provider_override,
+            model_override=model_override,
+            request_mode_override=request_mode_override,
+            resolution_override=resolution_override,
+            output_format_override=output_format_override,
+            duration_override=duration_override,
+        )
+        snapshot = copy.deepcopy(report)
+        with _READY_REPORT_LOCK:
+            if _READY_IN_FLIGHT.get(key) is future and report.get("status") == "ready":
+                if len(_READY_REPORT_CACHE) >= _READY_REPORT_CACHE_MAX_ENTRIES:
+                    _READY_REPORT_CACHE.pop(next(iter(_READY_REPORT_CACHE)))
+                _READY_REPORT_CACHE[key] = (time.monotonic(), snapshot)
+        future.set_result(snapshot)
+        return report
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _READY_REPORT_LOCK:
+            if _READY_IN_FLIGHT.get(key) is future:
+                del _READY_IN_FLIGHT[key]
 
 
 @dataclass
@@ -1279,25 +1312,62 @@ class ProductionReadinessService:
         if not endpoint.endswith("/v1"):
             endpoint += "/v1"
         models_url = endpoint + "/models"
+        url = endpoint.removesuffix("/v1") + "/health"
+        health = "unconfirmed"
         try:
             with httpx.Client(timeout=settings.LOCAL_REVIEW_PROBE_TIMEOUT, trust_env=False) as client:
-                response = client.get(models_url)
+                response = client.get(url)
+                response.raise_for_status()
+                data = response.json()
+                state = data.get("status") if isinstance(data, dict) else None
+                if state != "ok":
+                    retryable = state in ("loading", "no slot available", "busy")
+                    blockers.append(ReadinessIssue(
+                        "reviewer_probe_failed",
+                        "审核服务正在加载或繁忙，请稍后重试预检。" if retryable
+                        else "审核服务未返回健康状态，请检查 /health 地址和服务日志。",
+                    ))
+                    return {
+                        "status": "unavailable" if retryable else "invalid_response",
+                        "health": health, "endpoint": url, "retryable": retryable,
+                    }
+                health = "ok"
+                url = models_url
+                response = client.get(url)
                 response.raise_for_status()
                 payload = response.json()
         except Exception as exc:
-            blockers.append(ReadinessIssue(
-                "reviewer_probe_failed",
-                f"Start llama.cpp reviewer before production: {models_url} failed with {exc}",
-            ))
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            retryable = isinstance(exc, httpx.TransportError) or status in (408, 429) or (
+                status is not None and status >= 500
+            )
+            reason = f"HTTP {status}" if status else type(exc).__name__
+            if retryable:
+                message = f"审核服务暂时无法确认（{reason}），请稍后重试预检。"
+            elif health != "ok":
+                message = f"审核服务健康状态未确认（{reason}），请检查 /health 地址和访问权限。"
+            else:
+                message = f"审核服务模型探测失败（{reason}），请核对模型列表和访问权限。"
+            blockers.append(ReadinessIssue("reviewer_probe_failed", message))
             return {
                 "status": "unavailable",
-                "endpoint": models_url,
+                "retryable": retryable,
+                "health": health,
+                "http_status": status,
+                "endpoint": url,
                 "error": str(exc),
             }
         models = []
-        for item in payload.get("data", []) if isinstance(payload, dict) else []:
-            if isinstance(item, dict) and item.get("id"):
-                models.append(str(item["id"]))
+        listed = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(listed, list):
+            blockers.append(ReadinessIssue("reviewer_probe_failed", "审核服务返回的模型列表格式无效，请检查服务地址。"))
+            return {"status": "invalid_response", "endpoint": models_url, "health": health}
+        for item in listed:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                models.append(item["id"])
+        if listed and not models:
+            blockers.append(ReadinessIssue("reviewer_probe_failed", "模型列表缺少有效的模型标识。"))
+            return {"status": "invalid_response", "endpoint": models_url, "health": health}
         model_available = settings.LOCAL_REVIEW_MODEL in models
         if not model_available:
             blockers.append(ReadinessIssue(
@@ -1309,6 +1379,8 @@ class ProductionReadinessService:
             ))
         return {
             "status": "available" if model_available else "model_missing",
+            "health": health,
+            "vision_inference": "not_tested",
             "endpoint": models_url,
             "model_available": model_available,
             "models": models[:20],

@@ -1092,6 +1092,8 @@ def test_production_readiness_probes_llama_cpp_reviewer_models(monkeypatch):
             return False
 
         def get(self, url):
+            if url == "http://127.0.0.1:8080/health":
+                return Mock(json=lambda: {"status": "ok"})
             assert url == "http://127.0.0.1:8080/v1/models"
             return FakeResponse()
 
@@ -1129,6 +1131,8 @@ def test_production_readiness_blocks_missing_llama_cpp_review_model(monkeypatch)
             return False
 
         def get(self, _url):
+            if _url == "http://127.0.0.1:8080/health":
+                return Mock(json=lambda: {"status": "ok"})
             return FakeResponse()
 
     monkeypatch.setattr("src.services.production_readiness.httpx.Client", FakeClient)
@@ -2866,3 +2870,38 @@ def test_trial_submission_reuses_gpu_job_recovers_receipt_and_guards_reshoots(se
     frame.write_bytes(b"changed opening")
     assert client.post(url, json=body).status_code == 409
     assert client.get(url, params={"preview_token": token}).json()["status"] == "failed"
+
+
+def test_ready_cache_invalidated_by_successful_character_edit(setup, monkeypatch):
+    from src.services import production_readiness
+
+    client, db, _ = setup
+    character = Character(project_id=1, name="Alice", personality="before", appearance="lead")
+    db.add(character)
+    db.commit()
+    character_id = character.id
+    calls = []
+
+    def inspect(service, project_id, **kwargs):
+        calls.append(project_id)
+        return {"status": "ready", "checks": {"personality": service.db.query(Character).one().personality}}
+
+    production_readiness.clear_production_readiness_cache()
+    monkeypatch.setattr(production_readiness.ProductionReadinessService, "build_report", inspect)
+    def read():
+        response = client.get("/api/projects/1/production-readiness?include_engine_preflight=false")
+        assert response.status_code == 200
+        return response.json()["checks"]["personality"]
+
+    try:
+        assert read() == read() == "before"
+        assert calls == [1]
+        path = f"/api/projects/1/characters/{character_id}"
+        assert client.patch(path, json={"name": " "}).status_code == 422
+        assert read() == "before"
+        assert calls == [1]
+        assert client.patch(path, json={"personality": "after"}).status_code == 200
+        assert read() == "after"
+        assert calls == [1, 1]
+    finally:
+        production_readiness.clear_production_readiness_cache()
