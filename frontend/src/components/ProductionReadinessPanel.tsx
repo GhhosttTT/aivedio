@@ -1,6 +1,19 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { ProductionReadinessReport, QualityScorecard } from '../api/client';
 
+function reviewerStatus(reviewer: ProductionReadinessReport['checks']['reviewer']) {
+    if (!reviewer) return '未检查';
+    if (!reviewer.configured) return '未配置';
+    const probe = reviewer.probe;
+    if (!probe || probe.status === 'skipped') return '未探测';
+    if (probe.retryable) return '暂未确认，稍后重试';
+    if (probe.status === 'model_missing') return '未列出指定模型';
+    if (probe.status === 'available') {
+        return probe.health === 'ok' ? '服务正常，视觉推理未验证' : '已列出模型，健康状态未知';
+    }
+    return probe.health === 'ok' ? '模型列表待核对' : '健康状态待核对';
+}
+
 export function ProductionReadinessPanel({
     report,
     loading,
@@ -96,6 +109,7 @@ export function ProductionReadinessPanel({
                 <Metric label="资产状态连续性" value={shotStateContinuity ? `${shotStateContinuity.summary.asset_transitions || 0} 已跟踪 / ${shotStateContinuity.summary.conflicts} 冲突` : '未配置'}/>
                 <Metric label="空间计划" value={spatial ? `${spatial.summary.total - spatial.summary.weak}/${spatial.summary.total}` : '未检查'}/>
                 <Metric label="审核门槛" value={reviewer ? `${reviewer.image_review_required && reviewer.video_review_required ? '已开启' : '未完全开启'}` : '未检查'}/>
+                <Metric label="审核服务" value={reviewerStatus(reviewer)}/>
                 <Metric label="Workflow" value={workflowProfile ? workflowProfile.status : '未检查'}/>
                 <Metric label="样片验证" value={sampleValidation ? sampleValidation.status : '未检查'}/>
                 <Metric label="样片质量分" value={qualityScorecard ? formatScore(qualityScorecard.production_score) : '未检查'}/>

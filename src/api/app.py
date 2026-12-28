@@ -161,6 +161,13 @@ def configure_middlewares(app: FastAPI):
         
         # 处理请求
         response = await call_next(request)
+        # Edits to a character, shot or on-disk asset need not touch Project.updated_at.
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and 200 <= response.status_code < 300:
+            project_id = str(request.path_params.get("project_id", ""))
+            if project_id.isdecimal():
+                from src.services.production_readiness import clear_production_readiness_cache
+
+                clear_production_readiness_cache(int(project_id))
         
         # 计算处理时间
         process_time = time.time() - start_time
