@@ -6,10 +6,12 @@ import { useMediaUrl } from '../components/ProjectMedia';
 import { createSingleFlight } from '../api/singleFlight';
 import './LocalPreviews.css';
 import PreviewEditor, {type Cut, type Take} from './PreviewEditor';
-import { TrialBoard, type SceneStatus } from './TrialBoard';
+import { TrialBoard } from './TrialBoard';
+import { compatibleCatalog, type SceneStatus } from '../api/trialInventory';
 
 interface PreviewCatalog {
     signature_version?: number;
+    guarded_submissions?: boolean;
     device: {name: string; vram_gb: number; remaining?: number} | null;
     takes: Take[];
     scene_count: number;
@@ -50,6 +52,10 @@ function TrialPlayer({projectId, clip, retry}: {
 
 export function LocalPreviews() {
     const {id} = useParams();
+    return <ProjectPreviews key={id} id={Number(id)}/>;
+}
+
+function ProjectPreviews({id}: {id: number}) {
     const [data, setData] = useState<PreviewCatalog>();
     const [active, setActive] = useState('');
     const [error, setError] = useState('');
@@ -87,10 +93,8 @@ export function LocalPreviews() {
     const clip = data?.clips.find(c => c.path === active) || data?.clips[0];
     const canTrim = data?.takes?.some(t=>!!t.trim_warning);
     const coverage = data?.inventory?.filter(s=>s.versions>0).length || 0;
-    // A pre-upgrade API can mark every current take as old. Don't auto-resume a saved
-    // batch against this inventory, or report that the user has no footage.
-    const stale = !!data && data.signature_version !== 2 && !coverage &&
-        data.inventory?.some(s=>s.keyframe && s.older > 0);
+    const stale = !!data && !compatibleCatalog(data);
+    const incompatible = data?.inventory?.filter(s=>s.state === 'incompatible').map(s=>s.number) || [];
     return <main className="workbench local-preview">
         <Link to={`/projects/${id}`} className="wb-row wb-muted"><ArrowLeft size={16}/>返回项目</Link>
         <header className="wb-row wb-between">
@@ -113,10 +117,13 @@ export function LocalPreviews() {
         </header>
         {error && <p className="wb-alert" role="alert">{error}</p>}
         {stale && <p className="wb-alert" role="alert">
-            已找到试拍视频，服务版本不一致，暂时无法核对分镜。请重启后端和试拍服务后刷新，无需立即重拍。
+            当前接口无法核对试拍版本，批量操作已暂停。请更新并重启后端和试拍工作进程后刷新，已有视频仍可播放。
+        </p>}
+        {!stale && incompatible.length > 0 && <p className="wb-alert" role="alert">
+            第 {incompatible.join('、')} 镜的试拍服务版本不符。请核对工作进程版本，这些镜头已排除在批量补拍之外。
         </p>}
         <div hidden={!!editing}>{!stale && data?.inventory && <TrialBoard key={id} id={Number(id)}
-            online={!!data.device} inventory={data.inventory} refresh={path=>{
+            online={!!data.device && !error} inventory={data.inventory} refresh={path=>{
                 if (path) setActive(path);
                 refresh(x=>x+1);
             }}/>}</div>
