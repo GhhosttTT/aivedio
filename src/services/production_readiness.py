@@ -773,7 +773,6 @@ class ProductionReadinessService:
         missing_turnaround_albums = []
         stale_turnaround_albums = []
         missing_voice_profiles = []
-        configured_voice_names = self._configured_voice_names()
         album_service = CharacterTurnaroundAlbumService()
         for name in required_names:
             character = by_name.get(name)
@@ -814,9 +813,13 @@ class ProductionReadinessService:
                 missing_appearance.append(name)
             manifest = asset_pack.get("manifest") if isinstance(asset_pack, dict) else {}
             voice_profile = manifest.get("voice_profile") if isinstance(manifest, dict) else {}
-            has_frozen_voice = isinstance(voice_profile, dict) and bool(str(voice_profile.get("voice_id") or "").strip())
-            has_configured_voice = name in configured_voice_names or name.lower() in configured_voice_names
-            if not has_frozen_voice and not has_configured_voice:
+            binding = self._voice_binding(name, voice_profile)
+            if binding == "invalid":
+                blockers.append(ReadinessIssue(
+                    "invalid_character_voice_profile",
+                    f"角色 {name} 的声线配置无效，请检查冻结的音色、同名映射冲突和当前配音服务支持的声音。",
+                ))
+            if binding == "missing":
                 missing_voice_profiles.append(name)
             character_payload.append({
                 "id": character.id,
@@ -829,7 +832,7 @@ class ProductionReadinessService:
                 "turnaround_album_status": turnaround_album.get("status"),
                 "turnaround_verified_views": turnaround_album.get("verified_views", []),
                 "turnaround_missing_views": turnaround_album.get("missing", []),
-                "voice_binding": "asset_pack" if has_frozen_voice else "configured_mapping" if has_configured_voice else "missing",
+                "voice_binding": binding,
             })
         if missing_identity_specs:
             blockers.append(ReadinessIssue(
@@ -916,19 +919,19 @@ class ProductionReadinessService:
         }
 
     @staticmethod
-    def _configured_voice_names() -> set[str]:
-        """Return character names covered by the deployment voice registry."""
-        raw_mapping = os.getenv("TTS_SPEAKER_MAP_JSON", "").strip()
-        if not raw_mapping:
-            return set()
+    def _voice_binding(name: str, voice_profile: dict | None) -> str:
+        from src.services import mimo_tts
+        from src.services.tts_service import resolve_speaker_id
+
         try:
-            mapping = json.loads(raw_mapping)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return set()
-        if not isinstance(mapping, dict):
-            return set()
-        names = {str(name).strip() for name, voice in mapping.items() if str(name).strip() and str(voice).strip()}
-        return names | {name.lower() for name in names}
+            voice, source = resolve_speaker_id(name, voice_profile)
+        except ValueError:
+            return "invalid"
+        if source not in {"character_asset_pack", "configured_character_voice_map"}:
+            return "missing"
+        if os.getenv("TTS_PROTOCOL", "").strip() == mimo_tts.PROTOCOL and voice not in mimo_tts.VOICES:
+            return "invalid"
+        return "asset_pack" if source == "character_asset_pack" else "configured_mapping"
 
     def _shot_complexity_check(
         self,
