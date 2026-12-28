@@ -52,7 +52,8 @@ def local_previews(project_id: int, user=Depends(get_current_user), db: Session 
     clips = preview_catalog(root, {scene.id: scene.scene_number for scene in scenes})
     available, inventory = scene_inventory(root, scenes, clips, allow_trimming=True)
     attach_edits(clips)
-    return {"signature_version": PREVIEW_SIGNATURE_VERSION, "clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
+    return {"signature_version": PREVIEW_SIGNATURE_VERSION, "guarded_submissions": True,
+            "clips": clips, "device": local_device(settings.COMFYUI_BASE_URL),
             "takes": available, "inventory": inventory, "scene_count": len(scenes),
             "preview_scene_count": sum(item["versions"] > 0 for item in inventory)}
 

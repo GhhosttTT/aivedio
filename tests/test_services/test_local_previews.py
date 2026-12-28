@@ -200,3 +200,26 @@ def test_worker_receipts_identify_version_mismatch_and_changed_media(tmp_path):
     assert preview_take_status(path, "scene")[0] == "ready"
     sidecar.write_text('{"signature":"scene","rejected":"bad"}')
     assert preview_take_status(path, "scene")[0] == "rejected"
+
+
+def test_reservation_is_exclusive_expires_and_late_writes_cannot_clear_new_job(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from src.services import preview_jobs as jobs
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    with ThreadPoolExecutor(6) as pool:
+        rows = list(pool.map(lambda _: jobs.reserve(7, 1, "sig", True), range(12)))
+    assert sum(submit for _, submit in rows) == 1 and len({key for key, _ in rows}) == 1
+    job = rows[0][0]
+    assert jobs.claim(7, 1, job, "sig")
+    assert not jobs.claim(7, 1, job, "sig")
+    with pytest.raises(jobs.PreviewConflict):
+        jobs.reserve(7, 1, "modified", True)
+    now = jobs.time.time()
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now + jobs.RUN_SECONDS + 1))
+    new, fresh = jobs.reserve(7, 1, "modified", True)
+    assert fresh and new != job
+    jobs.finish(7, 1, job, "failed")
+    assert not jobs.claim(7, 1, job, "sig")
+    assert jobs.claim(7, 1, new, "modified")
+    assert jobs.read_receipt(jobs.receipt(7, 1))["state"] == "running"

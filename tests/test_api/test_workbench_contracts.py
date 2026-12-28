@@ -2780,3 +2780,75 @@ def test_trial_inventory_distinguishes_eight_ready_scenes_from_eight_other_state
     ]
     assert len(data["takes"]) == 9
     assert [t["number"] for t in data["takes"] if t.get("trim_warning")] == [10]
+
+
+def test_trial_submission_reuses_gpu_job_recovers_receipt_and_guards_reshoots(setup, monkeypatch):
+    from celery.exceptions import Ignore
+    from src.api.auth import decode_access_token
+    from src.services import preview_jobs
+    from src.services.local_previews import record_preview
+    from src.tasks import video_tasks
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    frame = storage_manager.get_project_path(1) / "opening.png"
+    frame.write_bytes(b"image")
+    scene.image_path = str(frame)
+    db.commit()
+    monkeypatch.setattr("src.api.routes.media.local_device", lambda _: None)
+    submit = Mock()
+    task = video_tasks.preview_scene_video_task
+    monkeypatch.setattr(task, "apply_async", submit)
+    url = "/api/projects/1/scenes/1/local-preview"
+    catalog = client.get("/api/projects/1/local-previews").json()
+    assert catalog["guarded_submissions"]
+    revision = catalog["inventory"][0]["revision"]
+    body = {"signature_version": 2, "revision": revision, "only_missing": True}
+    assert client.post(url, json={**body, "signature_version": 1}).status_code == 409
+    assert client.post(url, json={**body, "revision": "a"*64}).status_code == 409
+    submit.assert_not_called()
+    submit.side_effect = ConnectionError("offline")
+    assert client.post(url, json=body).status_code == 503
+    submit.reset_mock(side_effect=True)
+    response = client.post(url, json=body)
+    assert response.status_code == 202, response.text
+    token = response.json()["preview_token"]
+    reused = client.post(url).json()
+    assert reused["reused"]
+    job_id = decode_access_token(token)["job_id"]
+    assert decode_access_token(reused["preview_token"])["job_id"] == job_id
+    submit.assert_called_once()
+    args = submit.call_args.kwargs
+    assert args["kwargs"] == {"managed": True} and args["task_id"] == job_id
+    path = preview_jobs.trial_path(1, scene.id, job_id)
+
+    def generate(*_args):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"first result")
+        record_preview(path, revision)
+        return {"scene_id": scene.id, "video_path": str(path), "reviewed": False}
+
+    render = Mock(side_effect=generate)
+    monkeypatch.setattr(video_tasks, "_render_local_preview", render)
+    task.push_request(id=job_id)
+    try:
+        task.run(*args["args"], **args["kwargs"])
+        with pytest.raises(Ignore):
+            task.run(*args["args"], **args["kwargs"])
+        render.assert_called_once()
+    finally:
+        task.pop_request()
+    # A completed job is recoverable even after the short-lived Celery result has disappeared.
+    monkeypatch.setattr("celery.result.AsyncResult", lambda *_a, **_k: pytest.fail("unexpected broker read"))
+    status = client.get(url, params={"preview_token": token})
+    assert status.json() == {"status": "completed", "video_path": str(path), "reviewed": False}
+    assert client.post(url, json=body).status_code == 409
+    assert submit.call_count == 1
+    path.write_bytes(b"replacement")
+    assert client.get(url, params={"preview_token": token}).json()["status"] == "failed"
+    assert client.post(url, json=body).status_code == 409
+    assert client.post(url, json={**body, "only_missing": False}).status_code == 202
+    assert submit.call_count == 2
+    frame.write_bytes(b"changed opening")
+    assert client.post(url, json=body).status_code == 409
+    assert client.get(url, params={"preview_token": token}).json()["status"] == "failed"

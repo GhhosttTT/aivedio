@@ -1452,9 +1452,28 @@ def _preview_scene_signature(scene: Scene) -> str:
 
 
 @celery_app.task(bind=True, name="preview_scene_video", autoretry_for=(), max_retries=0)
-def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signature: str) -> dict:
+def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signature: str, *, managed=False) -> dict:
+    """Only the current reservation may start a managed GPU job."""
+    from celery.exceptions import Ignore
+    from src.services import preview_jobs
+
+    job_id = self.request.id
+    if managed and not preview_jobs.claim(project_id, scene_id, job_id, scene_signature):
+        raise Ignore()
+    try:
+        result = _render_local_preview(self, project_id, scene_id, scene_signature)
+    except Exception:
+        if managed:
+            preview_jobs.finish(project_id, scene_id, job_id, "failed")
+        raise
+    if managed:
+        preview_jobs.finish(project_id, scene_id, job_id, "completed")
+    return result
+
+
+def _render_local_preview(self, project_id: int, scene_id: int, scene_signature: str) -> dict:
     """Render an isolated, unapproved preview without changing project assets."""
-    from src.utils.storage import storage_manager
+    from src.services.preview_jobs import trial_path
 
     db = next(get_db())
     try:
@@ -1475,7 +1494,7 @@ def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signatu
                 frames = 4 * ceil((seconds * plan.fps - 1) / 4) + 1
                 plan = replace(plan, target_duration_seconds=seconds, num_frames=min(plan.num_frames, frames))
         self.update_state(state="PROGRESS", meta={"stage": "rendering"})
-        destination = storage_manager.get_project_path(project_id) / "previews" / f"scene_{scene_id}_{self.request.id}.mp4"
+        destination = trial_path(project_id, scene_id, self.request.id)
         destination.parent.mkdir(parents=True, exist_ok=True)
         generator = _ComfyVideoGenerator(scene, shot_plan=plan)
         generator.local_preview = True
