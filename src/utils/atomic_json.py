@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,15 @@ def write_json_atomic(path: str | Path, payload: Any) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary_name, target)
+        # Windows readers can briefly deny replacement of the current snapshot.
+        for attempt in range(7):
+            try:
+                os.replace(temporary_name, target)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 6:
+                    raise
+                time.sleep(0.005 * 2**attempt)
     finally:
         if os.path.exists(temporary_name):
             os.unlink(temporary_name)

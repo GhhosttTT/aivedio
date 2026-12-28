@@ -28,6 +28,7 @@ from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import httpx
+from src.services.generation_contracts import GenerationCancelledError, GenerationProviderError
 
 from src.config import settings
 from src.utils.logger import get_logger
@@ -244,14 +245,6 @@ def _extract_workflow_image_metadata(output_path: str) -> dict[str, object]:
     return metadata
 
 
-class GenerationProviderError(Exception):
-    """Raised when a generation provider cannot fulfill a request."""
-
-
-class GenerationCancelledError(GenerationProviderError):
-    """Raised when an in-flight provider request is cancelled by the user."""
-
-
 class GenerationProviderName(str, Enum):
     LOCAL_COMFYUI = "local_comfyui"
     LOCAL_OMNI = "local_omni"
@@ -462,6 +455,7 @@ class LocalComfyUIProvider:
                 "height": request.height,
                 "fps": request.fps,
                 "end_image": request.end_image,
+                "keyframe_images": list(request.keyframe_images or []),
                 "continuity_reference_image": request.continuity_reference_image,
                 "reference_images": list(request.reference_images or []),
                 "reference_videos": list(request.reference_videos or []),
@@ -2300,6 +2294,18 @@ def _video_request_fingerprint(
         "render_mode": request.render_mode,
         "repair_action": request.repair_action,
         "quality_pipeline": request.quality_pipeline or {},
+        "local_video_model": request.local_video_model,
+        "workflow_path": media_identity(request.workflow_path),
+        "bindings_path": media_identity(request.bindings_path),
+        "local_engine_route": request.local_engine_route or {},
+        "keyframe_images": [
+            {
+                **{key: value for key, value in item.items() if key != "path"},
+                "path": media_identity(item.get("path")),
+            }
+            for item in request.keyframe_images or []
+            if isinstance(item, dict)
+        ],
     }
     for field in media_fields:
         value = getattr(request, field)
@@ -2332,6 +2338,7 @@ def _spatial_prompt_directive(shot_plan: dict | None) -> str:
         ("camera axis", "camera_axis"),
         ("camera movement", "camera_movement"),
         ("character positions", "character_positions"),
+        ("character eyelines", "character_eyelines"),
         ("prop focus", "prop_focus"),
         ("continuity", "continuity_prompt"),
     )

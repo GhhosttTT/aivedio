@@ -2,6 +2,7 @@ from src.services.local_video_model_router import choose_local_video_model, loca
 
 
 def test_auto_routes_identity_critical_single_subject_to_svd(monkeypatch):
+    monkeypatch.setenv("COMFYUI_VIDEO_WORKFLOW_PATH", "svd.json")
     monkeypatch.setenv("LOCAL_VIDEO_MODEL", "auto")
     decision = choose_local_video_model({
         "shot_role": "close_up",
@@ -15,6 +16,7 @@ def test_auto_routes_identity_critical_single_subject_to_svd(monkeypatch):
 
 
 def test_auto_routes_multi_character_action_to_wan(monkeypatch):
+    monkeypatch.setenv("COMFYUI_WAN_VIDEO_WORKFLOW_PATH", "wan.json")
     monkeypatch.setenv("LOCAL_VIDEO_MODEL", "auto")
     decision = choose_local_video_model({
         "shot_role": "action",

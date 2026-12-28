@@ -5,7 +5,6 @@ TTS 服务单元测试
 """
 
 import pytest
-import sys
 from unittest.mock import Mock, patch, MagicMock
 from pathlib import Path
 
@@ -13,9 +12,6 @@ from pathlib import Path
 mock_httpx = MagicMock()
 mock_httpx.Client = MagicMock
 mock_httpx.HTTPStatusError = Exception
-
-# 在导入前设置 Mock
-sys.modules['httpx'] = mock_httpx
 
 # 导入服务模块
 from src.services.tts_service import (
@@ -29,8 +25,12 @@ from src.services.tts_service import (
 
 # Patch HTTPX_AVAILABLE 为 True
 import src.services.tts_service as tts_module
-tts_module.HTTPX_AVAILABLE = True
-tts_module.httpx = mock_httpx
+
+
+@pytest.fixture(autouse=True)
+def mock_tts_transport(monkeypatch):
+    monkeypatch.setattr(tts_module, "HTTPX_AVAILABLE", True)
+    monkeypatch.setattr(tts_module, "httpx", mock_httpx, raising=False)
 
 
 class TestTTSService:

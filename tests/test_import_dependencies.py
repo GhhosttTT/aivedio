@@ -29,6 +29,7 @@ IMPORTS = {
     "numpy": ("numpy", "required"),
     "onnxruntime": ("onnxruntime", "required"),
     "openai": ("openai", "optional"),
+    "piper": ("piper-tts", "optional"),
     "prometheus_client": ("prometheus-client", "required"),
     "psutil": ("psutil", "required"),
     "pydantic": ("pydantic", "required"),

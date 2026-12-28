@@ -307,7 +307,7 @@ def verify_delivery_package(package_path: str | Path) -> dict:
                         export_path.write_bytes(archive.read(archive_name))
                         observed = video_candidate_metrics(export_path, max_samples=8)
                         declared = None
-                        manifest_path = f"{Path(archive_name).with_suffix('')}.json"
+                        manifest_path = Path(archive_name).with_suffix(".json").as_posix()
                         if manifest_path in names:
                             try:
                                 declared = json.loads(archive.read(manifest_path).decode("utf-8"))

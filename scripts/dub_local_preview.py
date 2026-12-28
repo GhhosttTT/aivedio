@@ -25,7 +25,7 @@ def dialogue_cues(rows, fps, total):
 
 
 def dub(source, shots, model, target):
-    from piper_tts import PiperVoice
+    from piper import PiperVoice
 
     if target.exists():
         raise FileExistsError(target)

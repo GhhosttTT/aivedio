@@ -250,6 +250,7 @@ def test_front_identity_review_cannot_omit_facial_geometry(tmp_path):
         "front view",
     )
     assert report["status"] == "technical_only"
+    assert "not reviewed" in report["error"]
 
 
 def test_turnaround_selector_contract_reports_quality_error_instead_of_key_error():
@@ -258,7 +259,6 @@ def test_turnaround_selector_contract_reports_quality_error_instead_of_key_error
             {"best_index": 1, "candidates": [{"index": 2, "review": {"facial_identity": None}}]},
             "three_quarter_left",
         )
-    assert "not reviewed" in report["error"]
 
 
 def test_failed_video_review_never_outvotes_a_usable_candidate(tmp_path, monkeypatch):

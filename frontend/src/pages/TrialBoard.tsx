@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { TrialContactSheet } from './TrialContactSheet';
 import { Link } from 'react-router-dom';
 import { useMediaUrl } from '../components/ProjectMedia';
@@ -65,7 +65,9 @@ export function TrialBoard({id, inventory, online, refresh}: {
     const queue = ready.filter(s=>!excluded.includes(s.number));
     const userId = useAuthStore(state=>state.user?.id);
     const key = 'trialQueue:'+userId+':'+id;
-    async function submit(numbers: number[], savedToken?: string) {
+    const refreshRef = useRef(refresh);
+    useEffect(() => { refreshRef.current = refresh; }, [refresh]);
+    const submit = useCallback(async (numbers: number[], savedToken?: string) => {
         if (controller.current) return;
         const current = new AbortController();
         controller.current = current;
@@ -92,7 +94,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
                 sessionStorage.removeItem(key);
                 if (failure) throw new Error('第 '+number+' 镜 · '+failure);
                 numbers = numbers.slice(1);
-                refresh(path);
+                refreshRef.current(path);
                 if (stopShots.current && numbers.length) {
                     setMessage('已暂停，剩余 '+numbers.length+' 镜未提交');
                     return;
@@ -108,7 +110,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
                 setBusy(false);
             }
         }
-    }
+    }, [id, key]);
     useEffect(()=>{
         try {
             const saved = JSON.parse(sessionStorage.getItem(key)||'null');
@@ -117,7 +119,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
             }
         } catch {sessionStorage.removeItem(key);}
         return ()=>{controller.current?.abort();controller.current=null;};
-    },[key]);
+    },[key, submit]);
     if (!inventory.length) return null;
     return <div className="trial-board">
         <details>

@@ -103,44 +103,32 @@ def start_service(name, cmd, cwd=None, delay=3):
     print_info(f"启动 {name}...")
     
     try:
-        process = None
-        # Windows 下使用 START 命令在新窗口启动
-        if sys.platform == 'win32':
-            # 构建完整的命令
-            full_cmd = f'start "{name}" cmd /k "cd /d {cwd} && {" ".join(cmd)}"'
-            subprocess.Popen(full_cmd, shell=True)
-        else:
-            # Redirect to a log file: an unread PIPE eventually blocks a
-            # long-running service once the OS buffer fills up.
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            log_path = _service_log_path(name)
-            with log_path.open("a", encoding="utf-8") as log_file:
-                log_file.write(
-                    f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} starting {name} ===\n"
-                )
-                log_file.flush()
-                process = subprocess.Popen(
-                    cmd,
-                    cwd=cwd,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                )
-            print_info(f"{name} 日志: {log_path}")
-        
-        print_success(f"{name} 已启动")
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = _service_log_path(name)
+        if sys.platform == "win32" and cmd[0] == "npm":
+            cmd = [shutil.which("npm") or "npm.cmd", *cmd[1:]]
+        with log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} starting {name} ===\n")
+            log_file.flush()
+            process = subprocess.Popen(
+                cmd, cwd=cwd, stdout=log_file, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        print_info(f"{name} 日志: {log_path}")
         
         # 等待服务初始化
         if delay > 0:
             print_info(f"等待 {delay} 秒让服务初始化...")
             time.sleep(delay)
 
-        if process is not None and process.poll() is not None:
+        if process.poll() is not None:
             tail = _tail(_service_log_path(name))
             print_error(f"{name} 启动后立即退出，退出码 {process.returncode}")
             if tail.strip():
                 print_error(f"最近日志:\n{tail.strip()}")
             return False
         
+        print_success(f"{name} 已启动")
         return True
     
     except Exception as e:

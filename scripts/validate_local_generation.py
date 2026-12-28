@@ -834,7 +834,7 @@ def _quality_reports(output: Path) -> dict[str, dict]:
         except (OSError, ValueError):
             continue
         if isinstance(payload, dict):
-            reports[str(path.relative_to(output))] = payload
+            reports[path.relative_to(output).as_posix()] = payload
     return reports
 
 
@@ -846,7 +846,7 @@ def _composition_review_reports(output: Path) -> dict[str, dict]:
         except (OSError, ValueError):
             continue
         if isinstance(payload, dict):
-            reports[str(path.relative_to(output))] = payload
+            reports[path.relative_to(output).as_posix()] = payload
     return reports
 
 

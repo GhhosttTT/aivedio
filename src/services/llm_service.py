@@ -71,7 +71,7 @@ class LLMService:
         # it; remote mode is explicit or enabled by an environment/API key.
         candidate_model_path = model_path or os.getenv("LLM_MODEL_PATH") or ""
         local_model_available = bool(candidate_model_path and os.path.exists(candidate_model_path))
-        self.use_api = bool(use_api) or (not local_model_available and bool(explicit_api_key))
+        self.use_api = bool(use_api) or (not model_path and not local_model_available and bool(explicit_api_key))
 
         if self.use_api:
             # API模式

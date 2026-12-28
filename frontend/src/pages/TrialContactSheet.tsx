@@ -40,7 +40,7 @@ export function TrialContactSheet({id, inventory, excluded, toggle, busy, revisi
                 </div>
                 <p>{s.action}</p>
                 {line?.dialogue && line.dialogue!=='无' &&
-                    <blockquote>{line.character_name && <b>{line.character_name}　</b>}{line.dialogue}</blockquote>}
+                    <blockquote>{line.character_name && <b>{line.character_name}&emsp;</b>}{line.dialogue}</blockquote>}
             </article>;
         })}
     </section>;

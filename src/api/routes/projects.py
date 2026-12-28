@@ -442,7 +442,6 @@ def _normalized_production_options(options: ProductionOptions) -> dict:
         "camera_fixed": options.camera_fixed,
         "watermark": options.watermark,
         "duration_seconds": options.duration_seconds,
-        "video_render_mode": None,
         "sequence_level_multi_shot": options.sequence_level_multi_shot,
     }
 

@@ -790,11 +790,15 @@ def test_promote_drafts_rejects_mixed_models(client, tmp_path):
 
 
 def test_normalized_production_options_accepts_and_normalizes_controls():
+    from inspect import signature
+    from src.services.task_orchestrator import TaskOrchestrator
+
     normalized = _normalized_production_options(ProductionOptions(
         resolution=" 1080P ", output_format=" MOV ", duration_seconds=15,
         return_last_frame=False, camera_fixed=True, watermark=True,
     ))
 
+    signature(TaskOrchestrator.create_production_task).bind(None, 1, **normalized)
     assert normalized == {
         "resolution": "1080p",
         "output_format": "mov",
@@ -802,7 +806,6 @@ def test_normalized_production_options_accepts_and_normalizes_controls():
         "return_last_frame": False,
         "camera_fixed": True,
         "watermark": True,
-        "video_render_mode": None,
         "sequence_level_multi_shot": None,
     }
 

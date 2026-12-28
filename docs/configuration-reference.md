@@ -7,7 +7,7 @@
 
 另有少量由脚本或适配器直接读取、不属于 `Settings` 的变量（如 `DEFAULT_ADMIN_*`、`ENCRYPTION_KEY`），见 `.env.example`。
 
-共 316 项，按变量前缀分组。
+共 336 项，按变量前缀分组。
 
 ## 目录
 
@@ -15,13 +15,13 @@
 - [ASR](#asr)（8 项）
 - [AUTO](#auto)（1 项）
 - [CELERY](#celery)（3 项）
-- [COMFYUI](#comfyui)（17 项）
+- [COMFYUI](#comfyui)（21 项）
 - [CORS](#cors)（1 项）
 - [DATABASE](#database)（1 项）
 - [DEEPSEEK](#deepseek)（6 项）
 - [ENABLE](#enable)（1 项）
 - [ENVIRONMENT](#environment)（1 项）
-- [FACE](#face)（11 项）
+- [FACE](#face)（20 项）
 - [FACEID](#faceid)（3 项）
 - [GENERATION_ALLOW](#generation_allow)（1 项）
 - [GENERATION_BLOCK](#generation_block)（1 项）
@@ -45,7 +45,7 @@
 - [GENERATION_STEP](#generation_step)（1 项）
 - [GENERATION_STEPS](#generation_steps)（1 项）
 - [GENERATION_TURNAROUND](#generation_turnaround)（1 项）
-- [GENERATION_VIDEO](#generation_video)（65 项）
+- [GENERATION_VIDEO](#generation_video)（70 项）
 - [GENERATION_WIDTH](#generation_width)（1 项）
 - [GPU](#gpu)（1 项）
 - [HAILUO](#hailuo)（2 项）
@@ -53,8 +53,8 @@
 - [JIMENG](#jimeng)（2 项）
 - [JWT](#jwt)（4 项）
 - [KLING](#kling)（2 项）
-- [LLM](#llm)（4 项）
-- [LOCAL](#local)（16 项）
+- [LLM](#llm)（5 项）
+- [LOCAL](#local)（17 项）
 - [LOCALIZATION](#localization)（3 项）
 - [LOG](#log)（2 项）
 - [MAX](#max)（1 项）
@@ -122,15 +122,19 @@
 | `COMFYUI_IMAGE_EDIT_ENGINE_REGISTRY_PATH` | `str` | `""` |
 | `COMFYUI_IMAGE_REPAIR_OUTPUT_NODE` | `str` | `""` |
 | `COMFYUI_IMAGE_REPAIR_WORKFLOW_PATH` | `str` | `""` |
+| `COMFYUI_LTX_VIDEO_WORKFLOW_PATH` | `str` | `""` |
 | `COMFYUI_MULTI_REFERENCE_WORKFLOW_PATH` | `str` | `./configs/comfyui_workflow_sdxl_regional_two_character.json` |
 | `COMFYUI_PRODUCTION_PROFILE_PATH` | `str` | `./configs/production_workflow_profile.json` |
 | `COMFYUI_REFERENCE_WORKFLOW_PATH` | `str` | `./configs/comfyui_workflow_sdxl_production_reference_12gb.json` |
 | `COMFYUI_TIMEOUT` | `int` | `900` |
+| `COMFYUI_UNAVAILABLE_GRACE_SECONDS` | `int` | `30` |
+| `COMFYUI_UNAVAILABLE_MAX_FAILURES` | `int` | `5` |
 | `COMFYUI_VIDEO_BINDINGS_PATH` | `str` | `""` |
 | `COMFYUI_VIDEO_ENGINE_REGISTRY_PATH` | `str` | `""` |
 | `COMFYUI_VIDEO_OUTPUT_NODE` | `str` | `""` |
 | `COMFYUI_VIDEO_WORKFLOW_PATH` | `str` | `""` |
 | `COMFYUI_VRAM_MODE` | `str` | `lowvram` |
+| `COMFYUI_WAN_VIDEO_WORKFLOW_PATH` | `str` | `""` |
 | `COMFYUI_WORKFLOW_PATH` | `str` | `./configs/comfyui_workflow_sdxl_production_12gb.json` |
 
 ## CORS
@@ -183,6 +187,15 @@
 | `FACE_DETAILER_SCHEDULER` | `str` | `karras` |
 | `FACE_DETAILER_STEPS` | `int` | `22` |
 | `FACE_DETAILER_TARGET` | `str` | `face, eyes` |
+| `FACE_IDENTITY_AUDIT_ENABLED` | `bool` | `False` |
+| `FACE_IDENTITY_MIN_DETECTION_RATIO` | `float` | `0.75` |
+| `FACE_IDENTITY_MIN_SAFE_FRAME_RATIO` | `float` | `0.75` |
+| `FACE_IDENTITY_MIN_SIMILARITY` | `float` | `0.58` |
+| `FACE_IDENTITY_MODEL_ROOT` | `str` | `""` |
+| `FACE_IDENTITY_RUNTIME` | `str` | `""` |
+| `FACE_IDENTITY_SAFE_MARGIN` | `float` | `0.04` |
+| `FACE_IDENTITY_SAMPLE_COUNT` | `int` | `12` |
+| `FACE_IDENTITY_TIMEOUT_SECONDS` | `int` | `300` |
 
 ## FACEID
 
@@ -392,6 +405,7 @@
 | `GENERATION_VIDEO_BLACK_PIXEL_LUMA_THRESHOLD` | `float` | `12.0` |
 | `GENERATION_VIDEO_BLACK_PIXEL_RATIO_THRESHOLD` | `float` | `0.98` |
 | `GENERATION_VIDEO_CANDIDATES` | `int` | `4` |
+| `GENERATION_VIDEO_CFG` | `float` | `5.0` |
 | `GENERATION_VIDEO_CHARACTER_DISTINCTIVENESS_MIN_SCORE` | `float` | `4.0` |
 | `GENERATION_VIDEO_CONTINUITY_REFERENCE_MIN_SCORE` | `float` | `2.0` |
 | `GENERATION_VIDEO_DEDUP_AVERAGE_HAMMING_DISTANCE` | `float` | `6.0` |
@@ -405,6 +419,7 @@
 | `GENERATION_VIDEO_END_FRAME_ENABLED` | `bool` | `True` |
 | `GENERATION_VIDEO_END_FRAME_REFERENCE_MIN_SCORE` | `float` | `2.5` |
 | `GENERATION_VIDEO_FRAME_FIT_MODE` | `str` | `cover` |
+| `GENERATION_VIDEO_HEIGHT` | `int` | `576` |
 | `GENERATION_VIDEO_IDENTITY_MIN_SCORE` | `float` | `4.0` |
 | `GENERATION_VIDEO_KEYFRAME_REFERENCE_MIN_SCORE` | `float` | `2.5` |
 | `GENERATION_VIDEO_MAX_ATTEMPT_MULTIPLIER` | `float` | `1.5` |
@@ -431,11 +446,14 @@
 | `GENERATION_VIDEO_PLATFORM_MIN_SCORE` | `float` | `4.1` |
 | `GENERATION_VIDEO_POSE_MODEL_PATH` | `str` | `models/pose/rtmo-s.onnx` |
 | `GENERATION_VIDEO_POSTPROCESS` | `bool` | `True` |
+| `GENERATION_VIDEO_PREVIEW_SECONDS` | `float` | `3.6` |
 | `GENERATION_VIDEO_REFINEMENT_PASSES` | `int` | `2` |
 | `GENERATION_VIDEO_START_FRAME_REFERENCE_MIN_SCORE` | `float` | `2.5` |
+| `GENERATION_VIDEO_STEPS` | `int` | `8` |
 | `GENERATION_VIDEO_TARGET_SECONDS` | `float` | `3.6` |
 | `GENERATION_VIDEO_TECHNICAL_MIN_SCORE` | `float` | `3.0` |
 | `GENERATION_VIDEO_TEMPORAL_MIN_SCORE` | `float` | `4.0` |
+| `GENERATION_VIDEO_WIDTH` | `int` | `320` |
 
 ## GENERATION_WIDTH
 
@@ -509,6 +527,7 @@
 | `LLM_N_CTX` | `int` | `4096` |
 | `LLM_N_GPU_LAYERS` | `int` | `20` |
 | `LLM_N_THREADS` | `int` | `8` |
+| `LLM_USE_API` | `bool` | `False` |
 
 ## LOCAL
 
@@ -528,6 +547,7 @@
 | `LOCAL_REVIEW_MODEL` | `str` | `local-vlm` |
 | `LOCAL_REVIEW_PROBE_TIMEOUT` | `float` | `2.0` |
 | `LOCAL_REVIEW_TIMEOUT` | `int` | `300` |
+| `LOCAL_VIDEO_MODEL` | `str` | `auto` |
 | `LOCAL_VIDEO_MODEL_PROFILE` | `str` | `auto` |
 | `LOCAL_VIDEO_VRAM_BUDGET_GB` | `float` | `12.0` |
 

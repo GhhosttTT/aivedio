@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuthStore } from '../store/authStore';
 import { watchPreview, type Preview } from '../api/scenePreview';
 import { Edit2, Play, RefreshCw, Save, X } from 'lucide-react';
@@ -21,12 +21,12 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
     }, [project.id, project.scenes?.length]);
     const session = useRef(new AbortController());
     const userId = useAuthStore(state => state.user?.id);
-    const previewKey = (scene: Scene) => `preview:${userId}:${project.id}:${scene.id}`;
-    const observe = (scene: Scene, token: string, signal: AbortSignal) =>
+    const previewKey = useCallback((scene: Scene) => `preview:${userId}:${project.id}:${scene.id}`, [userId, project.id]);
+    const observe = useCallback((scene: Scene, token: string, signal: AbortSignal) =>
         watchPreview(Number(project.id), scene.scene_number, token, signal, result => {
             if (result.status === 'failed') sessionStorage.removeItem(previewKey(scene));
             setPreviews(current => ({...current, [scene.id]: result}));
-        });
+        }), [project.id, previewKey]);
     useEffect(() => {
         const controller = new AbortController();
         session.current = controller;
@@ -39,7 +39,7 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
             }
         }
         return () => controller.abort();
-    }, [project.id, userId, project.updated_at, project.scenes]);
+    }, [observe, previewKey, project.updated_at, project.scenes]);
     const [reports, setReports] = useState<Record<string, any>>({});
     const [reviewLoading, setReviewLoading] = useState(false);
     useEffect(() => {

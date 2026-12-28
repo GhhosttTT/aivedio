@@ -871,6 +871,8 @@ def test_production_readiness_reports_scene_and_review_gaps(setup, monkeypatch):
     assert not any(item["code"] == "video_review_not_required" for item in payload["blockers"])
     assert not any(item["code"] == "non_mobile_short_drama_format" for item in payload["blockers"])
     assert payload["checks"]["image_postprocess"] == {
+        "backend": None,
+        "workflow_sha256": "",
         "required": False,
         "configured": False,
         "timeout_seconds": 1800,

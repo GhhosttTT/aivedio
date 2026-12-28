@@ -25,7 +25,7 @@ def current_story(project, scenes):
     scene_fields = (
         "story_beat", "precondition", "trigger", "obstacle", "single_action",
         "result_state", "environment", "character_description", "camera",
-        "lighting", "atmosphere", "characters", "emotion",
+        "lighting", "atmosphere", "characters", "emotion", "shot_spec",
     )
     normalized_scenes = []
     for scene in scenes:

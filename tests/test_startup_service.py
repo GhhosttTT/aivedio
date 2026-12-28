@@ -55,6 +55,7 @@ def test_build_services_adds_redis_when_available(tmp_path, monkeypatch):
 
 
 def test_build_services_skips_missing_redis(tmp_path, monkeypatch):
+    monkeypatch.setattr(start_services.importlib.util, "find_spec", lambda name: None)
     monkeypatch.setattr(start_services.shutil, "which", lambda name: None)
 
     names = [service["name"] for service in start_services.build_services(tmp_path)]
@@ -108,6 +109,7 @@ def test_build_services_skips_missing_comfyui(tmp_path):
 
 
 def test_build_services_skips_missing_celery_and_npm(tmp_path, monkeypatch):
+    monkeypatch.setattr(start_services.importlib.util, "find_spec", lambda name: None)
     monkeypatch.setattr(start_services.shutil, "which", lambda name: None)
 
     names = [service["name"] for service in start_services.build_services(tmp_path)]

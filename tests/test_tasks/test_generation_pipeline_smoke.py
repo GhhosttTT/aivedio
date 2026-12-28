@@ -30,7 +30,10 @@ class FakeDraftMediaService:
 
     def generate_silent_audio(self, output_path: str, duration: float = 1.0, **_kwargs):
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(output_path).write_bytes(b"draft audio")
+        import wave
+        with wave.open(str(output_path), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(bytes(int(duration * 16000) * 2))
         return output_path, duration
 
     def estimate_dialogue_duration(self, text: str) -> float:

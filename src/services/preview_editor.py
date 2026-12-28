@@ -77,7 +77,7 @@ def run(args, cwd):
 
 
 def speak(lines, work):
-    from piper_tts import PiperVoice
+    from piper import PiperVoice
     model = PiperVoice.load(str(VOICE))
     for i, text in enumerate(lines):
         if text:
