@@ -2300,7 +2300,7 @@ def test_production_readiness_accepts_complete_identity_bible_but_requires_refer
     assert any(item["code"] == "missing_character_references" for item in payload["blockers"])
 
 
-def test_character_asset_pack_freeze_clears_readiness_asset_pack_blocker(setup):
+def test_character_asset_pack_freeze_clears_readiness_asset_pack_blocker(setup, monkeypatch):
     client, db, path = setup
     from src.services.character_identity_service import CharacterIdentityService
 
@@ -2345,6 +2345,20 @@ def test_character_asset_pack_freeze_clears_readiness_asset_pack_blocker(setup):
         "style": "冷静克制",
         "language": "zh-CN",
     }
+    with monkeypatch.context() as voice:
+        voice.setenv("TTS_PROTOCOL", "mimo_v25")
+        readiness = client.get("/api/projects/1/production-readiness?include_engine_preflight=false").json()
+        assert any(item["code"] == "invalid_character_voice_profile" for item in readiness["blockers"])
+        assert readiness["checks"]["characters"]["characters"][0]["voice_binding"] == "invalid"
+    freeze_url = f"/api/projects/1/characters/{character.id}/freeze-asset-pack"
+    refrozen = client.post(freeze_url, json={"notes": "references updated"})
+    assert refrozen.json()["asset_pack"]["voice_profile"] == restored.json()["asset_pack"]["voice_profile"]
+    partial = client.post(freeze_url, json={"voice_style": "温柔"})
+    assert partial.json()["asset_pack"]["voice_profile"] == {
+        "voice_id": "voice-alice", "style": "温柔", "language": "zh-CN",
+    }
+    cleared = client.post(freeze_url, json={"voice_style": ""})
+    assert cleared.json()["asset_pack"]["voice_profile"] == {"voice_id": "voice-alice", "language": "zh-CN"}
     updated = client.patch(
         f"/api/projects/1/characters/{character.id}",
         json={"personality": "外冷内热、克制但坚定"},

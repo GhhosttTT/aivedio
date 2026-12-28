@@ -513,9 +513,9 @@ def freeze_character_asset_pack(
                 notes=request.notes or "",
                 personality=character.personality or "",
                 voice_profile={
-                    "voice_id": request.voice_id or "",
-                    "style": request.voice_style or "",
-                    "language": request.voice_language or "",
+                    key: getattr(request, field) or ""
+                    for key, field in (("voice_id", "voice_id"), ("style", "voice_style"), ("language", "voice_language"))
+                    if field in request.model_fields_set
                 },
             )
         except ValueError as exc:

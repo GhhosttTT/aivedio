@@ -321,5 +321,34 @@ class TestGlobalTTSService:
             assert service2 is not service
 
 
+def test_preflight_and_synthesis_share_case_insensitive_voice_lookup(monkeypatch):
+    from src.services.tts_service import resolve_speaker_id
+    monkeypatch.setenv("TTS_SPEAKER_MAP_JSON", '{" Alice ": "voice-a"}')
+    assert resolve_speaker_id("alice") == ("voice-a", "configured_character_voice_map")
+    for mapping in ('{"Alice":"voice-a", "ALICE":"voice-b"}', '{"Alice":null}', '{"Alice":false}'):
+        monkeypatch.setenv("TTS_SPEAKER_MAP_JSON", mapping)
+        with pytest.raises(ValueError, match="TTS_SPEAKER_MAP_JSON"):
+            resolve_speaker_id("Alice")
+
+
+def test_voice_gate_checks_the_actual_provider_and_frozen_voice_first(monkeypatch):
+    from src.services.production_readiness import ProductionReadinessService
+    from src.services import mimo_tts
+
+    binding = ProductionReadinessService._voice_binding
+    monkeypatch.setenv("TTS_PROTOCOL", mimo_tts.PROTOCOL)
+    monkeypatch.setenv("TTS_SPEAKER_MAP_JSON", '{" Alice ": "Mia"}')
+    assert binding("alice", {}) == "configured_mapping"
+    assert resolve_speaker_id("alice")[0] == "Mia"
+    assert binding("alice", {"voice_id": "unknown"}) == "invalid"
+    assert binding("alice", {"voice_id": False}) == "invalid"
+    assert binding("alice", {"voice_id": "default"}) == "asset_pack"
+    assert resolve_speaker_id("alice", {"voice_id": "default"})[0] == "mimo_default"
+    assert binding("bob", {}) == "missing"
+    monkeypatch.setenv("TTS_SPEAKER_MAP_JSON", '{"Alice":"Mia","ALICE":"Milo"}')
+    assert binding("Alice", {}) == "invalid"
+    assert binding("Alice", {"voice_id": "Mia"}) == "asset_pack"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

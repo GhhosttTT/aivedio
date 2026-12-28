@@ -89,7 +89,7 @@ export function ProductionReadinessPanel({
                 <Metric label="成片画幅" value={visualFormat ? `${visualFormat.width}x${visualFormat.height}` : '未检查'}/>
                 <Metric label="角色身份" value={characters ? `${characters.characters.filter(item => item.has_identity_spec && !item.missing_identity_fields.length).length}/${characters.visible_character_names.length}` : '未检查'}/>
                 <Metric label="角色参考" value={characters ? `${characters.visible_character_names.length - characters.missing_references.length}/${characters.visible_character_names.length}` : '未检查'}/>
-                <Metric label="角色声线" value={characters ? `${characters.visible_character_names.length - characters.missing_voice_profiles.length}/${characters.visible_character_names.length}` : '未检查'}/>
+                <Metric label="角色声线" value={characters ? `${characters.characters.filter(item => item.voice_binding === 'asset_pack' || item.voice_binding === 'configured_mapping').length}/${characters.visible_character_names.length}` : '未检查'}/>
                 <Metric label="复杂镜头" value={complexity ? `${complexity.summary.needs_split} 阻断 / ${complexity.summary.warn} 警告` : '未检查'}/>
                 <Metric label="镜头合同" value={complexity ? `${complexity.invalid_contracts?.length || 0} 个缺口` : '未检查'}/>
                 <Metric label="角色状态连续性" value={shotStateContinuity ? `${shotStateContinuity.summary.tracked_transitions} 已跟踪` : '未配置'}/>

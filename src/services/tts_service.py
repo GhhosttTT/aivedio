@@ -43,7 +43,10 @@ def resolve_speaker_id(
     """
     requested = str(character_name or "default").strip() or "default"
     if isinstance(voice_profile, dict):
-        frozen_voice = str(voice_profile.get("voice_id") or "").strip()
+        frozen_voice = voice_profile.get("voice_id")
+        if frozen_voice is not None and not isinstance(frozen_voice, str):
+            raise ValueError("Frozen voice identifier must be a string")
+        frozen_voice = (frozen_voice or "").strip()
         if frozen_voice:
             return _voice_result(frozen_voice, "character_asset_pack")
     raw_mapping = os.getenv("TTS_SPEAKER_MAP_JSON", "").strip()
@@ -54,11 +57,15 @@ def resolve_speaker_id(
             raise ValueError("TTS_SPEAKER_MAP_JSON must be a JSON object") from exc
         if not isinstance(mapping, dict):
             raise ValueError("TTS_SPEAKER_MAP_JSON must be a JSON object")
-        mapped = mapping.get(requested)
-        if mapped is None:
-            mapped = mapping.get(requested.lower())
-        if mapped is not None and str(mapped).strip():
-            return _voice_result(str(mapped).strip(), "configured_character_voice_map")
+        matching = [voice for name, voice in mapping.items()
+                    if name.strip().casefold() == requested.casefold()]
+        if matching:
+            if any(not isinstance(voice, str) or not voice.strip() for voice in matching):
+                raise ValueError("TTS_SPEAKER_MAP_JSON must contain nonempty voice identifiers")
+            ids = {voice.strip() for voice in matching}
+            if len(ids) != 1:
+                raise ValueError("TTS_SPEAKER_MAP_JSON contains conflicting character voice identifiers")
+            return _voice_result(ids.pop(), "configured_character_voice_map")
     default_voice = os.getenv("TTS_DEFAULT_SPEAKER", "").strip()
     if default_voice and requested == "default":
         return _voice_result(default_voice, "configured_default_voice")

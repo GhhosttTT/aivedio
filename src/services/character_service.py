@@ -10,6 +10,8 @@ from typing import Optional, List
 from pathlib import Path
 from loguru import logger
 
+from src.utils.atomic_json import json_update_lock, write_json_atomic
+
 
 class CharacterManager:
     """
@@ -53,15 +55,17 @@ class CharacterManager:
         # 复制参考图像；先写临时文件，避免中断留下半张参考图
         from shutil import copy2
         from uuid import uuid4
-        existing_refs = list(char_dir.glob('*.png'))
-        ref_number = len(existing_refs) + 1
-        dest_path = char_dir / f"reference_{ref_number}.png"
-        temporary_path = char_dir / f".{dest_path.name}.{uuid4().hex}.part"
-        try:
-            copy2(image_path, temporary_path)
-            temporary_path.replace(dest_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        with json_update_lock(char_dir / "asset_pack.json"):
+            # Count-based names can overwrite a surviving file after a deletion.
+            numbers = (item.stem.removeprefix("reference_") for item in char_dir.glob("reference_*.png"))
+            ref_number = max((int(n) for n in numbers if n.isdecimal()), default=0) + 1
+            dest_path = char_dir / f"reference_{ref_number}.png"
+            temporary_path = char_dir / f".{dest_path.name}.{uuid4().hex}.part"
+            try:
+                copy2(image_path, temporary_path)
+                temporary_path.replace(dest_path)
+            finally:
+                temporary_path.unlink(missing_ok=True)
 
         logger.info(f"角色参考图像已保存: {dest_path}")
         return str(dest_path)
@@ -100,31 +104,38 @@ class CharacterManager:
         The manifest intentionally stores hashes. Production readiness can then
         detect stale packs after a reference image or identity bible changes.
         """
-        references = self.get_character_references(character_id, project_id)
-        if not identity_spec:
-            raise ValueError("character identity bible is required before freezing")
-        if not references:
-            raise ValueError("at least one character reference image is required before freezing")
-        if distinctiveness.get("status") != "passed":
-            raise ValueError("character distinctiveness must pass before freezing")
-        char_dir = self.base_dir / str(project_id) / str(character_id)
-        manifest = {
-            "version": 1,
-            "status": "frozen",
-            "project_id": project_id,
-            "character_id": character_id,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "identity_spec_hash": self._json_hash(identity_spec),
-            "identity_anchor": identity_spec.get("identity_anchor", ""),
-            "reference_paths": references,
-            "reference_hashes": {path: self._file_hash(Path(path)) for path in references},
-            "distinctiveness": distinctiveness,
-            "voice_profile": self._normalize_voice_profile(voice_profile),
-            "personality": str(personality or "").strip(),
-            "notes": notes,
-        }
-        path = char_dir / "asset_pack.json"
-        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        path = self.base_dir / str(project_id) / str(character_id) / "asset_pack.json"
+        with json_update_lock(path):
+            references = self.get_character_references(character_id, project_id)
+            if not identity_spec:
+                raise ValueError("character identity bible is required before freezing")
+            if not references:
+                raise ValueError("at least one character reference image is required before freezing")
+            if distinctiveness.get("status") != "passed":
+                raise ValueError("character distinctiveness must pass before freezing")
+            previous = self.get_character_asset_pack(character_id, project_id)
+            voice = {}
+            if (isinstance(previous, dict) and previous.get("status") == "frozen"
+                    and previous.get("project_id") == project_id and previous.get("character_id") == character_id):
+                voice = self._normalize_voice_profile(previous.get("voice_profile"))
+            if voice_profile is not None:
+                voice.update(voice_profile)
+            manifest = {
+                "version": 1,
+                "status": "frozen",
+                "project_id": project_id,
+                "character_id": character_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "identity_spec_hash": self._json_hash(identity_spec),
+                "identity_anchor": identity_spec.get("identity_anchor", ""),
+                "reference_paths": references,
+                "reference_hashes": {path: self._file_hash(Path(path)) for path in references},
+                "distinctiveness": distinctiveness,
+                "voice_profile": self._normalize_voice_profile(voice),
+                "personality": str(personality or "").strip(),
+                "notes": notes,
+            }
+            write_json_atomic(path, manifest)
         return manifest
 
     @staticmethod
