@@ -55,7 +55,7 @@ def audit_video_identity(video_path: str, reference_path: str | None) -> dict:
         (line[len(marker):].strip() for line in reversed(completed.stdout.splitlines()) if line.startswith(marker)),
         None,
     )
-    if not result_line:
+    if completed.returncode != 0 or not result_line:
         return {
             "status": "unavailable",
             "error": (completed.stderr or completed.stdout or "face audit worker returned no result")[-1000:],

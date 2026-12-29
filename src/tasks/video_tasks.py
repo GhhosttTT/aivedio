@@ -1414,7 +1414,7 @@ def _attach_face_identity_evidence(metrics: dict, video_path: str, reference: st
         return
     role = str(shot_plan.get("shot_role") or "").lower()
     framing = str(shot_plan.get("framing") or "").lower()
-    if role not in {"emotion_reaction", "dialogue_reaction"} or not any(
+    if role not in {"emotion_reaction", "dialogue_reaction", "dialogue", "close_up"} or not any(
         term in framing for term in ("close", "medium", "近景", "特写", "中景")
     ):
         return
@@ -1972,10 +1972,15 @@ def _generate_mid_frame(
 
 
 def _reference_for_scene(scene: Scene, project_id: int, db) -> str | None:
-    from src.tasks.image_tasks import _get_reference_image, _visual_character
+    from src.tasks.image_tasks import _get_reference_image, _turnaround_view_for_scene, _visual_character
     character = _visual_character(scene, project_id, db)
     if not character:
         return None
+    view = _turnaround_view_for_scene(scene)
+    if view not in {"front", "back", "full_body"}:
+        matched = _get_reference_image(character, project_id, scene)
+        if matched:
+            return matched
     return _get_reference_image(character, project_id) or scene.image_path
 
 
