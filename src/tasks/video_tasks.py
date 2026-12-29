@@ -4505,6 +4505,7 @@ def generate_sequence_video_task(
     self.update_state(state="PROGRESS", meta={"current": 0, "total": 100, "step": "sequence_planning"})
     db = next(get_db())
     sequence_path: Path | None = None
+    temporary_source: Path | None = None
     sequence_manifest_path: Path | None = None
     sequence_manifest: dict | None = None
     previous_video_paths: dict[int, str | None] = {}
@@ -4548,6 +4549,15 @@ def generate_sequence_video_task(
         sequence_path = Path(requested_sequence_path) if requested_sequence_path else Path(
             get_scene_video_path(project_id, first_scene.id)
         ).with_name(f"sequence_{task_id}.mp4")
+        output_paths = [Path(get_scene_video_path(project_id, scene.id)) for scene in scenes]
+        protected_paths = {
+            Path(value).resolve()
+            for scene, output in zip(scenes, output_paths)
+            for value in (output, scene.video_path, scene.image_path, getattr(scene, "audio_path", None))
+            if value
+        }
+        if sequence_path.resolve() in protected_paths:
+            raise ValueError("The sequence source must be separate from scene inputs and published shots")
         sequence_manifest_path = sequence_path.with_suffix(".sequence.json")
         sequence_manifest = {
             "kind": "sequence_source_manifest",
@@ -4622,10 +4632,12 @@ def generate_sequence_video_task(
         if not source.is_file() or source.stat().st_size <= 0:
             raise ValueError("The provider returned an empty sequence video")
 
-        output_paths = [Path(get_scene_video_path(project_id, scene.id)) for scene in scenes]
+        if not requested_sequence_path and source.resolve() == sequence_path.resolve():
+            temporary_source = source
+        batch_id = uuid4().hex
         staging_paths = [
             output_path.with_name(
-                f".{output_path.stem}.sequence-{task_id}.part{output_path.suffix}"
+                f".{output_path.stem}.sequence-{task_id}.{batch_id}.part{output_path.suffix}"
             )
             for output_path in output_paths
         ]
@@ -4773,20 +4785,17 @@ def generate_sequence_video_task(
             db.commit()
         raise
     finally:
-        for staging_path in staging_paths:
-            for artifact in staging_path.parent.glob(f"{staging_path.stem}*"):
-                if artifact.is_file():
-                    artifact.unlink(missing_ok=True)
-        if sequence_path and sequence_path.exists():
-            for artifact in sequence_path.parent.glob(f"{sequence_path.stem}*"):
-                if artifact.name.endswith((
-                    ".sequence.json",
-                    ".provider.pending.json",
-                    ".provider.json",
-                    ".quality.json",
-                    ".final_review.json",
-                )):
-                    continue
-                if artifact.is_file():
-                    artifact.unlink(missing_ok=True)
+        # A prefix glob for sequence_42 would also remove sequence_420 and
+        # unrelated renders. Only clean this invocation's exact staging paths.
+        cleanup = [item for path in staging_paths for item in (
+            path, *(path.with_suffix(suffix) for suffix in _VIDEO_SIDECARS)
+        )]
+        if temporary_source is not None:
+            cleanup.extend([temporary_source, temporary_source.with_suffix(".last_frame.png"),
+                            _continuity_metadata_path(temporary_source)])
+        for artifact in cleanup:
+            try:
+                artifact.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove temporary sequence artifact {}: {}", artifact, exc)
         db.close()
