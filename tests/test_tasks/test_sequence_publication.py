@@ -10,6 +10,9 @@ import pytest
 from src.tasks import video_tasks as tasks
 
 
+_single_task_run = tasks.generate_video_task.run
+
+
 @pytest.fixture
 def sequence(tmp_path, monkeypatch):
     scenes = []
@@ -175,3 +178,81 @@ def test_segment_metadata_matches_the_published_video_and_its_shot_contract(sequ
         assert contract["sequence_segment_scene_number"] == scene.scene_number
         assert contract["spatial_asset_pack"]["scene_contract_hash"] == f"shot-{scene.scene_number}"
         assert contract["duration_seconds"] == 2
+
+
+def test_combined_source_uses_selected_shots_without_publishing_as_first_shot(sequence, monkeypatch):
+    from src.services.generation_provider import GenerationProviderName, GenerationResult
+    from src.services.generation_quality_policy import QualityBudget
+
+    _bind_cast(monkeypatch)
+    # Run the inner task and provider adapter, replacing only the actual inference.
+    monkeypatch.setattr(tasks.generate_video_task, "run", _single_task_run)
+    monkeypatch.setattr(tasks.generate_video_task, "update_state", Mock())
+    monkeypatch.setattr("src.services.comfyui_service.get_comfyui_service", Mock())
+    monkeypatch.setattr(tasks, "_current_scene_story_contract", lambda *_: {})
+    monkeypatch.setattr(tasks, "_visible_characters_for_scene", lambda s, *_: [{"name": s.character_name}])
+    monkeypatch.setattr(tasks, "_frozen_spatial_contract_for_generation", lambda *_: None)
+    monkeypatch.setattr(tasks, "_frozen_continuity_contract_for_generation", lambda *_: None)
+    monkeypatch.setattr(tasks.SpatialControlAssetService, "get_project_pack", lambda *_: None)
+    monkeypatch.setattr(tasks, "_character_reference_bindings_for_scenes", lambda *_: [])
+    monkeypatch.setattr(tasks, "video_quality_budget", lambda *_: QualityBudget(1, 0, 1, "test"))
+    monkeypatch.setattr(tasks, "video_technical_score", lambda *a, **kwargs: 5)
+    monkeypatch.setattr(tasks, "audit_video_output_contract", lambda *_a, **_kw: {"status": "passed"})
+    extra = SimpleNamespace(**{**vars(sequence.scenes[0]), "id": 3, "scene_number": 3, "character_name": "Carol"})
+    query = sequence.db.query.return_value.filter.return_value
+    query.order_by.return_value.all.side_effect = [sequence.scenes, [*sequence.scenes, extra], [*sequence.scenes, extra]]
+    assets = []
+
+    def references(scenes, *_):
+        assets.append([s.character_name for s in scenes])
+        return {"images": [s.image_path for s in scenes]}
+
+    monkeypatch.setattr(tasks, "_multimodal_references_for_sequence", references)
+    requests = []
+
+    def generate(request):
+        requests.append(request)
+        Path(request.output_path).write_bytes(b"raw")
+        return GenerationResult("seedance_api", request.output_path, "video", {})
+
+    provider = SimpleNamespace(name=GenerationProviderName.SEEDANCE_API, generate_video=generate)
+    monkeypatch.setattr(tasks, "get_generation_provider", lambda *_: provider)
+
+    def normalize(source, destination, *_args, **kwargs):
+        Path(destination).write_bytes(b"normalized")
+        return destination
+
+    monkeypatch.setattr(tasks.get_video_director_service(), "normalize_clip", normalize)
+    reviews = []
+
+    def review(path, payload, report, reference):
+        reviews.append((payload, reference))
+        result = {"status": "passed", "average": 5, "video_sha256": tasks.file_hash(Path(path))}
+        tasks.write_report(report, result)
+        return result
+
+    monkeypatch.setattr(tasks, "GenerationReviewService", lambda: SimpleNamespace(review_video=review))
+    face = Mock(return_value={"status": "passed"})
+    monkeypatch.setattr(tasks, "audit_video_identity", face)
+    original_split = tasks.split_sequence_video
+
+    def split(*args):
+        assert sequence.scenes[0].video_path == str(sequence.root / "shot-1.mp4")
+        sequence.db.commit.assert_not_called()
+        original_split(*args)
+
+    monkeypatch.setattr(tasks, "split_sequence_video", split)
+    assert sequence.run(provider="seedance_api")["status"] == "completed"
+    assert assets == [["Alice", "Bob"]]
+    assert len(requests) == 1
+    assert [item["scene_number"] for item in requests[0].shot_plan["shots"]] == [1, 2]
+    assert len(reviews) == 2
+    for payload, reference in reviews:
+        assert reference is None
+        assert payload["shot_plan"]["sequence_level"] is True
+        assert payload["shot_plan"]["multi_shot"] is True
+        assert [item["scene_number"] for item in payload["sequence_shots"]] == [1, 2]
+        assert payload.get("visible_characters") == []
+        assert not payload.get("dialogue") and not payload.get("story_contract")
+    assert [call.args[1] for call in face.call_args_list] == ["Alice.png", "Bob.png"]
+    sequence.db.commit.assert_called_once()

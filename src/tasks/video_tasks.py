@@ -1880,8 +1880,9 @@ def _multimodal_references_for_sequence(
     }
 
 
-def _sequence_context_for_scene(scene: Scene, project_id: int, db) -> dict:
-    scenes = db.query(Scene).filter(Scene.project_id == project_id).order_by(Scene.scene_number).all()
+def _sequence_context_for_scene(scene: Scene, project_id: int, db, *, scenes: list[Scene] | None = None) -> dict:
+    if scenes is None:
+        scenes = db.query(Scene).filter(Scene.project_id == project_id).order_by(Scene.scene_number).all()
     context = build_sequence_context(
         scenes,
         scene.scene_number,
@@ -1897,6 +1898,31 @@ def _sequence_context_for_scene(scene: Scene, project_id: int, db) -> dict:
                 spatial_contracts[str(sequence_scene.scene_number)] = contract
     context["spatial_contracts"] = spatial_contracts
     return context
+
+
+def _sequence_source_review_payload(scenes: list[Scene], timeline: list[dict], project_id: int) -> dict:
+    """Describe intentional cuts without imposing the first actor or action on every frame."""
+    if [s.scene_number for s in scenes] != [item.get("scene_number") for item in timeline]:
+        raise ValueError("Sequence shots do not match the selected timeline")
+    shots = [
+        {
+            **timing,
+            "character": scene.character_name or "",
+            "description": (scene.visual_description or scene.image_prompt or "")[:280],
+            "dialogue": (scene.dialogue or "")[:180],
+        }
+        for scene, timing in zip(scenes, timeline)
+    ]
+    return {
+        "scene_number": scenes[0].scene_number,
+        "description": "A multi-shot sequence. Follow the timed shots. Changes of cast at planned cuts are expected.",
+        "dialogue": "",
+        "sequence_shots": shots,
+        "visible_characters": [],
+        "platform_aesthetic_contract": VisualStyleAssetService().platform_aesthetic_contract(project_id),
+        "shot_plan": {"shot_role": "sequence", "multi_shot": True, "sequence_level": True,
+                      "target_duration_seconds": timeline[-1]["end_seconds"]},
+    }
 
 
 def _scene_end_frame_path(project_id: int, scene_id: int) -> str:
@@ -2866,7 +2892,7 @@ def _review_final_video_after_postprocess(
     """Review the final normalized clip before accepting it for composition."""
     reviewer = GenerationReviewService()
     scene_payload = review_payload if review_payload is not None else _scene_review_payload(scene, project_id, db)
-    shot_plan_payload = shot_plan.as_dict() if shot_plan else None
+    shot_plan_payload = scene_payload.get("shot_plan") or (shot_plan.as_dict() if shot_plan else None)
     review_scene_payload = {**scene_payload, "shot_plan": shot_plan_payload}
     review_path = Path(video_path).with_suffix(".final_review.json")
     technical_metrics = video_candidate_metrics(video_path)
@@ -2886,7 +2912,7 @@ def _review_final_video_after_postprocess(
         technical_metrics["driving_motion_reference"] = union_reference.motion_review(
             video_path, technical_metrics, contract, final=True,
         )
-    first_frame_only = bool(tracks or union_mode) or (
+    first_frame_only = bool(tracks or union_mode or scene_payload.get("sequence_shots")) or (
         isinstance(provider_metadata, dict) and provider_metadata.get("provider_name") == "local_omni"
     )
     end_frame_reference = None if first_frame_only else _scene_end_frame_path(project_id, scene.id)
@@ -3719,19 +3745,24 @@ def _generate_quality_video_candidates(
     repair_action: str | None = None,
     sample_reference: str | None = None,
     selection_path: str | None = None,
+    sequence_review: dict | None = None,
 ) -> tuple[str, dict]:
-    shot_plan_payload = shot_plan.as_dict() if shot_plan else None
+    shot_plan_payload = sequence_review["shot_plan"] if sequence_review else (shot_plan.as_dict() if shot_plan else None)
     budget = video_quality_budget(repair_action, shot_plan_payload)
     max_refinement_passes = max(0, min(budget.refinement_passes, 4))
     strongest_budget = budget
     reviewer = GenerationReviewService()
-    reference = sample_reference if project_id is None else _reference_for_scene(scene, project_id, db)
-    scene_payload = _scene_review_payload(scene, project_id, db)
+    if sequence_review:
+        reference = None
+        scene_payload = sequence_review
+    else:
+        reference = sample_reference if project_id is None else _reference_for_scene(scene, project_id, db)
+        scene_payload = _scene_review_payload(scene, project_id, db)
     base_quality_pipeline = video_quality_pipeline(shot_plan_payload, repair_action)
     candidate_scene = {
         "scene_number": scene.scene_number,
-        "description": scene.visual_description,
-        "dialogue": scene.dialogue,
+        "description": scene_payload.get("description", scene.visual_description),
+        "dialogue": scene_payload.get("dialogue", scene.dialogue),
         "repair_action": repair_action,
         "visible_characters": scene_payload.get("visible_characters", []),
         "identity_contrast_matrix": scene_payload.get("identity_contrast_matrix", {}),
@@ -4097,6 +4128,7 @@ def generate_video_task(
             raise ValueError("Diagnostic keyframes are preview-only; regenerate the scene image before production video generation")
         motion_tracks.require_scene_opening(scene)
         selected = False
+        source_scene_ids = kwargs.get("_sequence_scene_ids")
         video_path = str(kwargs.get("output_path") or get_scene_video_path(project_id, scene_id))
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "svd_generation"})
 
@@ -4152,6 +4184,8 @@ def generate_video_task(
             end_image = None
             middle_keyframes: list[dict] = []
             sequence_level_requested = _sequence_level_multi_shot_enabled(provider_name, kwargs)
+            if source_scene_ids and not sequence_level_requested:
+                raise ValueError("The provider does not support sequence-level generation")
             local_route = None
             local_routes = ()
             if provider_name == "local_comfyui":
@@ -4346,10 +4380,20 @@ def generate_video_task(
                 ])
             provider_ref["generator"] = video_generator
             sequence_scenes = None
+            sequence_review = None
             if sequence_level_requested:
                 sequence_scenes = db.query(Scene).filter(
                     Scene.project_id == project_id,
                 ).order_by(Scene.scene_number).all()
+                if source_scene_ids:
+                    selected_ids = set(source_scene_ids)
+                    sequence_scenes = [s for s in sequence_scenes if s.id in selected_ids]
+                    if [s.id for s in sequence_scenes] != source_scene_ids:
+                        raise ValueError("Sequence scene selection changed before generation")
+                    if len(sequence_scenes) > 1:
+                        sequence_review = _sequence_source_review_payload(
+                            sequence_scenes, option("SEQUENCE_TIMELINE"), project_id,
+                        )
                 if any(ltx_union.independent_scene(item) for item in sequence_scenes):
                     raise ValueError("运动轨迹和参考视频控制镜头不支持合并生成")
                 multimodal_refs = _multimodal_references_for_sequence(
@@ -4368,7 +4412,9 @@ def generate_video_task(
                     )
             if isinstance(video_generator, _ComfyVideoGenerator):
                 video_generator.with_multimodal_references(**multimodal_refs)
-                video_generator.with_sequence_context(_sequence_context_for_scene(scene, project_id, db))
+                video_generator.with_sequence_context(_sequence_context_for_scene(
+                    scene, project_id, db, scenes=sequence_scenes,
+                ))
                 binding_scenes = sequence_scenes or [scene]
                 video_generator.with_character_reference_bindings(
                     _character_reference_bindings_for_scenes(
@@ -4392,6 +4438,7 @@ def generate_video_task(
                 shot_plan=shot_plan,
                 repair_action=repair_action,
                 selection_path=str(staging),
+                sequence_review=sequence_review,
             )
             selected = True
             normalized_path = str(staging.with_suffix(".normalized.mp4"))
@@ -4428,8 +4475,9 @@ def generate_video_task(
                 project_id,
                 db,
                 quality_report=quality_report,
-                reference=_reference_for_scene(scene, project_id, db),
+                reference=None if sequence_review else _reference_for_scene(scene, project_id, db),
                 shot_plan=shot_plan,
+                review_payload=sequence_review,
             )
             result_path = normalized
             quality_report["promoted_path"] = result_path
@@ -4478,7 +4526,7 @@ def generate_video_task(
                 staging.with_suffix(".quality.json").unlink(missing_ok=True)
             logger.info("Published reviewed video for scene {} at {}", scene_id, video_path)
         except Exception as exc:
-            if (selected or ltx_union.independent_scene(scene)
+            if (selected or source_scene_ids or ltx_union.independent_scene(scene)
                     or not _draft_fallback_allowed(exc, locals().get("video_generator"))):
                 raise
             duration = get_draft_media_service().estimate_dialogue_duration(scene.dialogue or "")
@@ -4495,8 +4543,11 @@ def generate_video_task(
                 fps=kwargs.get("fps", 24),
             )
 
-        scene.video_path = result_path
-        db.commit()
+        # The parent publishes every cut in one batch. A temporary source
+        # must never be visible as scene one's production clip.
+        if not source_scene_ids:
+            scene.video_path = result_path
+            db.commit()
 
         logger.info("Video generation completed: scene_id={}, path={}", scene_id, result_path)
         return {"scene_id": scene_id, "video_path": result_path, "status": "completed"}
@@ -4523,7 +4574,6 @@ def generate_sequence_video_task(
     sequence_path: Path | None = None
     temporary_source: Path | None = None
     sequence_manifest: dict | None = None
-    previous_video_paths: dict[int, str | None] = {}
     staging_paths: list[Path] = []
     try:
         scenes = db.query(Scene).filter(
@@ -4538,7 +4588,6 @@ def generate_sequence_video_task(
             raise ValueError("Every sequence scene needs a generated keyframe")
         if any(is_diagnostic_media(scene.image_path) for scene in scenes):
             raise ValueError("Diagnostic keyframes are preview-only; regenerate affected scene images before sequence generation")
-        previous_video_paths = {scene.id: scene.video_path for scene in scenes}
 
         provider_name = _configured_video_provider_name(kwargs)
         sequence_duration = _sequence_duration_seconds(provider_name, kwargs)
@@ -4588,7 +4637,9 @@ def generate_sequence_video_task(
             "sequence_level_multi_shot": True,
             "request_mode": kwargs.get("request_mode") or "multi_shot",
             "output_path": str(sequence_path),
+            "_sequence_scene_ids": [scene.id for scene in scenes],
             "DURATION_SECONDS": sequence_duration,
+            "duration_seconds": sequence_duration,
             "sequence_timeline": [segment.as_dict() for segment in segments],
         })
         last_sequence_event_at = 0.0
@@ -4781,12 +4832,6 @@ def generate_sequence_video_task(
             except OSError:
                 logger.warning("Could not persist failed sequence manifest for {}", sequence_path)
         db.rollback()
-        if previous_video_paths:
-            for scene_id, video_path in previous_video_paths.items():
-                scene = db.query(Scene).filter(Scene.id == scene_id).first()
-                if scene:
-                    scene.video_path = video_path
-            db.commit()
         raise
     finally:
         # A prefix glob for sequence_42 would also remove sequence_420 and

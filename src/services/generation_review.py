@@ -967,6 +967,11 @@ class LlamaCppReviewer:
                 "when dialogue exists also assess visible_mouth_articulation and speech_timing. "
                 "Do not claim phoneme-accurate lip sync from still frames."
             )
+            if isinstance(review_scene, dict) and review_scene.get("sequence_shots"):
+                instruction += (
+                    " Match each frame to its timed scene_number. Cuts and cast changes specified by "
+                    "sequence_shots are expected. Judge identity within each shot and for recurring characters."
+                )
             if isinstance(review_scene, dict) and _requires_character_distinctiveness(review_scene):
                 instruction += (
                     " For character_distinctiveness_scores assess face_geometry_separation, "
@@ -1378,6 +1383,14 @@ class GenerationReviewService:
                     "position",
                     "opening" if index == 0 else "ending" if index == len(frames) - 1 else "middle",
                 )
+            sequence = scene.get("sequence_shots") or []
+            if sequence:
+                for frame in frames:
+                    shot = next((item for item in sequence
+                                 if item["start_seconds"] <= frame["timestamp"] < item["end_seconds"]), None)
+                    if shot is None:
+                        raise ReviewError("Sample timestamp is outside the requested sequence timeline")
+                    frame["scene_number"] = shot["scene_number"]
             report["frames"] = frames
             report["sampling_contract"] = {
                 "strategy": "uniform_time_distributed",
@@ -1428,8 +1441,14 @@ class GenerationReviewService:
                     if isinstance(plan, dict) and plan.get("shot_role") != "final_composed_short_drama":
                         review_scene["shot_plan"] = {key: plan[key] for key in (
                             "shot_role", "framing", "camera_movement", "action_intensity",
-                            "required_engine_capabilities", "visible_character_count",
+                            "required_engine_capabilities", "visible_character_count", "sequence_level", "multi_shot",
                         ) if key in plan}
+                    if sequence:
+                        sampled_numbers = {frame["scene_number"] for frame in batch}
+                        review_scene["sequence_shots"] = [
+                            item for item in sequence if item["scene_number"] in sampled_numbers
+                        ]
+                        review_scene["scene_number"] = batch[0]["scene_number"]
                     review_scene["visible_characters"] = [
                         {
                             key: item.get(key)
@@ -1488,6 +1507,7 @@ class GenerationReviewService:
                     "Temporal consistency must check whether the same characters keep stable faces, hair, wardrobe, body shape, and relative positions; "
                     "whether motion progresses plausibly without flicker, warping, sudden missing or extra "
                     "people, or unrelated camera jumps; and whether action continuity matches the scene. "
+                    "For sequence_shots, match each sample to its timed scene_number and allow planned cast changes at cuts. "
                     "The supplied frames are chronological evidence from one time window: compare the first, middle, "
                     "and last frame rather than judging a single still. Use timestamp and position metadata to identify "
                     "opening, middle, and ending evidence. Adjacent temporal context images may appear before or after "

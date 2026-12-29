@@ -831,3 +831,36 @@ def test_llama_cpp_reviewer_recovers_partial_frame_json_as_failing_review():
     assert recovered.facial_identity.score == 0
     assert recovered.reviewed_frames == [3, 4]
     assert recovered.issues[-1].scene_number == 7
+
+
+def test_sequence_local_review_describes_only_shots_shown_in_current_window(tmp_path, monkeypatch):
+    video = tmp_path / "sequence.mp4"
+    video.write_bytes(b"video")
+    frames = [{"index": i, "timestamp": float(i), "path": str(tmp_path / f"{i}.jpg")} for i in range(4)]
+    monkeypatch.setattr(GenerationReviewService, "sample_frames", lambda *args: frames)
+    scene = {
+        "scene_number": 1, "description": "Timed cuts", "dialogue": "",
+        "shot_plan": {"shot_role": "sequence", "multi_shot": True, "sequence_level": True},
+        "sequence_shots": [
+            {"scene_number": i + 1, "start_seconds": i, "end_seconds": i + 1,
+             "description": name, "character": name}
+            for i, name in enumerate(("Alice", "Bob", "Carol", "David"))
+        ],
+    }
+    data = {key: {"score": 5, "evidence": "Actors enter and leave at expected shot boundaries"} for key in (
+        "story_match", "composition", "aesthetic_quality", "visual_integrity", "facial_identity",
+        "identity_consistency", "temporal_consistency")}
+    reviewer = LlamaCppReviewer()
+    reviewer.evaluate = Mock(side_effect=[
+        FrameReview(**data, reviewed_frames=indices, issues=[]) for indices in ([0, 1], [2, 3])
+    ])
+    report = GenerationReviewService(reviewer).review_video(str(video), scene, tmp_path / "review.json")
+    assert report["status"] != "error"
+    assert report["scene"]["sequence_shots"] == scene["sequence_shots"]
+    for call, names in zip(reviewer.evaluate.call_args_list, (["Alice", "Bob"], ["Carol", "David"])):
+        payload = call.args[1]
+        assert payload["scene"]["shot_plan"]["sequence_level"] is True
+        assert [s["character"] for s in payload["scene"]["sequence_shots"]] == names
+        assert [f["scene_number"] for f in payload["frames"]] == [
+            s["scene_number"] for s in payload["scene"]["sequence_shots"]
+        ]
