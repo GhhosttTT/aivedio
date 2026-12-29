@@ -108,3 +108,32 @@ def test_project_to_reaction_shot(client, db_session, monkeypatch, tmp_path):
     assert stale.status_code == 200, stale.text
     assert stale.json()["status"] == "failed" and "过期" in stale.json()["error"]
     assert len(jobs) == 1
+
+
+@pytest.mark.parametrize("numbers", [["1"], [1, "1"], [True], [1.0]])
+def test_scene_edit_resolves_string_numbers_without_appending_another_shot(client, db_session, monkeypatch, numbers):
+    user = User(username="editor", email="editor@example.com", hashed_password="x")
+    db_session.add(user)
+    db_session.commit()
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_user, lambda: user)
+    created = client.post("/api/projects", json={"name": "导入旧脚本", "theme": "悬疑"})
+    pid = created.json()["id"]
+    project = db_session.get(Project, pid)
+    original = json.dumps({"scenes": [
+        {"scene_number": number, "description": "旧镜头", "visual_description": "旧镜头", "characters": []}
+        for number in numbers
+    ]})
+    project.script = original
+    scene = Scene(project_id=pid, scene_number=1, visual_description="旧镜头", image_path="keep.png")
+    db_session.add(scene)
+    db_session.commit()
+    response = client.put(f"/api/projects/{pid}/scenes/1", json={"visual_description": "新镜头", "characters": []})
+    db_session.expire_all()
+    if numbers == ["1"]:
+        assert response.status_code == 200, response.text
+        item, = json.loads(project.script)["scenes"]
+        assert type(item["scene_number"]) is int
+        assert item["description"] == item["visual_description"] == scene.visual_description == "新镜头"
+    else:
+        assert response.status_code == 409
+        assert project.script == original and scene.image_path == "keep.png"

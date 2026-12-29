@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+from src.services.scene_context import current_item, index_scenes, script_payload
 from src.database.database import get_db
 from src.database.models import Project, Scene, Task, TaskStatus
 from src.services.generation_review import (
@@ -16,12 +17,8 @@ from src.utils.storage import storage_manager
 
 
 def current_story(project, scenes):
-    original = json.loads(project.script) if project.script else {}
-    original_scene_map = {
-        int(item.get("scene_number")): item
-        for item in (original.get("scenes") or [])
-        if isinstance(item, dict) and str(item.get("scene_number", "")).isdigit()
-    }
+    original = script_payload(project)
+    original_scene_map = index_scenes(original)
     scene_fields = (
         "story_beat", "precondition", "trigger", "obstacle", "single_action",
         "result_state", "environment", "character_description", "camera",
@@ -39,9 +36,7 @@ def current_story(project, scenes):
         # The database keeps the render-facing description, while the project
         # JSON keeps the causal shooting contract. Review both or the story
         # reviewer will see a sequence of pretty images with no state chain.
-        saved_description = source.get("visual_description") or source.get("description")
-        if saved_description and str(saved_description).strip() != (scene.visual_description or "").strip():
-            source = {}
+        source = current_item(scene, source)
         for field in scene_fields:
             if field in source:
                 item[field] = source[field]

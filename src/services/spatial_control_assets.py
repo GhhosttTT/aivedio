@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.services.scene_context import cast_names, script_scene_map
 from src.database.models import Character, Project, Scene
 from src.services.character_turnaround_album import CharacterTurnaroundAlbumService, PRODUCTION_TURNAROUND_VIEWS
 from src.services.video_director_service import VideoDirectorService
@@ -243,33 +244,10 @@ class SpatialControlAssetService:
         return storage_manager.get_project_path(project_id) / "spatial" / "spatial_asset_pack.json"
 
     def _script_scene_map(self, project: Project) -> dict[int, dict]:
-        if not project.script:
-            return {}
-        try:
-            payload = json.loads(project.script)
-        except (TypeError, ValueError):
-            return {}
-        if not isinstance(payload, dict):
-            return {}
-        result = {}
-        for item in payload.get("scenes", []):
-            if isinstance(item, dict) and isinstance(item.get("scene_number"), int):
-                result[item["scene_number"]] = item
-        return result
+        return script_scene_map(project)
 
     def _visible_character_names(self, scene: Scene, script_scene: dict) -> list[str]:
-        visible = script_scene.get("characters")
-        if visible is None:
-            visible = [scene.character_name] if scene.character_name and scene.character_name in (scene.visual_description or "") else []
-        if isinstance(visible, str):
-            visible = [visible]
-        if not isinstance(visible, list):
-            return []
-        names = []
-        for name in visible:
-            if isinstance(name, str) and name.strip() and name.strip() not in names:
-                names.append(name.strip())
-        return names
+        return cast_names(scene, script_scene)
 
     def _scene_turnaround_controls(
         self,

@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy.orm import Session
 
+from src.services.scene_context import cast_names, current_item, script_scene_map
 from src.config import settings
 from src.database.models import Character, Project, Scene
 from src.services.character_service import get_character_manager
@@ -978,7 +979,7 @@ class ProductionReadinessService:
         reports = []
         invalid_contracts = []
         for scene in scenes:
-            script_scene = script_scenes.get(scene.scene_number, {})
+            script_scene = current_item(scene, script_scenes.get(scene.scene_number))
             visible = self._visible_character_names(scene, script_scene)
             report = service.diagnose(scene.visual_description or "", visible, scene.dialogue or "").to_dict()
             from src.models.shot_specification import ShotSpecification
@@ -1857,33 +1858,10 @@ class ProductionReadinessService:
         }
 
     def _script_scene_map(self, project: Project) -> dict[int, dict]:
-        if not project.script:
-            return {}
-        try:
-            payload = json.loads(project.script)
-        except (TypeError, ValueError):
-            return {}
-        if not isinstance(payload, dict):
-            return {}
-        result = {}
-        for item in payload.get("scenes", []):
-            if isinstance(item, dict) and isinstance(item.get("scene_number"), int):
-                result[item["scene_number"]] = item
-        return result
+        return script_scene_map(project)
 
     def _visible_character_names(self, scene: Scene, script_scene: dict) -> list[str]:
-        visible = script_scene.get("characters")
-        if visible is None:
-            visible = [scene.character_name] if scene.character_name and scene.character_name in (scene.visual_description or "") else []
-        if isinstance(visible, str):
-            visible = [visible]
-        if not isinstance(visible, list):
-            return []
-        names = []
-        for name in visible:
-            if isinstance(name, str) and name.strip() and name.strip() not in names:
-                names.append(name.strip())
-        return names
+        return cast_names(scene, script_scene)
 
     def _missing_identity_fields(self, identity_spec: dict | None) -> list[str]:
         required = FACIAL_FIELDS + ["wardrobe", "identity_anchor", "negative_identity"]

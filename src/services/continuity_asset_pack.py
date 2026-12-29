@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.services.scene_context import current_item, script_scene_map
 from src.database.models import Project, Scene
 from src.models.shot_specification import ShotSpecification
 from src.utils.atomic_json import write_json_atomic
@@ -106,7 +107,7 @@ class ContinuityAssetPackService:
         script_scenes = self._script_scene_map(project)
         scene_items = []
         for scene in sorted(scenes, key=lambda item: item.scene_number):
-            source_item = script_scenes.get(scene.scene_number, {})
+            source_item = current_item(scene, script_scenes.get(scene.scene_number))
             raw_spec = source_item.get("shot_spec") if isinstance(source_item, dict) else None
             spec = ShotSpecification.model_validate(raw_spec) if isinstance(raw_spec, dict) else ShotSpecification()
             assets = [asset.model_dump() for asset in spec.continuity_assets]
@@ -161,19 +162,7 @@ class ContinuityAssetPackService:
 
     @staticmethod
     def _script_scene_map(project: Project) -> dict[int, dict]:
-        if not project.script:
-            return {}
-        try:
-            payload = json.loads(project.script)
-        except (TypeError, ValueError):
-            return {}
-        if not isinstance(payload, dict):
-            return {}
-        return {
-            item["scene_number"]: item
-            for item in payload.get("scenes", [])
-            if isinstance(item, dict) and isinstance(item.get("scene_number"), int)
-        }
+        return script_scene_map(project)
 
     @staticmethod
     def _hash(payload: object) -> str:

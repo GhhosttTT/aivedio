@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+from src.services.scene_context import cast_names, script_scene_map
 from src.database.database import get_db
 from src.database.models import Character, Project, ProjectStatus, Scene, Task as TaskModel
 from src.models.shot_specification import ShotSpecification
@@ -106,14 +107,7 @@ def _prompt_safe_name(name: str, fallback: str = "the character") -> str:
 def _visible_character_names(scene: Scene, project_id: int, db) -> list[str]:
     # Speaker and visible actor may differ, especially in narration and reaction shots.
     project = db.query(Project).filter(Project.id == project_id).first()
-    plan = json.loads(project.script) if project and project.script else {}
-    item = next((s for s in plan.get("scenes", []) if s.get("scene_number") == scene.scene_number), {})
-    visible = item.get("characters")
-    if visible is None:
-        visible = [scene.character_name] if scene.character_name and scene.character_name in scene.visual_description else []
-    if isinstance(visible, str):
-        visible = [visible]
-    return [name for name in visible if isinstance(name, str) and name.strip()]
+    return cast_names(scene, script_scene_map(project).get(scene.scene_number, {}))
 
 
 def _visual_characters(scene: Scene, project_id: int, db) -> list[Character]:

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.services.scene_context import current_item, script_scene_map
 from src.database.models import Project, Scene
 from src.services.repair_queue import build_repair_queue
 from src.services.topic_brief import TopicBriefService
@@ -102,6 +103,10 @@ class StoryRoomQualityService:
         else:
             script_scenes = script_scenes or {}
         ordered = sorted(scenes, key=lambda scene: scene.scene_number)
+        script_scenes = {
+            scene.scene_number: current_item(scene, script_scenes[scene.scene_number])
+            for scene in ordered if scene.scene_number in script_scenes
+        }
         scene_texts = [self._scene_text(scene, script_scenes.get(scene.scene_number, {})) for scene in ordered]
         full_text = " ".join(scene_texts)
         early_text = " ".join(scene_texts[:2])
@@ -369,20 +374,7 @@ class StoryRoomQualityService:
         return payload
 
     def _script_scene_map(self, project: Project) -> dict[int, dict]:
-        if not project.script:
-            return {}
-        try:
-            import json
-            payload = json.loads(project.script)
-        except (TypeError, ValueError):
-            return {}
-        if not isinstance(payload, dict):
-            return {}
-        return {
-            item["scene_number"]: item
-            for item in payload.get("scenes", [])
-            if isinstance(item, dict) and isinstance(item.get("scene_number"), int)
-        }
+        return script_scene_map(project)
 
     def _scene_text(self, scene: Scene, script_scene: dict) -> str:
         parts = [

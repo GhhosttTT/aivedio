@@ -14,6 +14,7 @@ from math import ceil, gcd, isfinite
 from pathlib import Path
 from uuid import uuid4
 
+from src.services.scene_context import current_scene
 from src.config import settings
 from src.database.database import get_db
 from src.database.models import Character, Project, Scene, Task, TaskStatus
@@ -1451,24 +1452,7 @@ def _attach_face_identity_evidence(metrics: dict, video_path: str, reference: st
 def _current_scene_story_contract(scene: Scene, project_id: int, db) -> dict:
     """Use saved story fields only when they still describe this scene."""
     project = db.query(Project).filter(Project.id == project_id).first()
-    if not project or not project.script:
-        return {}
-    try:
-        script = json.loads(project.script)
-    except (TypeError, ValueError):
-        return {}
-    if not isinstance(script, dict) or not isinstance(script.get("scenes"), list):
-        return {}
-    matches = [item for item in script["scenes"] if isinstance(item, dict)
-               and str(item.get("scene_number")) == str(scene.scene_number)]
-    if len(matches) != 1:
-        return {}
-    item = matches[0]
-    description = item.get("visual_description") or item.get("description")
-    if not isinstance(description, str) or description.strip() != (scene.visual_description or "").strip():
-        return {}
-    if str(item.get("dialogue") or "").strip() != str(scene.dialogue or "").strip():
-        return {}
+    item = current_scene(scene, project, require_description=True)
     return {key: item[key] for key in ("precondition", "trigger", "obstacle", "single_action", "result_state", "speaker")
             if isinstance(item.get(key), str) and item[key].strip()}
 

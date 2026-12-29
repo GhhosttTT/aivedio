@@ -14,7 +14,6 @@ import json
 import tempfile
 import os
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
 
 from src.api.schemas import (
     ProjectCreate,
@@ -2829,10 +2828,17 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
     script_items = script.get("scenes", []) if isinstance(script, dict) else []
     if not isinstance(script, dict) or not isinstance(script_items, list):
         raise HTTPException(409, "项目脚本数据损坏，无法安全编辑分镜")
-    script_item = next(
-        (item for item in script_items if isinstance(item, dict) and item.get("scene_number") == scene_number),
-        None,
-    )
+    from src.services.scene_context import parse_scene_number
+    matches = [
+        item for item in script_items if isinstance(item, dict)
+        and parse_scene_number(item.get("scene_number")) == scene_number
+    ]
+    if len(matches) > 1 or any(
+        isinstance(item, dict) and item.get("scene_number") == scene_number
+        and type(item["scene_number"]) is not int for item in script_items
+    ):
+        raise HTTPException(409, "分镜编号重复或无效，无法安全编辑分镜")
+    script_item = matches[0] if matches else None
     old_script = project.script
     old_spec = (script_item or {}).get("shot_spec") or {}
     try:
@@ -2946,7 +2952,10 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             # must not silently send its old motivation or action to the renderer.
             for field in ("precondition", "trigger", "obstacle", "single_action", "result_state"):
                 script_item.pop(field, None)
+        if "visual_description" in script_item:
+            script_item["visual_description"] = scene.visual_description
         script_item.update(
+            scene_number=scene_number,
             description=scene.visual_description,
             dialogue=scene.dialogue,
             speaker=scene.character_name,

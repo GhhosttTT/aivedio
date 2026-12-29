@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 
 from src.models.shot_specification import MotionTrack
+from src.services.scene_context import current_scene
 
 PROFILE = "ltx_2_5_motion_tracks"
 CONTROL = "motion_tracks_json"
@@ -29,11 +30,7 @@ def require_scene_opening(scene):
     path = getattr(scene, "image_path", None)
     if not path or not Path(path).is_file():
         raise ValueError("运动轨迹缺少首帧，请重新生成首帧并确认轨迹")
-    script = getattr(getattr(scene, "project", None), "script", None)
-    if not isinstance(script, str):
-        return
-    item = next((item for item in json.loads(script).get("scenes", [])
-                 if isinstance(item, dict) and item.get("scene_number") == scene.scene_number), {})
+    item = current_scene(scene, getattr(scene, "project", None))
     expected = item.get("motion_track_opening_sha256")
     if expected:
         from src.services.generation_review import file_hash

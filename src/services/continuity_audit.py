@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 
+from src.services.scene_context import cast_names, script_scene_map
 from src.services.video_director_service import VideoDirectorService
 
 
@@ -157,23 +157,10 @@ class ContinuityAuditService:
         return ContinuityAuditReport(status, len(pairs), issues, pairs)
 
     def _script_scene_map(self, project) -> dict[int, dict]:
-        try:
-            payload = json.loads(project.script or "{}")
-        except (TypeError, ValueError):
-            return {}
-        return {
-            item["scene_number"]: item
-            for item in payload.get("scenes", [])
-            if isinstance(item, dict) and isinstance(item.get("scene_number"), int)
-        } if isinstance(payload, dict) else {}
+        return script_scene_map(project)
 
     def _visible_characters(self, scene, script_scene: dict) -> list[str]:
-        values = script_scene.get("characters")
-        if isinstance(values, str):
-            values = [values]
-        if not isinstance(values, list):
-            values = [getattr(scene, "character_name", None)]
-        return list(dict.fromkeys(str(value).strip() for value in values if str(value or "").strip()))
+        return cast_names(scene, script_scene)
 
     def _location(self, scene, script_scene: dict) -> str:
         return str(
