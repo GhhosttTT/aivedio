@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -45,8 +46,8 @@ class SequenceTimelineAuditService:
     RELATIVE_TOLERANCE = 0.05
 
     def audit(self, planned: Iterable[dict], actual: Iterable[dict]) -> SequenceTimelineAuditReport:
-        planned_list = [dict(item) for item in planned or [] if isinstance(item, dict)]
-        actual_list = [dict(item) for item in actual or [] if isinstance(item, dict)]
+        planned_list = [dict(item) if isinstance(item, dict) else {} for item in planned or []]
+        actual_list = [dict(item) if isinstance(item, dict) else {} for item in actual or []]
         if not planned_list and not actual_list:
             return SequenceTimelineAuditReport("not_applicable", 0, 0, [], [])
         issues: list[dict[str, Any]] = []
@@ -61,7 +62,7 @@ class SequenceTimelineAuditService:
         for index, expected in enumerate(planned_list):
             observed = actual_list[index] if index < len(actual_list) else {}
             scene_number = expected.get("scene_number")
-            if observed and observed.get("scene_number") != scene_number:
+            if observed and (type(observed.get("scene_number")) is not int or observed.get("scene_number") != scene_number):
                 issues.append({
                     "severity": "high",
                     "code": "segment_scene_order_mismatch",
@@ -100,14 +101,14 @@ class SequenceTimelineAuditService:
                     "scene_number": scene_number,
                     "message": "published segment temporal evidence is missing",
                 })
-            elif observed.get("temporal_sample_evidence") == "insufficient":
+            elif observed.get("temporal_sample_evidence") != "sufficient":
                 issues.append({
                     "severity": "high",
                     "code": "segment_temporal_evidence_insufficient",
                     "scene_number": scene_number,
                     "message": "published segment has insufficient temporal evidence",
                 })
-            if expected_duration is None or actual_duration is None:
+            if not expected_duration or not actual_duration:
                 issues.append({
                     "severity": "high",
                     "code": "segment_duration_unavailable",
@@ -135,11 +136,17 @@ class SequenceTimelineAuditService:
     ) -> None:
         """Reject gaps, overlaps, and malformed ranges before comparing media."""
         previous_end = None
+        seen = set()
         for index, item in enumerate(planned):
             start = self._number(item.get("start_seconds"))
             end = self._number(item.get("end_seconds"))
             duration = self._number(item.get("duration_seconds"))
             scene_number = item.get("scene_number")
+            if type(scene_number) is not int or scene_number <= 0 or scene_number in seen:
+                issues.append({"severity": "high", "code": "invalid_planned_scene_number",
+                               "message": "planned scene numbers must be unique positive integers"})
+            else:
+                seen.add(scene_number)
             if start is None or end is None or end <= start:
                 issues.append({
                     "severity": "high",
@@ -148,21 +155,21 @@ class SequenceTimelineAuditService:
                     "message": f"planned scene {scene_number} has an invalid time range",
                 })
                 continue
-            if duration is None or abs((end - start) - duration) > self.TOLERANCE_SECONDS:
+            if duration is None or abs((end - start) - duration) > 1e-9:
                 issues.append({
                     "severity": "high",
                     "code": "planned_boundary_duration_mismatch",
                     "scene_number": scene_number,
                     "message": f"planned scene {scene_number} range does not match its duration",
                 })
-            if index == 0 and abs(start) > self.TOLERANCE_SECONDS:
+            if index == 0 and abs(start) > 1e-9:
                 issues.append({
                     "severity": "high",
                     "code": "planned_timeline_does_not_start_at_zero",
                     "scene_number": scene_number,
                     "message": "planned sequence timeline must start at 0 seconds",
                 })
-            if previous_end is not None and abs(start - previous_end) > self.TOLERANCE_SECONDS:
+            if previous_end is not None and abs(start - previous_end) > 1e-9:
                 code = "planned_timeline_gap" if start > previous_end else "planned_timeline_overlap"
                 issues.append({
                     "severity": "high",
@@ -176,8 +183,10 @@ class SequenceTimelineAuditService:
             previous_end = end
 
     def _number(self, value) -> float | None:
+        if isinstance(value, bool):
+            return None
         try:
             result = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
-        return result if result >= 0 else None
+        return result if math.isfinite(result) and result >= 0 else None

@@ -102,3 +102,25 @@ def test_sequence_timeline_audit_rejects_published_scene_reordering():
 
     assert report.status == "needs_review"
     assert sum(issue["code"] == "segment_scene_order_mismatch" for issue in report.issues) == 2
+
+
+def test_invalid_or_incomplete_timing_cannot_be_marked_as_published():
+    service = SequenceTimelineAuditService()
+    actual = {"scene_number": 1, "duration_seconds": 1.0, "status": "available",
+              "temporal_sample_evidence": "sufficient"}
+    for change in ({"duration_seconds": True}, {"scene_number": True}, {"temporal_sample_evidence": "unknown"}):
+        assert service.audit([_planned(1, 1.0)], [{**actual, **change}]).status == "needs_review"
+    for plan in ([_planned(1, 1.0, 0.005)], [_planned(1, float("inf"))],
+                 [_planned(1, 1.0), None], [_planned(True, 1.0)]):
+        assert service.audit(plan, [actual]).status == "needs_review"
+    assert service.audit([_planned(1, 1.0)], [actual, "invalid"]).status == "needs_review"
+
+
+def test_timing_tolerance_for_media_does_not_mask_plan_gaps_or_duplicate_scene_ids():
+    actual = {"scene_number": 1, "duration_seconds": 1.0, "status": "available",
+              "temporal_sample_evidence": "sufficient"}
+    for number, start in ((1, 1), (2, 1.02), (2, 0.98)):
+        report = SequenceTimelineAuditService().audit(
+            [_planned(1, 1), _planned(number, 1, start)], [actual, {**actual, "scene_number": number}],
+        )
+        assert report.status == "needs_review"

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import math
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Iterable
+
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,10 @@ def build_sequence_context(
         (_to_sequence_shot(scene) for scene in scenes),
         key=lambda shot: shot.scene_number,
     )
+    if len({item.scene_number for item in ordered}) != len(ordered):
+        raise ValueError("Sequence contains duplicate scene numbers")
+    if type(current_scene_number) is not int or current_scene_number <= 0:
+        raise ValueError("Scene number must be a positive integer")
     current_index = next(
         (index for index, shot in enumerate(ordered) if shot.scene_number == current_scene_number),
         None,
@@ -103,57 +109,101 @@ def build_sequence_context(
     )
 
 
+def _milliseconds(value, label: str, rounding=ROUND_CEILING, *, allow_zero=False) -> int:
+    try:
+        seconds = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{label} must be finite and positive") from None
+    if (not seconds.is_finite() or seconds < 0 or (not allow_zero and not seconds)
+            or seconds > 10**12):
+        raise ValueError(f"{label} must be finite and positive")
+    return int((seconds * 1000).to_integral_value(rounding=rounding))
+
+
+def allocate_durations(weights: list[int], budget: int, floors: list[int], ceilings: list[int]) -> list[int]:
+    """Allocate integer milliseconds subject to per-shot limits and a fixed sum."""
+    if not weights or not len(weights) == len(floors) == len(ceilings):
+        raise ValueError("Each shot must have a duration and bounds")
+    if (any(w <= 0 or lo <= 0 or hi < lo for w, lo, hi in zip(weights, floors, ceilings))
+            or not sum(floors) <= budget <= sum(ceilings)):
+        raise ValueError("Sequence duration cannot fit the minimum shot lengths and dialogue timing")
+    # Start from the desired lengths. Distribute excess time or remove only
+    # available slack, so clamping a short shot never breaks its lower bound.
+    result = [max(lo, min(hi, weight)) for weight, lo, hi in zip(weights, floors, ceilings)]
+    delta = budget - sum(result)
+    if not delta:
+        return result
+    direction = 1 if delta > 0 else -1
+    remaining = abs(delta)
+    active = list(range(len(weights)))
+    while remaining:
+        total = sum(weights[i] for i in active)
+        capped = []
+        shares = []
+        for i in active:
+            room = ceilings[i] - result[i] if direction > 0 else result[i] - floors[i]
+            whole, remainder = divmod(remaining * weights[i], total)
+            if room <= whole:
+                capped.append((i, room))
+            else:
+                shares.append((i, whole, remainder))
+        if capped:
+            for i, room in capped:
+                result[i] += direction * room
+                remaining -= room
+            active = [i for i, _, _ in shares]
+            continue
+        for i, whole, _ in shares:
+            result[i] += direction * whole
+            remaining -= whole
+        # Largest remainders get the spare milliseconds, breaking ties in scene order.
+        for i, _, _ in sorted(shares, key=lambda row: -row[2])[:remaining]:
+            result[i] += direction
+        break
+    return result
+
+
 def build_sequence_timeline(
     scenes: Iterable[object],
     *,
     max_duration_seconds: float = 30.0,
     default_scene_duration_seconds: float = 4.0,
     minimum_scene_duration_seconds: float = 1.0,
+    exact_duration: bool = False,
 ) -> list[SequenceSegment]:
-    """Allocate a bounded, deterministic timeline for one sequence request.
-
-    Dialogue duration is the strongest signal. Remaining scenes use a stable
-    short-drama default, and the complete timeline is proportionally compressed
-    when it exceeds the provider's maximum instead of silently overflowing the
-    requested 30-second task.
-    """
-    if not math.isfinite(max_duration_seconds) or max_duration_seconds <= 0:
-        raise ValueError("max_duration_seconds must be positive")
-    if (
-        not math.isfinite(default_scene_duration_seconds)
-        or not math.isfinite(minimum_scene_duration_seconds)
-        or default_scene_duration_seconds <= 0
-        or minimum_scene_duration_seconds <= 0
-    ):
-        raise ValueError("scene durations must be positive")
-    shots = sorted((_to_sequence_shot(scene) for scene in scenes), key=lambda item: item.scene_number)
+    """Plan contiguous cuts in milliseconds. Protect recorded lines from trimming."""
+    budget = _milliseconds(max_duration_seconds, "max_duration_seconds", ROUND_FLOOR)
+    default = _milliseconds(default_scene_duration_seconds, "default_scene_duration_seconds")
+    minimum = _milliseconds(minimum_scene_duration_seconds, "minimum_scene_duration_seconds")
+    shots = [(_to_sequence_shot(scene), getattr(scene, "audio_path", None)) for scene in scenes]
+    shots.sort(key=lambda pair: pair[0].scene_number)
     if not shots:
         raise ValueError("At least one scene is required for a sequence timeline")
-    durations: list[float] = []
-    for shot in shots:
-        try:
-            measured = float(shot.duration_seconds) if shot.duration_seconds is not None else 0.0
-        except (TypeError, ValueError):
-            measured = 0.0
-        if not math.isfinite(measured):
-            raise ValueError(f"Scene {shot.scene_number} duration must be finite")
-        duration = measured + 0.3 if measured > 0 else default_scene_duration_seconds
-        durations.append(max(minimum_scene_duration_seconds, duration))
-    total = sum(durations)
-    if total > max_duration_seconds:
-        scale = max_duration_seconds / total
-        durations = [max(minimum_scene_duration_seconds, value * scale) for value in durations]
-        # Re-normalize after minimum floors so the final boundary never exceeds
-        # the provider limit.
-        floored_total = sum(durations)
-        if floored_total > max_duration_seconds:
-            scale = max_duration_seconds / floored_total
-            durations = [value * scale for value in durations]
-    segments: list[SequenceSegment] = []
-    cursor = 0.0
-    for index, (shot, duration) in enumerate(zip(shots, durations)):
-        end = max_duration_seconds if index == len(shots) - 1 and sum(durations) >= max_duration_seconds else cursor + duration
-        segments.append(SequenceSegment(shot.scene_number, round(cursor, 3), round(end, 3)))
+    if len({shot.scene_number for shot, _ in shots}) != len(shots):
+        raise ValueError("Sequence contains duplicate scene numbers")
+    weights, floors, ceilings = [], [], []
+    for shot, audio_path in shots:
+        measured = 0
+        if shot.duration_seconds is not None:
+            measured = _milliseconds(shot.duration_seconds, f"Scene {shot.scene_number} duration", allow_zero=True)
+        recorded = bool(measured and audio_path and shot.dialogue.lower() not in NO_DIALOGUE_MARKERS)
+        floor = max(minimum, measured) if recorded else minimum
+        # Match the composition gate's one-second or 15% trailing pause allowance.
+        if recorded:
+            lower_ms = _milliseconds(shot.duration_seconds, "audio duration", ROUND_FLOOR, allow_zero=True)
+            ceiling = max(lower_ms + 1000, lower_ms * 100 // 85)
+        else:
+            ceiling = budget
+        floors.append(floor)
+        ceilings.append(ceiling)
+        weights.append(max(floor, measured + 300 if measured else default))
+    target = budget if exact_duration else min(budget, sum(weights))
+    durations = allocate_durations(weights, target, floors, ceilings)
+    segments = []
+    cursor = 0
+    for (shot, _), duration in zip(shots, durations):
+        end = cursor + duration
+        segments.append(SequenceSegment(shot.scene_number, cursor / 1000, end / 1000))
         cursor = end
     return segments
 

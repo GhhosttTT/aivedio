@@ -103,8 +103,10 @@ def _sequence_duration_seconds(provider_name: str, kwargs: dict | None = None) -
             getattr(settings, f"{prefix}_MULTI_SHOT_DURATION_SECONDS", 30),
         )
     try:
+        if isinstance(explicit, bool):
+            raise ValueError
         duration = float(explicit)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Sequence duration must be a number between 1 and 30 seconds") from exc
     if not isfinite(duration) or not 1.0 <= duration <= 30.0:
         raise ValueError("Sequence duration must be a number between 1 and 30 seconds")
@@ -1111,16 +1113,20 @@ class _ComfyVideoGenerator:
                 "sequence_level": True,
                 "shots": _bounded_multi_shot_plan(self.sequence_context),
             }
-            if isinstance(sequence_timeline, list) and sequence_timeline:
+            if sequence_timeline is not None:
+                validate_sequence_request_plan(
+                    {**shot_plan_payload, "sequence_timeline": sequence_timeline}, sequence_level=True,
+                )
                 normalized_timeline = [
                     {
-                        "scene_number": item.get("scene_number"),
-                        "start_seconds": round(float(item.get("start_seconds", 0.0)), 3),
-                        "end_seconds": round(float(item.get("end_seconds", 0.0)), 3),
-                        "duration_seconds": round(float(item.get("duration_seconds", 0.0)), 3),
+                        "scene_number": item["scene_number"],
+                        "start_seconds": round(float(item["start_seconds"]), 3),
+                        "end_seconds": round(float(item["end_seconds"]), 3),
+                        "duration_seconds": round(
+                            round(float(item["end_seconds"]), 3) - round(float(item["start_seconds"]), 3), 3
+                        ),
                     }
                     for item in sequence_timeline
-                    if isinstance(item, dict)
                 ]
                 if normalized_timeline:
                     requested_sequence_duration = round(float(duration), 3)
@@ -1132,6 +1138,8 @@ class _ComfyVideoGenerator:
                             requested_sequence_duration - final_item["start_seconds"], 3
                         )
                     shot_plan_payload["sequence_timeline"] = normalized_timeline
+                    for planned_shot, timing in zip(shot_plan_payload["shots"], normalized_timeline):
+                        planned_shot["duration_seconds"] = timing["duration_seconds"]
                     timing_text = "; ".join(
                         f"scene {item['scene_number']} {item['start_seconds']:.3f}-{item['end_seconds']:.3f}s"
                         for item in normalized_timeline
@@ -4603,20 +4611,7 @@ def generate_sequence_video_task(
 
         provider_name = _configured_video_provider_name(kwargs)
         sequence_duration = _sequence_duration_seconds(provider_name, kwargs)
-        segments = build_sequence_timeline(
-            scenes,
-            max_duration_seconds=sequence_duration,
-        )
-        # The provider request is exact-duration. If scene estimates do not
-        # consume the whole request, assign the remaining tail to the final
-        # scene so splitting and provider-side timing use the same contract.
-        if hasattr(segments[-1], "end_seconds") and segments[-1].end_seconds < sequence_duration:
-            final = segments[-1]
-            segments[-1] = type(final)(
-                final.scene_number,
-                final.start_seconds,
-                sequence_duration,
-            )
+        segments = build_sequence_timeline(scenes, max_duration_seconds=sequence_duration, exact_duration=True)
         first_scene = scenes[0]
         provider_kwargs = dict(kwargs)
         requested_sequence_path = provider_kwargs.get("sequence_output_path") or provider_kwargs.get(

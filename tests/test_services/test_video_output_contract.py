@@ -304,3 +304,27 @@ def test_sequence_request_plan_rejects_duration_field_drift():
             },
             sequence_level=True,
         )
+
+
+@pytest.mark.parametrize("index,change", [
+    (0, {"start_seconds": 0.01}), (1, {"start_seconds": 2.001}),
+    (1, {"start_seconds": 1.999}), (0, {"scene_number": True}),
+    (0, {"scene_number": 1.0}), (0, {"start_seconds": False}),
+    (0, {"duration_seconds": 2.005}), (1, {"duration_seconds": float("nan")}),
+])
+def test_sequence_request_has_no_gaps_or_invalid_timing_values(index, change):
+    timeline = [{"scene_number": 1, "start_seconds": 0, "end_seconds": 2},
+                {"scene_number": 2, "start_seconds": 2, "end_seconds": 4}]
+    timeline[index].update(change)
+    with pytest.raises(VideoRequestPlanError):
+        validate_sequence_request_plan({"shots": [{"scene_number": 1}, {"scene_number": 2}],
+                                        "sequence_timeline": timeline}, sequence_level=True)
+
+
+@pytest.mark.parametrize("expected", [float("nan"), 0, True, 4.005])
+def test_sequence_rejects_inexact_or_invalid_request_duration(expected):
+    plan = {"shots": [{"scene_number": 1}], "sequence_timeline": [
+        {"scene_number": 1, "start_seconds": 0, "end_seconds": 4},
+    ]}
+    with pytest.raises(VideoRequestPlanError):
+        validate_sequence_request_plan(plan, sequence_level=True, expected_duration_seconds=expected)

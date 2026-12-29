@@ -56,26 +56,28 @@ def validate_sequence_request_plan(
     for index, item in enumerate(timeline, start=1):
         if not isinstance(item, dict):
             raise VideoRequestPlanError(f"Sequence timeline entry {index} must be an object")
-        if item.get("scene_number") != shots[index - 1].get("scene_number"):
+        if type(item.get("scene_number")) is not int or item["scene_number"] != shots[index - 1]["scene_number"]:
             raise VideoRequestPlanError(f"Sequence timeline entry {index} does not match its shot scene_number")
         start = _finite_number(item.get("start_seconds"))
         end = _finite_number(item.get("end_seconds"))
         if start < 0 or end <= start:
             raise VideoRequestPlanError(f"Sequence timeline entry {index} has invalid start/end seconds")
-        if start < previous_end:
+        if start < previous_end - 1e-9:
             raise VideoRequestPlanError("Sequence timeline overlaps or moves backwards")
+        if start > previous_end + 1e-9:
+            raise VideoRequestPlanError("Sequence timeline must start at zero and contain no gaps")
         declared_duration = item.get("duration_seconds")
         if declared_duration is not None:
             declared = _positive_number(declared_duration)
             actual = end - start
-            if not declared or abs(declared - actual) > 0.01:
+            if not declared or abs(declared - actual) > 1e-9:
                 raise VideoRequestPlanError(
                     f"Sequence timeline entry {index} duration_seconds disagrees with start/end"
                 )
         previous_end = end
     if expected_duration_seconds is not None:
         expected = _positive_number(expected_duration_seconds)
-        if expected and abs(previous_end - expected) > 0.01:
+        if not expected or abs(previous_end - expected) > 1e-9:
             raise VideoRequestPlanError(
                 f"Sequence timeline ends at {previous_end:.3f}s but request duration is {expected:.3f}s"
             )
@@ -262,15 +264,19 @@ def _file_sha256(path: Path) -> str:
 
 def _positive_number(value) -> float:
     try:
+        if isinstance(value, bool):
+            raise ValueError
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return number if math.isfinite(number) and number > 0 else 0.0
 
 
 def _finite_number(value) -> float:
     try:
+        if isinstance(value, bool):
+            raise ValueError
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return -1.0
     return number if math.isfinite(number) else -1.0
