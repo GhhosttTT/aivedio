@@ -2583,6 +2583,8 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
                     bindings.append(
                         f"{audio_tag(audio_index)} is the dialogue or sound reference for scene {item.get('scene_number')}"
                     )
+        elif plan.get("offscreen_dialogue") is True:
+            bindings.append(f"{audio_tag(1)} is offscreen dialogue for timing only. No visible character speaks")
         else:
             bindings.append(f"{audio_tag(1)} onward are dialogue or sound references; keep visible mouth/action timing aligned")
     if bindings:

@@ -407,6 +407,10 @@ def video_quality_pipeline(
     shot_role = None
     if isinstance(shot_plan, dict):
         shot_role = str(shot_plan.get("shot_role") or "").strip() or None
+        if shot_plan.get("empty_insert") is True:
+            shot_role = "establishing"
+        elif shot_plan.get("offscreen_dialogue") is True and shot_role == "dialogue_reaction":
+            shot_role = "emotion_reaction"
     base = VIDEO_PIPELINE_STAGES.get(shot_role or "", VIDEO_PIPELINE_STAGES["dialogue_reaction"])
     stages = list(base["stages"])
     prompt_parts = [base["prompt"]]

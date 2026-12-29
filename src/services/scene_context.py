@@ -89,3 +89,25 @@ def cast_names(scene, item: dict) -> list[str]:
     if not isinstance(visible, list):
         return []
     return list(dict.fromkeys(name.strip() for name in visible if isinstance(name, str) and name.strip()))
+
+
+def dialogue_staging(scene, story: dict, visible: list[dict], binding: dict) -> tuple[str, bool, bool]:
+    """Resolve speaker, offscreen delivery and a deliberately unoccupied insert.
+
+    No loaded character assets does not by itself prove an empty frame. Only a
+    current explicit cast list or a matching storyboard binding can do that.
+    """
+    item = current_scene(scene, getattr(scene, "project", None))
+    people = binding.get("people")
+    cast = [str(person.get("name") or "").strip() for person in visible]
+    if not cast:
+        if isinstance(people, list):
+            cast = [person["name"] for person in people]
+        elif "characters" in item:
+            cast = cast_names(scene, item)
+    empty = not cast and (people == [] or item.get("characters") == [])
+    if not _line(getattr(scene, "dialogue", None)):
+        return "", False, empty
+    speaker = _line(story.get("speaker") or item.get("speaker") or getattr(scene, "character_name", ""))
+    offscreen = empty or bool(speaker and cast and all(cast) and speaker not in cast)
+    return speaker, offscreen, empty

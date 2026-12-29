@@ -50,6 +50,10 @@ def scene_inputs(scene):
     description = (scene.image_prompt or scene.visual_description or "").strip()
     if not description:
         raise ValueError("Missing visual description for scene")
+    if plan.empty_insert:
+        description = "Empty insert. No people enter the frame. " + description
+    elif plan.offscreen_dialogue:
+        description = "Offscreen dialogue. The visible listener stays silent, lips closed. " + description
     prompt = " ".join(
         [
             description,

@@ -295,7 +295,7 @@ def _engine_missing_conditioning_inputs(
     """Return native conditioning inputs unavailable for this exact shot."""
     plan = shot_plan if isinstance(shot_plan, dict) else {}
     profile = str(engine.get("model_profile") or "").strip().lower()
-    has_audio = bool(
+    has_audio = not plan.get("offscreen_dialogue") and bool(
         plan.get("has_performance_audio")
         or str(plan.get("performance_reference_audio") or "").strip()
     )
@@ -335,6 +335,8 @@ def _engine_role_mismatch(engine: dict[str, Any], shot_plan: dict | None) -> str
     if not role:
         return None
     profile = str(engine.get("model_profile") or "").strip().lower()
+    if profile == "hunyuanvideo_avatar" and plan.get("offscreen_dialogue"):
+        return "an audio-driven avatar cannot animate offscreen dialogue"
     allowed_roles = LOCAL_VIDEO_SPECIALIST_ROLE_POLICY.get(profile)
     if allowed_roles is not None and role not in allowed_roles:
         return f"model profile {profile} does not support shot role {role}"

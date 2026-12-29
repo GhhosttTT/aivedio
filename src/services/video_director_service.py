@@ -20,13 +20,13 @@ from typing import Iterable
 from src.config import settings
 from src.models.shot_specification import ShotSpecification
 from src.services.motion_tracks import track_frame_count
+from src.services.scene_context import dialogue_staging
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
+from src.services.storyboard_skill import binding_prompt, scene_binding
 from src.services.screen_direction import SCREEN_NEGATIVE, detail_beat, gaze_lift, prop_beat, screen_direction
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-
-NO_DIALOGUE_MARKERS = {"", "无", "无对白", "没有对白", "none", "null", "n/a", "na", "-"}
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,9 @@ class VideoShotPlan:
     motion_reference_source: dict | None = None
     performance_reference_audio: str = ""
     required_engine_capabilities: list[str] | None = None
+    dialogue_speaker: str = ""
+    offscreen_dialogue: bool = False
+    empty_insert: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -78,6 +81,9 @@ class VideoShotPlan:
             "continuity_priorities": list(self.continuity_priorities or []),
             "shot_spec": self.shot_spec,
             "visible_character_count": self.visible_character_count,
+            "dialogue_speaker": self.dialogue_speaker,
+            "offscreen_dialogue": self.offscreen_dialogue,
+            "empty_insert": self.empty_insert,
             "mid_frame_prompt": self.mid_frame_prompt,
             "temporal_keyframes": [dict(item) for item in (self.temporal_keyframes or [])],
             "motion_reference_video": self.motion_reference_video,
@@ -174,15 +180,13 @@ class VideoDirectorService:
         dialogue = (scene.dialogue or "").strip()
         visible = list(visible_characters or [])
         story = story_contract if isinstance(story_contract, dict) else {}
-        speaker = str(story.get("speaker") or "").strip()
-        cast = [str(item.get("name") or "").strip() for item in visible]
-        known_speaker = bool(cast and all(cast) and speaker.lower() not in NO_DIALOGUE_MARKERS
-                             and dialogue.lower() not in NO_DIALOGUE_MARKERS)
-        listening = known_speaker and speaker not in cast
+        binding = scene_binding(scene)
+        speaker, offscreen, empty_insert = dialogue_staging(scene, story, visible, binding)
+        listening = offscreen and not empty_insert
         raw_spec = getattr(scene, "shot_spec", None)
         specification = ShotSpecification.model_validate(raw_spec) if isinstance(raw_spec, dict) else None
         visual_style = self._visual_style_prompt(project_id)
-        shot_aesthetic = self._shot_aesthetic_profile(scene, visible_count=len(visible))
+        shot_aesthetic = {} if empty_insert else self._shot_aesthetic_profile(scene, visible_count=len(visible))
         if shot_aesthetic.get("prompt"):
             visual_style = self._append_sentence(visual_style, shot_aesthetic["prompt"])
         shot_role = (
@@ -202,12 +206,16 @@ class VideoDirectorService:
             action_intensity = specification.action_intensity
         duration, fps, num_frames = self._timing(scene, dialogue, shot_role, specification)
         audio_duration = getattr(scene, "audio_duration", None)
-        motion, noise = self._motion_params(shot_role, action_intensity)
+        # Preserve the authored role and audio timing, but stage the visible beat.
+        visual_role = shot_role
+        if empty_insert:
+            visual_role = "establishing"
+        elif shot_role == "dialogue_reaction" and (listening or dialogue.lower() in NO_DIALOGUE_MARKERS):
+            visual_role = "emotion_reaction"
+        motion, noise = self._motion_params(visual_role, action_intensity)
         screen = screen_direction(visual, len(visible))
-        from src.services.storyboard_skill import scene_binding
-        binding = scene_binding(scene)
-        spatial_plan = self._spatial_plan(visual if screen else prompt or visual, shot_role, visible, binding)
-        camera_movement = self._camera_movement(shot_role, action_intensity)
+        spatial_plan = self._spatial_plan(visual if screen else prompt or visual, visual_role, visible, binding)
+        camera_movement = self._camera_movement(visual_role, action_intensity)
         if screen:
             camera_movement = "locked camera, preserve the display and eyeline"
         if specification and specification.camera_movement:
@@ -215,11 +223,15 @@ class VideoDirectorService:
         if specification and specification.camera_intensity:
             camera_movement += f" (camera intensity: {specification.camera_intensity})"
         framing = str(spatial_plan.get("shot_scale") or "medium shot")
-        performance_direction = self._performance_direction("emotion_reaction" if listening else shot_role)
+        performance_direction = self._performance_direction(visual_role)
+        if offscreen and specification and specification.performance_reference_audio:
+            raise ValueError("画外音镜头不能用表演音频驱动画内角色，请改用普通配音或移除表演音频")
+        if listening:
+            performance_direction = self._append_sentence(performance_direction, "Silent reaction, lips closed")
         if specification:
             performance_direction = self._append_sentence(performance_direction, specification.direction_text())
-        edit_intent = self._edit_intent(shot_role, action_intensity)
-        continuity_priorities = self._continuity_priorities(shot_role, visible, spatial_plan)
+        edit_intent = self._edit_intent(visual_role, action_intensity)
+        continuity_priorities = self._continuity_priorities(visual_role, visible, spatial_plan)
         if specification:
             continuity_priorities.extend(specification.continuity_constraints)
             spatial_plan["continuity_prompt"] = self._append_sentence(
@@ -227,19 +239,19 @@ class VideoDirectorService:
             )
         director_prompt = self._director_prompt(
             visual or prompt,
-            shot_role,
+            visual_role,
             action_intensity,
             visible,
             spatial_plan,
             visual_style,
-            dialogue="" if listening else dialogue,
+            dialogue="" if offscreen else dialogue,
             camera_movement=camera_movement,
             framing=framing,
             performance_direction=performance_direction,
             edit_intent=edit_intent,
         )
         end_frame_prompt = self._end_frame_prompt(
-            prompt or visual, shot_role, action_intensity, visible, spatial_plan, visual_style,
+            prompt or visual, visual_role, action_intensity, visible, spatial_plan, visual_style,
             camera_movement=camera_movement,
             edit_intent=edit_intent,
         )
@@ -247,7 +259,6 @@ class VideoDirectorService:
             value = story.get(key)
             return value.strip()[:500] if isinstance(value, str) else ""
 
-        from src.services.storyboard_skill import binding_prompt
         if bound := binding_prompt(scene):
             director_prompt = self._append_sentence(director_prompt, bound)
         if ending_bound := binding_prompt(scene, ending=True):
@@ -269,7 +280,7 @@ class VideoDirectorService:
             end_frame_prompt = self._append_sentence(end_frame_prompt, f"End state: {ending}")
         mid_frame_prompt = self._mid_frame_prompt(
             prompt or visual,
-            shot_role,
+            visual_role,
             action_intensity,
             visible,
             spatial_plan,
@@ -280,12 +291,11 @@ class VideoDirectorService:
         if screen:
             mid_frame_prompt = f"{screen}. {mid_frame_prompt}"
         coverage = ""
-        if listening:
+        if empty_insert:
+            coverage = ("Offscreen dialogue. " if offscreen else "") + "Empty insert: no people or speaking faces enter the frame."
+        elif listening:
             coverage = "Offscreen dialogue. Show only the silent listener(s), lips closed. No one enters frame."
-        elif not cast and dialogue.lower() not in NO_DIALOGUE_MARKERS and speaker.lower() not in NO_DIALOGUE_MARKERS:
-            if binding.get("people") == []:
-                coverage = "Offscreen dialogue. Empty insert: no people or speaking faces enter the frame."
-        elif known_speaker:
+        elif speaker and visible:
             coverage = f"Only {speaker} speaks. Keep any other visible mouths closed."
         if coverage:
             director_prompt = f"{coverage} {director_prompt}"
@@ -293,7 +303,7 @@ class VideoDirectorService:
             end_frame_prompt = f"{coverage} {end_frame_prompt}"
         temporal_keyframes = self._temporal_keyframe_plan(
             mid_frame_prompt,
-            shot_role=shot_role,
+            shot_role=visual_role,
             action_intensity=action_intensity,
             duration_seconds=duration,
             performance_intensity=(specification.performance_intensity if specification else None),
@@ -315,7 +325,7 @@ class VideoDirectorService:
                 "; ".join(ending_states + ending_assets + specification.continuity_constraints),
             )
         negative_prompt = self._negative_prompt(project_id, shot_aesthetic)
-        if listening:
+        if listening or empty_insert:
             negative_prompt = f"talking, moving lips, extra faces, people entering frame, {negative_prompt}"
         prop = (
             detail_beat(visual, len(visible), action)
@@ -361,6 +371,9 @@ class VideoDirectorService:
             continuity_priorities=continuity_priorities,
             shot_spec=specification.model_dump() if specification else None,
             visible_character_count=len(visible),
+            dialogue_speaker=speaker,
+            offscreen_dialogue=offscreen,
+            empty_insert=empty_insert,
             mid_frame_prompt=mid_frame_prompt,
             temporal_keyframes=[] if specification and (specification.motion_tracks or specification.union_control) else temporal_keyframes,
             motion_reference_video=(specification.motion_reference_video if specification else ""),

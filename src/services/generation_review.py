@@ -422,6 +422,33 @@ def _requires_video_performance(scene: dict) -> bool:
     return False
 
 
+def performance_features(scene: dict) -> tuple[str, ...]:
+    """Keep reviewer instructions, constrained decoding and acceptance in sync."""
+    if not isinstance(scene, dict):
+        return VIDEO_PERFORMANCE_FEATURES
+    plan = scene.get("shot_plan") if isinstance(scene.get("shot_plan"), dict) else {}
+    if plan.get("empty_insert") is True:
+        return ("action_intent",)
+    dialogue = str(scene.get("dialogue") or plan.get("dialogue") or "").strip()
+    if dialogue.lower() in NO_DIALOGUE_MARKERS or plan.get("offscreen_dialogue") is True:
+        return VIDEO_PERFORMANCE_FEATURES
+    return VIDEO_PERFORMANCE_FEATURES + VIDEO_DIALOGUE_PERFORMANCE_FEATURES
+
+
+def _performance_instruction(scene: dict) -> str:
+    features = performance_features(scene)
+    result = "For video_performance_scores assess " + ", ".join(features) + ". "
+    plan = scene.get("shot_plan") if isinstance(scene, dict) else None
+    if isinstance(plan, dict) and plan.get("empty_insert") is True:
+        return result + "Empty insert. Judge object or environmental motion. Flag any invented people. "
+    if isinstance(plan, dict) and plan.get("offscreen_dialogue") is True:
+        return result + "Offscreen dialogue. Judge the listener's silent reaction. Penalize visible speech. "
+    if "speech_timing" in features:
+        result += ("Only the designated speaker, if named, should articulate. Check mouth changes and pauses across "
+                   "the sampled timestamps. Penalize frozen lips or speech by a listener. ")
+    return result + "Do not claim phoneme-accurate lip sync from still frames. "
+
+
 def video_performance_gate(review: dict, scene: dict) -> dict | None:
     if not _requires_video_performance(scene):
         return None
@@ -429,11 +456,7 @@ def video_performance_gate(review: dict, scene: dict) -> dict | None:
     scores = {}
     missing = []
     min_score = settings.GENERATION_VIDEO_PERFORMANCE_MIN_SCORE
-    dialogue = str(scene.get("dialogue") or "").strip() if isinstance(scene, dict) else ""
-    required_features = list(VIDEO_PERFORMANCE_FEATURES)
-    if dialogue.lower() not in NO_DIALOGUE_MARKERS:
-        required_features.extend(VIDEO_DIALOGUE_PERFORMANCE_FEATURES)
-    for feature in required_features:
+    for feature in performance_features(scene):
         scores[feature] = _feature_score_or_missing(
             supplied,
             feature,
@@ -904,12 +927,8 @@ class LlamaCppReviewer:
             feature_groups = {
                 "video_aesthetic_scores": VIDEO_AESTHETIC_FEATURES,
                 "platform_reference_scores": PLATFORM_REFERENCE_FEATURES,
-                "video_performance_scores": VIDEO_PERFORMANCE_FEATURES,
+                "video_performance_scores": performance_features(review_scene),
             }
-            if isinstance(review_scene, dict) and review_scene.get("dialogue"):
-                feature_groups["video_performance_scores"] = (
-                    *VIDEO_PERFORMANCE_FEATURES, *VIDEO_DIALOGUE_PERFORMANCE_FEATURES,
-                )
             if isinstance(shot_plan, dict) and shot_plan.get("shot_role") == "final_composed_short_drama":
                 feature_groups["episode_continuity_scores"] = EPISODE_CONTINUITY_FEATURES
                 feature_groups["final_composition_finishing_scores"] = FINAL_COMPOSITION_FINISHING_FEATURES
@@ -960,10 +979,7 @@ class LlamaCppReviewer:
                 "color_grade_consistency, phone_readability, motion_smoothness, "
                 "background_stability, artifact_absence. For platform_reference_scores assess "
                 "seed_dance_gap, premium_casting, mobile_frame_value, production_design, "
-                "viewer_scroll_stop_appeal. For video_performance_scores assess "
-                "emotion_readability, gaze_intent, dialogue_reaction, body_language, action_intent; "
-                "when dialogue exists also assess visible_mouth_articulation and speech_timing. "
-                "Do not claim phoneme-accurate lip sync from still frames."
+                "viewer_scroll_stop_appeal. " + _performance_instruction(review_scene)
             )
             if isinstance(review_scene, dict) and review_scene.get("sequence_shots"):
                 instruction += (
@@ -1396,7 +1412,7 @@ class GenerationReviewService:
                     # tokens of staging, reference paths and technical metadata in every window.
                     if isinstance(contract, dict):
                         review_scene["story_contract"] = {
-                            key: contract[key][:220] for key in ("precondition", "single_action", "result_state")
+                            key: contract[key][:220] for key in ("precondition", "single_action", "result_state", "speaker")
                             if isinstance(contract.get(key), str) and contract[key].strip()
                         }
                     plan = scene.get("shot_plan")
@@ -1404,6 +1420,7 @@ class GenerationReviewService:
                         review_scene["shot_plan"] = {key: plan[key] for key in (
                             "shot_role", "framing", "camera_movement", "action_intensity",
                             "required_engine_capabilities", "visible_character_count", "sequence_level", "multi_shot",
+                            "offscreen_dialogue", "dialogue_speaker", "empty_insert",
                         ) if key in plan}
                     if sequence:
                         sampled_numbers = {frame["scene_number"] for frame in batch}
@@ -1445,18 +1462,7 @@ class GenerationReviewService:
                     "face_geometry_separation, hair_separation, wardrobe_separation, role_readability, no_same_face_casting. "
                     "Score each 0-5 across sampled video frames with concrete visual evidence. Penalize same-face casting, "
                     "copied facial geometry, near-identical hairstyles, swapped wardrobe, merged bodies, or unclear role separation. "
-                    "For dialogue, action, reaction, or any shot requiring motion_control or performance_control, "
-                    "even when marked establishing, also return video_performance_scores with these keys: "
-                    "emotion_readability, gaze_intent, dialogue_reaction, body_language, action_intent. "
-                    "Score whether the acting reads as a premium mobile short drama: facial emotion is clear on a phone, "
-                    "eye line/gaze has intent, dialogue reactions match the beat, body language supports the conflict, "
-                    "and action intent is readable without looking frozen, random, theatrical, or disconnected from the scene. "
-                    "When scene.dialogue is non-empty, also return visible_mouth_articulation and speech_timing inside "
-                    "video_performance_scores. visible_mouth_articulation checks that the speaking face shows changing, natural "
-                    "mouth shapes instead of a frozen or randomly moving mouth. speech_timing checks that visible articulation and "
-                    "reaction pauses plausibly follow the supplied dialogue/audio beat across the sampled timestamps. Penalize "
-                    "closed-mouth speech, nonstop mouth motion, delayed reactions, or articulation assigned to the wrong character. "
-                    "These sampled-frame scores are bounded evidence and must not claim phoneme-accurate lip sync. "
+                    + _performance_instruction(review_scene) +
                     "When scene.shot_plan.shot_role is final_composed_short_drama, also return episode_continuity_scores with these keys: "
                     "scene_order_coherence, screen_direction_continuity, character_position_continuity, prop_continuity, cut_smoothness. "
                     "Score whether the final assembled episode keeps coherent shot order, screen direction, actor positions, props, "

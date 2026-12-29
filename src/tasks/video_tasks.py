@@ -952,6 +952,10 @@ class _ComfyVideoGenerator:
             "audios": list(self.reference_audios),
             "continuity_image": self.continuity_reference_image,
         }
+        if (self.shot_plan and self.shot_plan.offscreen_dialogue
+                and getattr(getattr(self.provider, "name", None), "value", "") == "local_comfyui"):
+            # The dialogue is mixed during normalization. Do not animate the listener with it.
+            conditioned_references["audios"] = []
         if active_route and self.shot_plan:
             conditioned_references = _bind_local_engine_conditioning(
                 conditioned_references, self.shot_plan, active_route,
@@ -1178,13 +1182,21 @@ class _ComfyVideoGenerator:
         if (local_video_canvas and self.local_preview and self.shot_plan and not multi_shot
                 and not active_end_image and not active_keyframes
                 and Path(settings.COMFYUI_VIDEO_WORKFLOW_PATH).name == "comfyui_workflow_wan22_ti2v_5b.json"
-                and str(self.scene.dialogue or "").strip() not in ("", "无")):
+                and not self.shot_plan.offscreen_dialogue
+                and str(self.scene.dialogue or "").strip().lower() not in NO_DIALOGUE_MARKERS):
             from src.services.screen_direction import dialogue_preview_motion
             motion = dialogue_preview_motion(self.scene.visual_description or "", self.shot_plan.visible_character_count)
             if motion:
                 prompt = _append_prompt_directive(motion[0], _spatial_prompt_directive(shot_plan_payload))
                 prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
                 negative_prompt = _append_terms(motion[1], pipeline.negative_directive)
+        if local_video_canvas and self.local_preview and self.shot_plan and self.shot_plan.offscreen_dialogue:
+            # The compact screen-action preview may have replaced the full director prompt.
+            if "Offscreen dialogue" not in prompt:
+                instruction = ("Empty insert. No people enter." if self.shot_plan.empty_insert else
+                               "Only the silent listener reacts, lips closed.")
+                prompt = f"Offscreen dialogue. {instruction} {prompt}"
+                negative_prompt = _append_terms(negative_prompt, "talking, moving lips, extra faces")
         workflow = (active_route.get("workflow_path") if active_route else self._provider_setting("WORKFLOW_PATH", "")) or None
         video_width, video_height = settings.GENERATION_WIDTH, settings.GENERATION_HEIGHT
         sampling = pipeline.as_dict()
@@ -1672,7 +1684,12 @@ def _bind_local_engine_conditioning(
             raise ValueError("Union Control 需要明确指定可用的动作驱动视频")
         return {"images": [], "videos": [shot_plan.motion_reference_video], "audios": [], "continuity_image": None}
 
-    audio_reference = str(shot_plan.performance_reference_audio or "").strip()
+    offscreen = getattr(shot_plan, "offscreen_dialogue", False) is True
+    if offscreen:
+        if profile == "hunyuanvideo_avatar":
+            raise ValueError("An audio-driven avatar cannot deliver an offscreen line on a silent listener")
+        result["audios"] = []
+    audio_reference = "" if offscreen else str(shot_plan.performance_reference_audio or "").strip()
     if audio_reference:
         if not Path(audio_reference).is_file():
             raise ValueError(f"Performance reference audio does not exist: {audio_reference}")
@@ -4189,7 +4206,7 @@ def generate_video_task(
                 )
                 route_plan = shot_plan.as_dict()
                 route_plan.update({
-                    "has_performance_audio": bool(
+                    "has_performance_audio": not shot_plan.offscreen_dialogue and bool(
                         str(shot_plan.performance_reference_audio or "").strip()
                         or (scene.audio_path and Path(scene.audio_path).is_file())
                     ),

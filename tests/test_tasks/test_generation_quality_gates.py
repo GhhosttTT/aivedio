@@ -2095,6 +2095,8 @@ def test_seed_dance_profile_reaches_video_review_payload(project_data, monkeypat
 
 def test_video_director_plan_turns_atomic_scene_into_motion_contract(project_data, monkeypatch):
     _, project, scene, _, _ = project_data
+    # This test exercises an on-camera line. The shared fixture otherwise has Bob speaking offscreen.
+    scene.character_name = "Alice"
     scene.dialogue = "你把那封信递给我。"
     scene.visual_description = "Alice reaches across the bar and takes the red letter"
     monkeypatch.setattr("src.services.video_director_service.settings.GENERATION_VIDEO_TARGET_SECONDS", 3.6)

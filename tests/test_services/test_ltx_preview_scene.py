@@ -109,3 +109,14 @@ def test_input_modes_are_unambiguous(args, tmp_path):
     with pytest.raises(SystemExit) as exc:
         cli.main(args + ["--output-dir", str(tmp_path)])
     assert exc.value.code == 2
+
+
+def test_preview_preserves_offscreen_listener_without_a_loaded_character_asset(first_frame):
+    project = Project(script=json.dumps({"scenes": [{
+        "scene_number": 3, "speaker": "林", "characters": ["周"], "description": "周看向窗外", "dialogue": "下雨了",
+    }]}))
+    scene = Scene(project=project, project_id=12, id=9, scene_number=3, visual_description="周看向窗外",
+                  dialogue="下雨了", character_name="林", image_path=str(first_frame))
+    _, prompt, _ = scene_inputs(scene)
+    assert "Offscreen dialogue" in prompt and "lips closed" in prompt
+    assert "exact lip timing" not in prompt and scene.dialogue not in prompt
