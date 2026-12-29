@@ -64,7 +64,7 @@ class ShotStateContinuityService:
         asset_transitions = []
         asset_conflicts = []
         previous_states: dict[str, tuple[int, dict, str]] = {}
-        previous_assets: dict[str | tuple, tuple[int, dict]] = {}
+        previous_assets: dict[tuple, tuple[int, dict]] = {}
 
         for scene in scenes:
             scene_number = scene["scene_number"]
@@ -103,12 +103,18 @@ class ShotStateContinuityService:
             for asset_id, current in _asset_map(scene).items():
                 # Props and wardrobe can return after a cutaway. Spatial facts
                 # are local to the set, so avoid comparisons across locations.
-                kind = current.get("kind") or "other"
+                kind = current.get("kind")
+                if not isinstance(kind, str) or not kind.strip():
+                    kind = "other"
                 spatial = kind in ("environment", "blocking")
                 location = scene.get("location_id") if spatial else None
-                identity = (kind, asset_id, location) if bridge_inserts else asset_id
+                if isinstance(location, str):
+                    location = location.strip() or None
+                elif type(location) is not int:
+                    location = None
+                identity = (kind, asset_id, location)
                 previous = previous_assets.get(identity)
-                bridge = bridge_inserts and (bool(location) if spatial else kind in ("prop", "injury", "wardrobe"))
+                bridge = bridge_inserts and (location is not None if spatial else kind in ("prop", "injury", "wardrobe"))
                 if previous and (previous[0] == scene_number - 1 or bridge):
                     previous_scene, previous_asset = previous
                     previous_end = previous_asset.get("end_state") or {}
