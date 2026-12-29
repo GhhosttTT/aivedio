@@ -211,3 +211,18 @@ def test_damaged_saved_plan_falls_back_to_scene_prompt(broken):
                             scene_number=1, visual_description=item["description"], dialogue="")
     assert scene_binding(scene) == {}
     assert binding_prompt(scene) == ""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_blocking_uses_resolved_locations_when_ids_are_implicit():
+    def shot(number, room, side):
+        return dict(scene_number=number, environment=room, shot_spec={"continuity_assets": [
+            dict(kind="blocking", asset_id="actor", start_state={"side": side}, end_state={"side": side})
+        ]})
+
+    shots = [shot(1, "客厅", "left"), shot(2, "厨房", "right"), shot(3, "客厅", "right")]
+    assert audit_storyboard(shots[:2])["continuity"]["conflicts"] == 0
+    report = audit_storyboard(shots)
+    assert report["continuity"]["conflicts"] == 1
+    assert "1 到 3" in report["gates"][-1]["detail"]
+    assert all("location_id" not in shot for shot in shots)

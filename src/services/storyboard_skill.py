@@ -100,7 +100,14 @@ def audit_storyboard(scenes: list[dict], *, roster=None, source=None) -> dict:
         )
         board = json.loads(proc.stdout)
         from src.services.shot_state_continuity import ShotStateContinuityService
-        continuity = ShotStateContinuityService().assess(scenes, bridge_inserts=True)
+        # Staging also resolves sets from environment assets and descriptions.
+        # Keep those inferred IDs out of the original script and its signatures.
+        bindings = board["production"]["bindings"]
+        resolved = (
+            {**scene, "location_id": binding["location_id"]}
+            for scene, binding in zip(scenes, bindings, strict=True)
+        )
+        continuity = ShotStateContinuityService().assess(resolved, bridge_inserts=True)
         board["continuity"] = continuity["summary"]
         issues = continuity["conflicts"] + continuity["asset_conflicts"]
         if issues:
@@ -110,7 +117,7 @@ def audit_storyboard(scenes: list[dict], *, roster=None, source=None) -> dict:
                 "detail": "；".join(issue["message"] + " " + ", ".join(issue.get("mismatches", {}))
                                     for issue in issues[:12]),
             })
-        for scene, binding in zip(scenes, board["production"]["bindings"], strict=True):
+        for scene, binding in zip(scenes, bindings, strict=True):
             binding["source"] = _signature(scene)
         return board
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
