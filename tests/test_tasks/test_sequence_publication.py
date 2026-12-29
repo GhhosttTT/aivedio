@@ -256,3 +256,108 @@ def test_combined_source_uses_selected_shots_without_publishing_as_first_shot(se
         assert not payload.get("dialogue") and not payload.get("story_contract")
     assert [call.args[1] for call in face.call_args_list] == ["Alice.png", "Bob.png"]
     sequence.db.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("failed_step", ["database", "manifest"])
+def test_publication_failure_recovers_both_videos_and_old_reports(sequence, monkeypatch, failed_step):
+    paths = [Path(s.video_path) for s in sequence.scenes]
+    for path in paths:
+        path.with_suffix(".quality.json").write_text('{"status":"old"}')
+        path.with_suffix(".last_frame.png").write_bytes(b"old frame")
+    if failed_step == "database":
+        sequence.db.commit.side_effect = RuntimeError("database refused commit")
+    else:
+        write_manifest = tasks._write_sequence_manifest
+
+        def fail_completion(path, manifest):
+            if manifest["status"] == "completed":
+                raise OSError("manifest unavailable")
+            return write_manifest(path, manifest)
+
+        monkeypatch.setattr(tasks, "_write_sequence_manifest", fail_completion)
+    with pytest.raises((RuntimeError, OSError), match=failed_step):
+        sequence.run()
+    assert [path.read_bytes() for path in paths] == [b"original-Alice", b"original-Bob"]
+    for path in paths:
+        assert json.loads(path.with_suffix(".quality.json").read_text()) == {"status": "old"}
+        assert path.with_suffix(".last_frame.png").read_bytes() == b"old frame"
+        assert not path.with_suffix(".provider.json").exists()
+    sequence.db.rollback.assert_called_once()
+    if failed_step == "manifest":
+        sequence.db.commit.assert_not_called()
+    manifest = json.loads((sequence.root / "sequence_42.sequence.json").read_text())
+    assert manifest["status"] == "failed"
+    assert "published_video_paths" not in manifest
+    assert not list(sequence.root.glob("*.bak"))
+
+
+def test_progress_outage_after_commit_cannot_reclassify_published_sequence(sequence, monkeypatch):
+    def report(**kwargs):
+        if kwargs["meta"].get("step") == "sequence_completed":
+            raise ConnectionError("result backend offline")
+
+    monkeypatch.setattr(tasks.generate_sequence_video_task, "update_state", report)
+    assert sequence.run()["status"] == "completed"
+    manifest = json.loads((sequence.root / "sequence_42.sequence.json").read_text())
+    assert manifest["status"] == "completed"
+    assert [Path(p).read_bytes() for p in manifest["published_video_paths"]] == [b"new-1", b"new-2"]
+    sequence.db.commit.assert_called_once()
+    sequence.db.rollback.assert_not_called()
+
+
+def test_rollback_and_retake_of_same_shot_are_serialized(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    output = tmp_path / "shot.mp4"
+    output.write_bytes(b"old")
+    shot_a = tmp_path / "first.mp4"
+    shot_b = tmp_path / "next.mp4"
+    shot_a.write_bytes(b"first")
+    shot_b.write_bytes(b"next")
+    shot_b.with_suffix(".quality.json").write_text('{"status":"passed"}')
+    finalizing = Event()
+    waiting = Event()
+    lock = tasks.json_update_lock
+
+    @contextmanager
+    def watch_attempt(path):
+        if finalizing.is_set():
+            # This probe must fail while the earlier publisher can still roll back.
+            with pytest.raises(BlockingIOError):
+                with lock(path, blocking=False):
+                    pass
+            waiting.set()
+        with lock(path):
+            yield
+
+    monkeypatch.setattr(tasks, "json_update_lock", watch_attempt)
+
+    def reject_first():
+        finalizing.set()
+        assert waiting.wait(5)
+        assert output.read_bytes() == b"first"
+        raise RuntimeError("database rollback")
+
+    publish = tasks._publish_sequence_artifacts_atomically
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(publish, [shot_a], [output], finalize=reject_first)
+        assert finalizing.wait(5)
+        second = executor.submit(publish, [shot_b], [output])
+        with pytest.raises(RuntimeError, match="database rollback"):
+            first.result(timeout=10)
+        second.result(timeout=10)
+    assert output.read_bytes() == b"next"
+    assert json.loads(output.with_suffix(".quality.json").read_text())["status"] == "passed"
+    assert not list(tmp_path.glob("*.bak"))
+
+
+def test_publication_rejects_duplicate_or_overlapping_artifacts_before_replacing(tmp_path):
+    paths = [tmp_path / name for name in ("first.mp4", "second.mp4", "published.mp4")]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    for outputs in ([paths[2]] * 2, [paths[2], paths[0]], [paths[2], paths[2].with_suffix(".mov")]):
+        with pytest.raises(ValueError, match="distinct"):
+            tasks._publish_sequence_artifacts_atomically(paths[:2], outputs)
+    assert all(p.read_bytes() == p.name.encode() for p in paths)

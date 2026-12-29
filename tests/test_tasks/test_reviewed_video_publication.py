@@ -199,3 +199,35 @@ def test_motion_repair_reaches_generator_once_per_pass(shot, monkeypatch, explic
     tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(output),
                                   motion_bucket_id=150, noise_aug_strength=.08, repair_action=explicit)
     assert calls == expected
+
+
+def test_single_shot_restores_media_if_database_commit_fails(shot):
+    _, path = shot
+    db = next(tasks.get_db())
+    db.commit.side_effect = RuntimeError("database refused commit")
+    with pytest.raises((ReviewError, RuntimeError), match="database refused commit"):
+        tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(path))
+    assert path.read_bytes() == b"previous"
+    assert json.loads(path.with_suffix(".quality.json").read_text()) == {"original": True}
+    assert path.with_suffix(".last_frame.png").read_bytes() == b"previous frame"
+    assert not path.with_suffix(".provider.json").exists()
+    assert not list(path.parent.glob("*.bak"))
+    db.rollback.assert_called_once()
+
+
+def test_draft_encoder_failure_keeps_previous_publication(shot, monkeypatch):
+    _, path = shot
+    monkeypatch.setattr(tasks, "_build_video_generator", MagicMock(side_effect=OSError("offline")))
+
+    def fail_render(*, output_path, **kwargs):
+        Path(output_path).write_bytes(b"truncated draft")
+        raise RuntimeError("encoder stopped")
+
+    monkeypatch.setattr(tasks, "get_draft_media_service", lambda: SimpleNamespace(
+        generate_video_from_image=fail_render, estimate_dialogue_duration=lambda *_: 2,
+    ))
+    with pytest.raises(RuntimeError, match="encoder stopped"):
+        tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(path))
+    assert path.read_bytes() == b"previous"
+    assert json.loads(path.with_suffix(".quality.json").read_text()) == {"original": True}
+    assert not list(path.parent.glob("*.draft.mp4"))

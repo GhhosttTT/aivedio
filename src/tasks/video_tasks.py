@@ -7,6 +7,8 @@ import hashlib
 import re
 import subprocess
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from math import ceil, gcd, isfinite
 from pathlib import Path
@@ -68,6 +70,7 @@ from src.services.sequence_plan import build_sequence_context, build_sequence_ti
 from src.services.sequence_video_service import split_sequence_video
 from src.services.sequence_timeline_audit import SequenceTimelineAuditService
 from src.tasks.celery_app import celery_app, _broadcast_task_event
+from src.utils.atomic_json import json_update_lock
 from src.utils.logger import get_logger
 from src.utils.storage import get_scene_video_path, is_diagnostic_media
 
@@ -2252,10 +2255,27 @@ def _promote_sequence_sidecar(staging_path: Path, output_path: Path, suffix: str
 def _publish_sequence_artifacts_atomically(
     staging_paths: list[Path],
     output_paths: list[Path],
+    *,
+    finalize: Callable[[], None] | None = None,
 ) -> None:
-    """Publish sequence clips and their reports as one recoverable batch."""
-    if len(staging_paths) != len(output_paths):
-        raise ValueError("Sequence staging and output batches must have equal sizes")
+    """Keep old media recoverable until the caller has committed the new paths."""
+    if not staging_paths or len(staging_paths) != len(output_paths):
+        raise ValueError("Sequence staging and output batches must have equal nonzero sizes")
+    # All extensions of the same shot share one set of reports. Acquire locks
+    # in path order so an overlapping retake cannot interleave with rollback.
+    targets = {path.resolve().with_suffix(".quality.json") for path in output_paths}
+    sources = {path.resolve().with_suffix(".quality.json") for path in staging_paths}
+    if len(targets) != len(output_paths) or len(sources) != len(staging_paths) or sources & targets:
+        raise ValueError("Staged and published shots must have distinct artifact paths")
+    with ExitStack() as locks:
+        for target in sorted(targets):
+            locks.enter_context(json_update_lock(target))
+        _replace_video_artifacts(staging_paths, output_paths, finalize)
+
+
+def _replace_video_artifacts(
+    staging_paths: list[Path], output_paths: list[Path], finalize: Callable[[], None] | None,
+) -> None:
     pairs: list[tuple[Path | None, Path]] = []
     for staging_path, output_path in zip(staging_paths, output_paths):
         if not staging_path.is_file():
@@ -2279,28 +2299,43 @@ def _publish_sequence_artifacts_atomically(
                     raise ValueError(f"Invalid staged sequence sidecar: {source}") from exc
             pairs.append((source, destination))
 
-    backups: list[tuple[Path, Path]] = []
-    promoted: list[Path] = []
+    backups: list[tuple[Path | None, Path]] = []
     try:
         for source, destination in pairs:
             destination.parent.mkdir(parents=True, exist_ok=True)
+            backup = None
             if destination.exists():
                 backup = destination.with_name(f".{destination.name}.{uuid4().hex}.bak")
                 destination.replace(backup)
-                backups.append((backup, destination))
+            backups.append((backup, destination))
             if source is not None:
                 source.replace(destination)
-                promoted.append(destination)
+        if finalize is not None:
+            finalize()
     except Exception as exc:
-        for destination in reversed(promoted):
-            destination.unlink(missing_ok=True)
+        failures = []
         for backup, destination in reversed(backups):
-            if backup.exists():
-                backup.replace(destination)
-        raise RuntimeError(f"Could not publish the complete sequence batch: {exc}") from exc
-    else:
-        for backup, _ in backups:
-            backup.unlink(missing_ok=True)
+            try:
+                if backup is not None:
+                    backup.replace(destination)
+                else:
+                    destination.unlink(missing_ok=True)
+            except OSError as restore_error:
+                # Preserve any un-restored backup for manual recovery, and
+                # continue restoring the other shots and their sidecars.
+                failures.append(f"{destination} ({restore_error})")
+        detail = f" Rollback incomplete: {', '.join(failures)}" if failures else ""
+        raise RuntimeError(f"Could not publish the complete sequence batch: {exc}.{detail}") from exc
+    for backup, _ in backups:
+        if backup is not None:
+            _remove_temporary_video_file(backup)
+
+
+def _remove_temporary_video_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove temporary video artifact {}: {}", path, exc)
 
 
 def _review_score_from_batch(batch: dict, key: str) -> float | None:
@@ -4130,6 +4165,14 @@ def generate_video_task(
         selected = False
         source_scene_ids = kwargs.get("_sequence_scene_ids")
         video_path = str(kwargs.get("output_path") or get_scene_video_path(project_id, scene_id))
+        published = Path(video_path)
+
+        def commit_shot():
+            # The parent owns the database update for a sequence source.
+            if not source_scene_ids:
+                scene.video_path = video_path
+                db.commit()
+
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "svd_generation"})
 
         try:
@@ -4423,7 +4466,6 @@ def generate_video_task(
                 )
             # Candidate paths stay deterministic for provider-job recovery and seed derivation.
             # A failed attempt must not overwrite an already published clip or its reviews.
-            published = Path(video_path)
             staging = published.with_name(f".{published.stem}.{uuid4().hex}.take.mp4")
             result_path, quality_report = _generate_quality_video_candidates(
                 video_generator,
@@ -4517,13 +4559,13 @@ def generate_video_task(
                 if not provider_metadata_path or not staged.with_suffix(".final_review.json").is_file():
                     raise ReviewError("Missing staged provider metadata or final review")
                 _write_json_sidecar(staged.with_suffix(".quality.json"), quality_report)
-                _publish_sequence_artifacts_atomically([staged], [published])
+                _publish_sequence_artifacts_atomically([staged], [published], finalize=commit_shot)
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 raise ReviewError(f"Cannot publish the reviewed video and sidecars: {exc}") from exc
             result_path = video_path
             if staged != staging:
-                staging.unlink(missing_ok=True)
-                staging.with_suffix(".quality.json").unlink(missing_ok=True)
+                _remove_temporary_video_file(staging)
+                _remove_temporary_video_file(staging.with_suffix(".quality.json"))
             logger.info("Published reviewed video for scene {} at {}", scene_id, video_path)
         except Exception as exc:
             if (selected or source_scene_ids or ltx_union.independent_scene(scene)
@@ -4536,22 +4578,23 @@ def generate_video_task(
                 duration,
                 exc,
             )
-            result_path = get_draft_media_service().generate_video_from_image(
-                image_path=scene.image_path,
-                output_path=video_path,
-                duration=duration,
-                fps=kwargs.get("fps", 24),
-            )
-
-        # The parent publishes every cut in one batch. A temporary source
-        # must never be visible as scene one's production clip.
-        if not source_scene_ids:
-            scene.video_path = result_path
-            db.commit()
+            draft = published.with_name(f".{published.stem}.{uuid4().hex}.draft.mp4")
+            try:
+                get_draft_media_service().generate_video_from_image(
+                    image_path=scene.image_path, output_path=str(draft), duration=duration,
+                    fps=kwargs.get("fps", 24),
+                )
+                if not draft.is_file() or not draft.stat().st_size:
+                    raise ValueError("Draft encoder did not produce a clip")
+                _publish_sequence_artifacts_atomically([draft], [published], finalize=commit_shot)
+                result_path = video_path
+            finally:
+                _remove_temporary_video_file(draft)
 
         logger.info("Video generation completed: scene_id={}, path={}", scene_id, result_path)
         return {"scene_id": scene_id, "video_path": result_path, "status": "completed"}
     except Exception as exc:
+        db.rollback()
         logger.error("Video generation failed: scene_id={}, error={}", scene_id, exc)
         raise
     finally:
@@ -4795,18 +4838,21 @@ def generate_sequence_video_task(
                         "source_video_sha256": file_hash(staging_path),
                     },
                 )
-        # Publish only after every derived scene has passed its own review.
-        _publish_sequence_artifacts_atomically(staging_paths, output_paths)
+        def commit_sequence():
+            for scene, output_path in zip(scenes, output_paths):
+                scene.video_path = str(output_path)
+            _write_sequence_manifest(sequence_path, {
+                **sequence_manifest,
+                "status": "completed",
+                "published_video_paths": [str(path) for path in output_paths],
+            })
+            db.commit()
 
-        for scene, output_path in zip(scenes, output_paths):
-            scene.video_path = str(output_path)
-        db.commit()
-        sequence_manifest.update({
-            "status": "completed",
-            "published_video_paths": [str(path) for path in output_paths],
-        })
-        _write_sequence_manifest(sequence_path, sequence_manifest)
-        self.update_state(state="PROGRESS", meta={"current": 100, "total": 100, "step": "sequence_completed"})
+        _publish_sequence_artifacts_atomically(staging_paths, output_paths, finalize=commit_sequence)
+        try:
+            self.update_state(state="PROGRESS", meta={"current": 100, "total": 100, "step": "sequence_completed"})
+        except Exception as exc:
+            logger.warning("Sequence {} is published but its final progress update failed: {}", task_id, exc)
         return {
             "project_id": project_id,
             "scene_ids": scene_ids,
@@ -4843,8 +4889,5 @@ def generate_sequence_video_task(
             cleanup.extend([temporary_source, temporary_source.with_suffix(".last_frame.png"),
                             _continuity_metadata_path(temporary_source)])
         for artifact in cleanup:
-            try:
-                artifact.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Could not remove temporary sequence artifact {}: {}", artifact, exc)
+            _remove_temporary_video_file(artifact)
         db.close()
