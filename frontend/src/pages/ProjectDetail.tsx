@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, FileText, Users, Activity, ShieldCheck, Play, RefreshCw, Film, Download } from 'lucide-react';
+import { ArrowLeft, FileText, Users, Activity, ShieldCheck, Play, RefreshCw, Film, Download, SlidersHorizontal, Target } from 'lucide-react';
 import { projectApi, errorText, ProductionTask } from '../api/client';
 import type { Project } from '../types';
 import { ScriptPreview } from '../components/ScriptPreview';
@@ -523,84 +523,160 @@ export function ProjectDetail() {
                 <button className="wb-icon" title="刷新项目" aria-label="刷新项目" onClick={reload}><RefreshCw size={17}/></button>
                 <Link className="wb-button" to={`/projects/${id}/previews`}><Film size={17}/>本地试拍</Link>
                 {project.final_video_path && <Link className="wb-button" to={`/projects/${id}/video`}><Film size={17}/>查看成片</Link>}
-                {project.final_video_path && <button className="wb-button" disabled={locked || !deliveryReady} title={deliveryTitle} onClick={() => run('导出交付包')}><Download size={17}/>导出交付包</button>}
-                {deliveryUrl && <a className="wb-button" href={deliveryUrl}><Download size={17}/>下载 ZIP</a>}
+                <button className="wb-button" onClick={()=>setTab('settings')}><SlidersHorizontal size={16}/>制作设置</button>
                 <button className="wb-button primary" disabled={locked || !project.scenes?.length || productionBlocked || Boolean(productionOptionIssue)} title={productionOptionIssue || (productionBlocked ? productionBlockedTitle : '开始制作')} onClick={() => run('提交制作')}><Play size={17}/>开始制作</button>
             </div>
         </header>
-        {deliveryFiles.length > 0 && <section className="wb-item" aria-label="交付资产清单">
-            <div className="wb-row wb-between"><strong>交付资产已验收</strong><span className="wb-muted">{deliveryFiles.length} 个已签名文件</span></div>
-            <div className="wb-row wb-muted" style={{flexWrap: 'wrap', gap: 8}}>
-                <span>{deliveryFiles.some(file => file === 'cover/cover.jpg') ? '✓ 竖屏封面' : '— 未生成封面'}</span>
-                <span>{deliveryFiles.some(file => file.startsWith('exports/')) ? '✓ 平台版本' : '— 未生成平台版本'}</span>
-                <span>{deliveryFiles.includes('metadata/project.json') ? '✓ 项目与选题元数据' : '— 元数据缺失'}</span>
-                <span>{deliveryFiles.includes('metadata/delivery_manifest.json') ? '✓ SHA-256 manifest' : '— manifest 缺失'}</span>
-            </div>
-        </section>}
         {error && <p role="alert" className="wb-alert">{error}</p>}
         {busy && <p role="status" className="wb-alert"><RefreshCw size={15} className="inline animate-spin"/> {busy}进行中</p>}
-        <VideoEngineStatus error={readinessError} report={readiness?.checks?.video_engine} loading={readinessLoading} onRefresh={refreshReadiness}/>
-        <ProductionReadinessPanel report={readiness} loading={readinessLoading} onRefresh={refreshReadiness} onRepairAction={executeReadinessAction} onApproveStoryRoom={() => run('审批当前故事房版本')} onDecomposeScene={decomposeScene}/>
-        <section className="wb-item" aria-label="连续性资产锁">
-            <div className="wb-row wb-between">
-                <div>
-                    <strong>连续性资产锁</strong>
-                    <p className="wb-muted">冻结空间走位、连续性资产和视觉风格后，后续镜头会使用同一套控制约束。</p>
+        <nav className="wb-tabs" role="tablist" aria-label="项目工作区">
+            {([['brief','选题定位',Target], ['script','剧本分镜',FileText], ['characters','角色与风格',Users],
+                ['settings','制作设置',SlidersHorizontal], ['production','制作进度',Activity],
+                ['review','质量审核',ShieldCheck], ['delivery','成片交付',Download]] as const).map(([key,label,Icon]) =>
+                <button key={key} role="tab" aria-selected={tab === key} onClick={()=>setTab(key)}>
+                    <Icon size={16}/>{label}
+                </button>)}
+        </nav>
+        {tab === 'brief' && <>
+            <section className="wb-item" aria-label="选题定位">
+                <div className="wb-row wb-between"><strong>选题定位锁</strong><span className="wb-muted">让剧本、镜头和审核共享同一商业目标</span></div>
+                <div className="wb-fields">
+                    <label>目标受众<input disabled={locked} value={topicBrief.audience} onChange={e => setTopicBrief({...topicBrief, audience: e.target.value})} placeholder="如：18–35 岁女性"/></label>
+                    <label>发布平台<input disabled={locked} value={topicBrief.platform} onChange={e => setTopicBrief({...topicBrief, platform: e.target.value})} placeholder="如：抖音竖屏"/></label>
+                    <label>类型<input disabled={locked} value={topicBrief.genre} onChange={e => setTopicBrief({...topicBrief, genre: e.target.value})} placeholder="如：都市悬疑"/></label>
+                    <label>开场钩子<input disabled={locked} value={topicBrief.hook_type} onChange={e => setTopicBrief({...topicBrief, hook_type: e.target.value})} placeholder="如：秘密曝光"/></label>
+                    <label>地区/语言<input disabled={locked} value={topicBrief.region} onChange={e => setTopicBrief({...topicBrief, region: e.target.value})} placeholder="如：中国大陆 / 中文"/></label>
+                    <label>合规/品牌约束<input disabled={locked} value={topicBrief.policy_notes} onChange={e => setTopicBrief({...topicBrief, policy_notes: e.target.value})} placeholder="可选"/></label>
                 </div>
-                <span className="wb-badge">
-                    空间：{readiness?.checks.spatial_continuity?.asset_pack?.status || '未冻结'} · 状态：{readiness?.checks.continuity_assets?.status || '未配置'} · 风格：{readiness?.checks.visual_style?.status || '未冻结'}
-                </span>
-            </div>
-            <label>审核备注<input disabled={locked} value={assetNotes} onChange={e => setAssetNotes(e.target.value)} placeholder="可选：记录机位、色调和连续性审核结论" /></label>
-            <div className="wb-fields">
-                <label>统一风格正向约束<textarea disabled={locked} value={stylePrompt} onChange={e => setStylePrompt(e.target.value)} placeholder="如：写实短剧、自然肤质、统一 35mm 电影感、柔和侧光" rows={2}/></label>
-                <label>统一风格负向约束<textarea disabled={locked} value={styleNegativePrompt} onChange={e => setStyleNegativePrompt(e.target.value)} placeholder="如：卡通感、塑料皮肤、过度锐化、随机色调、文字水印" rows={2}/></label>
-            </div>
+                <button className="wb-button" disabled={locked || Object.entries(topicBrief).some(([key, value]) => key !== 'policy_notes' && !value.trim())} onClick={() => run('保存选题定位')}>保存选题定位</button>
+            </section>
+            <section className="wb-item" aria-label="市场证据包">
+                <div className="wb-row wb-between"><strong>市场证据包</strong><span className={`wb-badge ${marketScore.status === 'passed' ? 'success' : ''}`}>评分 {marketScore.score}/{marketScore.score_max} · {marketScore.status}</span></div>
+                <p className="wb-muted">记录可比作品和差异化依据，帮助脚本与视觉生成保持商业定位；这不是爆款预测。</p>
+                <div className="wb-fields">
+                    <label>可比作品（作品名 | 平台 | 类型 | 表现信号）<textarea disabled={locked} value={marketEvidence.comparables} onChange={e => setMarketEvidence({...marketEvidence, comparables: e.target.value})} placeholder={'如：对照剧 A | 抖音 | 都市复仇 | 完播率 38%\n对照剧 B | 抖音 | 悬疑 | 评论率 9%'} rows={3}/></label>
+                    <label>差异化定位<textarea disabled={locked} value={marketEvidence.differentiation} onChange={e => setMarketEvidence({...marketEvidence, differentiation: e.target.value})} placeholder="首分钟证据钩子、角色视角或情绪差异" rows={3}/></label>
+                    <label>成功指标<input disabled={locked} value={marketEvidence.success_metric} onChange={e => setMarketEvidence({...marketEvidence, success_metric: e.target.value})} placeholder="如：前五集完播率达到 35%"/></label>
+                    <label>复盘备注<input disabled={locked} value={marketEvidence.notes} onChange={e => setMarketEvidence({...marketEvidence, notes: e.target.value})} placeholder="可选：来源、时间窗口、样本量"/></label>
+                </div>
+                {marketScore.recommendations?.length ? <div className="wb-muted">下一步：{marketScore.recommendations.slice(0, 2).join('；')}</div> : null}
+                <button className="wb-button" disabled={locked || !marketEvidence.comparables.trim()} onClick={() => run('保存市场证据')}>保存市场证据</button>
+            </section>
+        </>}
+        {tab === 'characters' && <>
+            <CharacterManager projectId={Number(id)} locked={locked}/>
+            <section className="wb-item" aria-label="连续性资产锁">
+                <div className="wb-row wb-between">
+                    <div>
+                        <strong>连续性资产锁</strong>
+                        <p className="wb-muted">冻结空间走位、连续性资产和视觉风格后，后续镜头会使用同一套控制约束。</p>
+                    </div>
+                    <span className="wb-badge">
+                        空间：{readiness?.checks.spatial_continuity?.asset_pack?.status || '未冻结'} · 状态：{readiness?.checks.continuity_assets?.status || '未配置'} · 风格：{readiness?.checks.visual_style?.status || '未冻结'}
+                    </span>
+                </div>
+                <label>审核备注<input disabled={locked} value={assetNotes} onChange={e => setAssetNotes(e.target.value)} placeholder="可选：记录机位、色调和连续性审核结论" /></label>
+                <div className="wb-fields">
+                    <label>统一风格正向约束<textarea disabled={locked} value={stylePrompt} onChange={e => setStylePrompt(e.target.value)} placeholder="如：写实短剧、自然肤质、统一 35mm 电影感、柔和侧光" rows={2}/></label>
+                    <label>统一风格负向约束<textarea disabled={locked} value={styleNegativePrompt} onChange={e => setStyleNegativePrompt(e.target.value)} placeholder="如：卡通感、塑料皮肤、过度锐化、随机色调、文字水印" rows={2}/></label>
+                </div>
+                <div className="wb-row">
+                    <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结空间计划')}>冻结空间计划</button>
+                    <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结连续性资产')}>冻结连续性资产</button>
+                    <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结视觉风格')}>冻结视觉风格</button>
+                </div>
+            </section>
+        </>}
+        {tab === 'settings' && <>
+            <section className="wb-item video-config" aria-label="本次视频生成配置">
+                <div className="wb-row wb-between"><h3>视频生成设置</h3><span className="wb-muted">仅对本次制作生效</span></div>
+                <div className="vc-settings">
+                    <label>视频引擎<select disabled={locked} value={productionOptions.provider} onChange={e => setProvider(e.target.value)}>
+                        <option value="">{defaultLabel}（默认）</option><option value="seedance_api">Seedance / Ark</option><option value="http_video_api">兼容视频网关</option><option value="local_comfyui">本地 ComfyUI</option>
+                        <option value="local_omni">vLLM-Omni / LTX-2.5</option>
+                    </select></label>
+                    {!activeEngine ? <span className="wb-muted">正在读取默认引擎…</span> : localEngine ? <>
+                        <div>视频模型<strong>{localInfo?.label || (readinessLoading ? '读取中…' : '查看引擎检查结果')}</strong></div>
+                        <div>生成方式<strong>{useControlledShots ? '按运动轨迹逐镜生成' : '按分镜关键帧逐镜生成'}</strong></div>
+                        <div>生成分辨率<strong>{localInfo?.width && localInfo.height ? localInfo.width+' × '+localInfo.height : '跟随本机工作流'}</strong></div>
+                        <div>单镜头时长<strong>跟随分镜和对白</strong></div>
+                        <div>视频格式<strong>MP4{localInfo?.model_fps ? ' · '+localInfo.model_fps+' 帧/秒' : ''}</strong></div>
+                    </> : useOmni ? <><label>输出分辨率<select disabled={locked} value={omniOptions.resolution} onChange={e => setOmniOptions({...omniOptions, resolution: e.target.value})}>
+                            <option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option>
+                        </select></label>
+                        <label>单镜头时长<select disabled={locked} value={omniOptions.duration_seconds ?? ''} onChange={e => setOmniOptions({...omniOptions, duration_seconds: e.target.value ? Number(e.target.value) : null})}>
+                            <option value="">自动按分镜/对白</option>
+                            {durationChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} 秒</option>)}
+                        </select></label>
+                        </> : <>
+                        {selectedSeedance && <label>视频模型<select disabled={locked} value={productionOptions.model} onChange={e => setModel(e.target.value)}>
+                            <option value="">{configuredModel || '使用引擎默认模型'}</option>{modelOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+                        </select></label>}
+                        <label>任务模式<select disabled={locked} value={productionOptions.request_mode} onChange={e => setRequestMode(e.target.value)}><option value="reference">按参考图生成</option><option value="first_frame" disabled={nativeArk && !supportsFirstFrame}>指定首帧{nativeArk && !supportsFirstFrame ? '（当前模型不支持）' : ''}</option><option value="first_last_frame" disabled={nativeArk && !supportsFirstLastFrame}>指定首尾帧{nativeArk && !supportsFirstLastFrame ? '（当前模型不支持）' : ''}</option><option value="auto" disabled={nativeArk && !supportsAutoMode}>自动识别任务类型 / Ark 2.5</option><option value="reference_to_video">参考生视频 / 兼容网关</option><option value="multi_shot">多镜头 2.5</option><option value="edit" disabled={nativeArk && !supportsEdit}>视频编辑{nativeArk && !supportsEdit ? '（当前模型不支持）' : ''}</option><option value="extend" disabled={nativeArk && !supportsExtend}>视频延长{nativeArk && !supportsExtend ? '（当前模型不支持）' : ''}</option></select></label>
+                        <label>输出分辨率<select disabled={locked} value={productionOptions.resolution} onChange={e => setProductionOptions({...productionOptions, resolution: e.target.value})}><option value="480p" disabled={nativeArk && !selectedSupportedResolutions.includes('480p')}>480p</option><option value="720p" disabled={nativeArk && !selectedSupportedResolutions.includes('720p')}>720p</option><option value="1080p" disabled={nativeArk && !selectedSupportedResolutions.includes('1080p')}>1080p{nativeArk && !selectedSupportedResolutions.includes('1080p') ? '（当前模型不支持）' : ''}</option><option value="4k" disabled={nativeArk && !selectedSupportedResolutions.includes('4k')}>4K{nativeArk && !selectedSupportedResolutions.includes('4k') ? '（当前模型不支持）' : ''}</option></select></label><label>单镜头时长<select disabled={locked || durationIsAutomatic} value={productionOptions.duration_seconds ?? ''} onChange={e => setProductionOptions({...productionOptions, duration_seconds: e.target.value ? Number(e.target.value) : null})}><option value="">{durationIsAutomatic ? '按输入视频自动保持（-1）' : '自动按分镜/对白'}</option>{durationChoices.map(seconds => <option key={seconds} value={seconds} disabled={!durationIsSupported(seconds)}>{seconds} 秒{!durationIsSupported(seconds) ? '（当前模型范围 ' + minimumDuration + '–' + maximumDuration + ' 秒）' : ''}</option>)}</select></label><label>输出格式<select disabled={locked} value={productionOptions.output_format} onChange={e => setProductionOptions({...productionOptions, output_format: e.target.value})}><option value="mp4">MP4</option><option value="mov" disabled={nativeArk && !supportsMov}>MOV{nativeArk && !supportsMov ? '（当前模型不支持）' : ''}</option></select></label>
+                    </>}
+                </div>
+                {activeEngine && !localEngine && <div className="vc-block">
+                    <h4>镜头与声音</h4>
+                    <div className="vc-checks">{useOmni ? <label className="wb-check"><input type="checkbox" disabled={locked} checked={omniOptions.native_audio} onChange={e => setOmniOptions({...omniOptions, native_audio: e.target.checked})}/><span>保留模型原声<small>使用视频自带的声音</small></span></label> : <>
+                        <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.native_audio} onChange={e => setProductionOptions({...productionOptions, native_audio: e.target.checked})}/><span>生成原声<small>由视频模型生成声音</small></span></label>
+                        <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.camera_fixed} onChange={e => setProductionOptions({...productionOptions, camera_fixed: e.target.checked})}/><span>固定机位<small>保持拍摄角度不变</small></span></label>
+                        <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.return_last_frame} onChange={e => setProductionOptions({...productionOptions, return_last_frame: e.target.checked})}/><span>保留末帧<small>用于衔接下一镜</small></span></label>
+                        <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.watermark} onChange={e => setProductionOptions({...productionOptions, watermark: e.target.checked})}/><span>添加水印<small>在输出视频中显示水印</small></span></label>
+                        {['reference','reference_to_video'].includes(productionOptions.request_mode) && <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.multi_shot} onChange={e => setProductionOptions({...productionOptions, multi_shot: e.target.checked})}/><span>多镜头生成<small>关联前后分镜的内容</small></span></label>}
+                        {productionOptions.request_mode === 'multi_shot' && <label className="wb-check"><input type="checkbox" disabled={locked || productionOptions.request_mode !== 'multi_shot'} checked={productionOptions.sequence_level_multi_shot} onChange={e => setProductionOptions({...productionOptions, sequence_level_multi_shot: e.target.checked})}/><span>连续生成 30 秒<small>按时间轴拆分回各个分镜</small></span></label>}
+                        {selectedSeedance && (!nativeArk || supportsDraft) && <label className="wb-check"><input type="checkbox" disabled={locked || (nativeArk && !supportsDraft)} checked={productionOptions.draft} onChange={e => setProductionOptions({...productionOptions, draft: e.target.checked})}/><span>先生成样片<small>确认效果后再生成正式片</small></span></label>}
+                    </>}</div>
+                </div>}
+                <div className="vc-block">
+                    <div className="wb-row wb-between">
+                        <div><h4>背景音乐</h4><span className="wb-muted">{bgmName || '未添加，可选上传音频文件'}</span></div>
+                        <button className="wb-button" disabled={locked} onClick={() => musicInput.current?.click()}>{bgmName ? '更换音乐' : '上传音乐'}</button>
+                        <input hidden ref={musicInput} type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg" disabled={locked} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void uploadBgm(file); }}/>
+                    </div>
+                    {productionOptions.bgm_path && <div className="wb-row vc-volume">
+                        <label className="wb-check"><input type="checkbox" disabled={locked || !productionOptions.bgm_path} checked={productionOptions.add_bgm} onChange={e => setProductionOptions({...savedOptions, add_bgm: e.target.checked})}/><span>使用背景音乐<small>对白时自动降低音量</small></span></label>
+                        {productionOptions.add_bgm && <label>音量<input type="range" min="0" max="1" step="0.05" disabled={locked} value={productionOptions.bgm_volume} onChange={e => setProductionOptions({...savedOptions, bgm_volume: Number(e.target.value)})}/>{Math.round(productionOptions.bgm_volume*100)}%</label>}
+                    </div>}
+                </div>
+                {productionOptionIssue && <p role="alert" className="wb-alert">{productionOptionIssue}</p>}
+                {selectedSeedance && (project.draft_ready || draftExpiredScenes.length > 0) && <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>用样片生成正式片</button>}
+            </section>
+            <VideoEngineStatus error={readinessError} report={readiness?.checks?.video_engine} loading={readinessLoading} onRefresh={refreshReadiness}/>
+            <ProductionReadinessPanel report={readiness} loading={readinessLoading} onRefresh={refreshReadiness} onRepairAction={executeReadinessAction} onApproveStoryRoom={() => run('审批当前故事房版本')} onDecomposeScene={decomposeScene}/>
+        </>}
+        {tab === 'delivery' && <>
+            {!project.final_video_path && <p className="wb-muted">尚未生成成片</p>}
             <div className="wb-row">
-                <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结空间计划')}>冻结空间计划</button>
-                <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结连续性资产')}>冻结连续性资产</button>
-                <button className="wb-button" disabled={locked || !project.scenes?.length} onClick={() => run('冻结视觉风格')}>冻结视觉风格</button>
+                    {project.final_video_path && <button className="wb-button" disabled={locked || !deliveryReady} title={deliveryTitle} onClick={() => run('导出交付包')}><Download size={17}/>导出交付包</button>}
+                    {deliveryUrl && <a className="wb-button" href={deliveryUrl}><Download size={17}/>下载 ZIP</a>}
             </div>
-        </section>
-        <section className="wb-item" aria-label="选题定位">
-            <div className="wb-row wb-between"><strong>选题定位锁</strong><span className="wb-muted">让剧本、镜头和审核共享同一商业目标</span></div>
-            <div className="wb-fields">
-                <label>目标受众<input disabled={locked} value={topicBrief.audience} onChange={e => setTopicBrief({...topicBrief, audience: e.target.value})} placeholder="如：18–35 岁女性"/></label>
-                <label>发布平台<input disabled={locked} value={topicBrief.platform} onChange={e => setTopicBrief({...topicBrief, platform: e.target.value})} placeholder="如：抖音竖屏"/></label>
-                <label>类型<input disabled={locked} value={topicBrief.genre} onChange={e => setTopicBrief({...topicBrief, genre: e.target.value})} placeholder="如：都市悬疑"/></label>
-                <label>开场钩子<input disabled={locked} value={topicBrief.hook_type} onChange={e => setTopicBrief({...topicBrief, hook_type: e.target.value})} placeholder="如：秘密曝光"/></label>
-                <label>地区/语言<input disabled={locked} value={topicBrief.region} onChange={e => setTopicBrief({...topicBrief, region: e.target.value})} placeholder="如：中国大陆 / 中文"/></label>
-                <label>合规/品牌约束<input disabled={locked} value={topicBrief.policy_notes} onChange={e => setTopicBrief({...topicBrief, policy_notes: e.target.value})} placeholder="可选"/></label>
-            </div>
-            <button className="wb-button" disabled={locked || Object.entries(topicBrief).some(([key, value]) => key !== 'policy_notes' && !value.trim())} onClick={() => run('保存选题定位')}>保存选题定位</button>
-        </section>
-        <section className="wb-item" aria-label="市场证据包">
-            <div className="wb-row wb-between"><strong>市场证据包</strong><span className={`wb-badge ${marketScore.status === 'passed' ? 'success' : ''}`}>评分 {marketScore.score}/{marketScore.score_max} · {marketScore.status}</span></div>
-            <p className="wb-muted">记录可比作品和差异化依据，帮助脚本与视觉生成保持商业定位；这不是爆款预测。</p>
-            <div className="wb-fields">
-                <label>可比作品（作品名 | 平台 | 类型 | 表现信号）<textarea disabled={locked} value={marketEvidence.comparables} onChange={e => setMarketEvidence({...marketEvidence, comparables: e.target.value})} placeholder={'如：对照剧 A | 抖音 | 都市复仇 | 完播率 38%\n对照剧 B | 抖音 | 悬疑 | 评论率 9%'} rows={3}/></label>
-                <label>差异化定位<textarea disabled={locked} value={marketEvidence.differentiation} onChange={e => setMarketEvidence({...marketEvidence, differentiation: e.target.value})} placeholder="首分钟证据钩子、角色视角或情绪差异" rows={3}/></label>
-                <label>成功指标<input disabled={locked} value={marketEvidence.success_metric} onChange={e => setMarketEvidence({...marketEvidence, success_metric: e.target.value})} placeholder="如：前五集完播率达到 35%"/></label>
-                <label>复盘备注<input disabled={locked} value={marketEvidence.notes} onChange={e => setMarketEvidence({...marketEvidence, notes: e.target.value})} placeholder="可选：来源、时间窗口、样本量"/></label>
-            </div>
-            {marketScore.recommendations?.length ? <div className="wb-muted">下一步：{marketScore.recommendations.slice(0, 2).join('；')}</div> : null}
-            <button className="wb-button" disabled={locked || !marketEvidence.comparables.trim()} onClick={() => run('保存市场证据')}>保存市场证据</button>
-        </section>
-        {project.final_video_path && <section className="wb-item" aria-label="平台版本导出">
-            <div className="wb-row wb-between"><strong>平台版本导出</strong><span className="wb-muted">固定尺寸、帧率、H.264/AAC 与响度规范</span></div>
-            <div className="wb-row">
-                {[['douyin', '抖音竖屏'], ['shorts', 'Shorts / Reels'], ['landscape', '横屏 16:9'], ['square', '方形 1:1']].map(([preset, label]) => {
-                    const exported = platformExports[preset];
-                    return <span key={preset} className="wb-row">
-                        <button className="wb-button" disabled={locked || !deliveryReady} title={deliveryTitle} onClick={() => run(`导出平台:${preset}`)}>{label}</button>
-                        {exported && <>
-                            <span className="wb-muted" title="导出文件技术验收">{exported.width}×{exported.height} · {exported.fps}fps · {exported.technicalStatus === 'available' ? '已验收' : '需复核'}</span>
-                            <a className="wb-button" href={exported.url}>下载</a>
-                        </>}
-                    </span>;
-                })}
-            </div>
-        </section>}
+            {project.final_video_path && <section className="wb-item" aria-label="平台版本导出">
+                <div className="wb-row wb-between"><strong>平台版本导出</strong><span className="wb-muted">固定尺寸、帧率、H.264/AAC 与响度规范</span></div>
+                <div className="wb-row">
+                    {[['douyin', '抖音竖屏'], ['shorts', 'Shorts / Reels'], ['landscape', '横屏 16:9'], ['square', '方形 1:1']].map(([preset, label]) => {
+                        const exported = platformExports[preset];
+                        return <span key={preset} className="wb-row">
+                            <button className="wb-button" disabled={locked || !deliveryReady} title={deliveryTitle} onClick={() => run(`导出平台:${preset}`)}>{label}</button>
+                            {exported && <>
+                                <span className="wb-muted" title="导出文件技术验收">{exported.width}×{exported.height} · {exported.fps}fps · {exported.technicalStatus === 'available' ? '已验收' : '需复核'}</span>
+                                <a className="wb-button" href={exported.url}>下载</a>
+                            </>}
+                        </span>;
+                    })}
+                </div>
+            </section>}
+            {deliveryFiles.length > 0 && <section className="wb-item" aria-label="交付资产清单">
+                <div className="wb-row wb-between"><strong>交付资产已验收</strong><span className="wb-muted">{deliveryFiles.length} 个已签名文件</span></div>
+                <div className="wb-row wb-muted" style={{flexWrap: 'wrap', gap: 8}}>
+                    <span>{deliveryFiles.some(file => file === 'cover/cover.jpg') ? '✓ 竖屏封面' : '— 未生成封面'}</span>
+                    <span>{deliveryFiles.some(file => file.startsWith('exports/')) ? '✓ 平台版本' : '— 未生成平台版本'}</span>
+                    <span>{deliveryFiles.includes('metadata/project.json') ? '✓ 项目与选题元数据' : '— 元数据缺失'}</span>
+                    <span>{deliveryFiles.includes('metadata/delivery_manifest.json') ? '✓ SHA-256 manifest' : '— manifest 缺失'}</span>
+                </div>
+            </section>}
+        </>}
+        {tab === 'script' && <>
         {Boolean(readiness?.checks.story_room?.missing?.length) && (
             <section className="wb-item" aria-label="故事房修复">
                 <div className="wb-row wb-between">
@@ -612,76 +688,19 @@ export function ProjectDetail() {
                 </div>
             </section>
         )}
-        <section className="wb-item video-config" aria-label="本次视频生成配置">
-            <div className="wb-row wb-between"><h3>视频生成设置</h3><span className="wb-muted">仅对本次制作生效</span></div>
-            <div className="vc-settings">
-                <label>视频引擎<select disabled={locked} value={productionOptions.provider} onChange={e => setProvider(e.target.value)}>
-                    <option value="">{defaultLabel}（默认）</option><option value="seedance_api">Seedance / Ark</option><option value="http_video_api">兼容视频网关</option><option value="local_comfyui">本地 ComfyUI</option>
-                    <option value="local_omni">vLLM-Omni / LTX-2.5</option>
-                </select></label>
-                {!activeEngine ? <span className="wb-muted">正在读取默认引擎…</span> : localEngine ? <>
-                    <div>视频模型<strong>{localInfo?.label || (readinessLoading ? '读取中…' : '查看引擎检查结果')}</strong></div>
-                    <div>生成方式<strong>{useControlledShots ? '按运动轨迹逐镜生成' : '按分镜关键帧逐镜生成'}</strong></div>
-                    <div>生成分辨率<strong>{localInfo?.width && localInfo.height ? localInfo.width+' × '+localInfo.height : '跟随本机工作流'}</strong></div>
-                    <div>单镜头时长<strong>跟随分镜和对白</strong></div>
-                    <div>视频格式<strong>MP4{localInfo?.model_fps ? ' · '+localInfo.model_fps+' 帧/秒' : ''}</strong></div>
-                </> : useOmni ? <><label>输出分辨率<select disabled={locked} value={omniOptions.resolution} onChange={e => setOmniOptions({...omniOptions, resolution: e.target.value})}>
-                        <option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option>
-                    </select></label>
-                    <label>单镜头时长<select disabled={locked} value={omniOptions.duration_seconds ?? ''} onChange={e => setOmniOptions({...omniOptions, duration_seconds: e.target.value ? Number(e.target.value) : null})}>
-                        <option value="">自动按分镜/对白</option>
-                        {durationChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} 秒</option>)}
-                    </select></label>
-                    </> : <>
-                    {selectedSeedance && <label>视频模型<select disabled={locked} value={productionOptions.model} onChange={e => setModel(e.target.value)}>
-                        <option value="">{configuredModel || '使用引擎默认模型'}</option>{modelOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-                    </select></label>}
-                    <label>任务模式<select disabled={locked} value={productionOptions.request_mode} onChange={e => setRequestMode(e.target.value)}><option value="reference">按参考图生成</option><option value="first_frame" disabled={nativeArk && !supportsFirstFrame}>指定首帧{nativeArk && !supportsFirstFrame ? '（当前模型不支持）' : ''}</option><option value="first_last_frame" disabled={nativeArk && !supportsFirstLastFrame}>指定首尾帧{nativeArk && !supportsFirstLastFrame ? '（当前模型不支持）' : ''}</option><option value="auto" disabled={nativeArk && !supportsAutoMode}>自动识别任务类型 / Ark 2.5</option><option value="reference_to_video">参考生视频 / 兼容网关</option><option value="multi_shot">多镜头 2.5</option><option value="edit" disabled={nativeArk && !supportsEdit}>视频编辑{nativeArk && !supportsEdit ? '（当前模型不支持）' : ''}</option><option value="extend" disabled={nativeArk && !supportsExtend}>视频延长{nativeArk && !supportsExtend ? '（当前模型不支持）' : ''}</option></select></label>
-                    <label>输出分辨率<select disabled={locked} value={productionOptions.resolution} onChange={e => setProductionOptions({...productionOptions, resolution: e.target.value})}><option value="480p" disabled={nativeArk && !selectedSupportedResolutions.includes('480p')}>480p</option><option value="720p" disabled={nativeArk && !selectedSupportedResolutions.includes('720p')}>720p</option><option value="1080p" disabled={nativeArk && !selectedSupportedResolutions.includes('1080p')}>1080p{nativeArk && !selectedSupportedResolutions.includes('1080p') ? '（当前模型不支持）' : ''}</option><option value="4k" disabled={nativeArk && !selectedSupportedResolutions.includes('4k')}>4K{nativeArk && !selectedSupportedResolutions.includes('4k') ? '（当前模型不支持）' : ''}</option></select></label><label>单镜头时长<select disabled={locked || durationIsAutomatic} value={productionOptions.duration_seconds ?? ''} onChange={e => setProductionOptions({...productionOptions, duration_seconds: e.target.value ? Number(e.target.value) : null})}><option value="">{durationIsAutomatic ? '按输入视频自动保持（-1）' : '自动按分镜/对白'}</option>{durationChoices.map(seconds => <option key={seconds} value={seconds} disabled={!durationIsSupported(seconds)}>{seconds} 秒{!durationIsSupported(seconds) ? '（当前模型范围 ' + minimumDuration + '–' + maximumDuration + ' 秒）' : ''}</option>)}</select></label><label>输出格式<select disabled={locked} value={productionOptions.output_format} onChange={e => setProductionOptions({...productionOptions, output_format: e.target.value})}><option value="mp4">MP4</option><option value="mov" disabled={nativeArk && !supportsMov}>MOV{nativeArk && !supportsMov ? '（当前模型不支持）' : ''}</option></select></label>
-                </>}
-            </div>
-            {activeEngine && !localEngine && <div className="vc-block">
-                <h4>镜头与声音</h4>
-                <div className="vc-checks">{useOmni ? <label className="wb-check"><input type="checkbox" disabled={locked} checked={omniOptions.native_audio} onChange={e => setOmniOptions({...omniOptions, native_audio: e.target.checked})}/><span>保留模型原声<small>使用视频自带的声音</small></span></label> : <>
-                    <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.native_audio} onChange={e => setProductionOptions({...productionOptions, native_audio: e.target.checked})}/><span>生成原声<small>由视频模型生成声音</small></span></label>
-                    <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.camera_fixed} onChange={e => setProductionOptions({...productionOptions, camera_fixed: e.target.checked})}/><span>固定机位<small>保持拍摄角度不变</small></span></label>
-                    <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.return_last_frame} onChange={e => setProductionOptions({...productionOptions, return_last_frame: e.target.checked})}/><span>保留末帧<small>用于衔接下一镜</small></span></label>
-                    <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.watermark} onChange={e => setProductionOptions({...productionOptions, watermark: e.target.checked})}/><span>添加水印<small>在输出视频中显示水印</small></span></label>
-                    {['reference','reference_to_video'].includes(productionOptions.request_mode) && <label className="wb-check"><input type="checkbox" disabled={locked} checked={productionOptions.multi_shot} onChange={e => setProductionOptions({...productionOptions, multi_shot: e.target.checked})}/><span>多镜头生成<small>关联前后分镜的内容</small></span></label>}
-                    {productionOptions.request_mode === 'multi_shot' && <label className="wb-check"><input type="checkbox" disabled={locked || productionOptions.request_mode !== 'multi_shot'} checked={productionOptions.sequence_level_multi_shot} onChange={e => setProductionOptions({...productionOptions, sequence_level_multi_shot: e.target.checked})}/><span>连续生成 30 秒<small>按时间轴拆分回各个分镜</small></span></label>}
-                    {selectedSeedance && (!nativeArk || supportsDraft) && <label className="wb-check"><input type="checkbox" disabled={locked || (nativeArk && !supportsDraft)} checked={productionOptions.draft} onChange={e => setProductionOptions({...productionOptions, draft: e.target.checked})}/><span>先生成样片<small>确认效果后再生成正式片</small></span></label>}
-                </>}</div>
-            </div>}
-            <div className="vc-block">
-                <div className="wb-row wb-between">
-                    <div><h4>背景音乐</h4><span className="wb-muted">{bgmName || '未添加，可选上传音频文件'}</span></div>
-                    <button className="wb-button" disabled={locked} onClick={() => musicInput.current?.click()}>{bgmName ? '更换音乐' : '上传音乐'}</button>
-                    <input hidden ref={musicInput} type="file" accept="audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg" disabled={locked} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void uploadBgm(file); }}/>
-                </div>
-                {productionOptions.bgm_path && <div className="wb-row vc-volume">
-                    <label className="wb-check"><input type="checkbox" disabled={locked || !productionOptions.bgm_path} checked={productionOptions.add_bgm} onChange={e => setProductionOptions({...savedOptions, add_bgm: e.target.checked})}/><span>使用背景音乐<small>对白时自动降低音量</small></span></label>
-                    {productionOptions.add_bgm && <label>音量<input type="range" min="0" max="1" step="0.05" disabled={locked} value={productionOptions.bgm_volume} onChange={e => setProductionOptions({...savedOptions, bgm_volume: Number(e.target.value)})}/>{Math.round(productionOptions.bgm_volume*100)}%</label>}
-                </div>}
-            </div>
-            {productionOptionIssue && <p role="alert" className="wb-alert">{productionOptionIssue}</p>}
-            {selectedSeedance && (project.draft_ready || draftExpiredScenes.length > 0) && <button className="wb-button" disabled={draftPromotionBlocked} title={draftPromotionTitle} onClick={() => run('提升 Draft 正式片')}>用样片生成正式片</button>}
-        </section>
-        <nav className="wb-tabs" role="tablist" aria-label="项目工作区">
-            {[['script', '剧本分镜', FileText], ['characters', '角色参考', Users], ['production', '制作进度', Activity], ['review', '质量审核', ShieldCheck]].map(([key, label, Icon]) => <button key={String(key)} role="tab" aria-selected={tab === key} onClick={() => setTab(String(key))}><Icon size={17}/>{String(label)}</button>)}
-        </nav>
-        {tab === 'script' && <>
+            <details className="script-options" open={!project.scenes?.length}>
+                <summary>剧本生成设置 · {options.num_scenes} 镜 · {options.num_characters} 人 · {options.style}</summary>
             <div className="wb-fields">
                 <label>分镜数量<input type="number" min={5} max={20} disabled={locked} value={options.num_scenes} onChange={e => setOptions({...options, num_scenes: Number(e.target.value)})}/></label>
                 <label>角色数量<input type="number" min={1} max={4} disabled={locked} value={options.num_characters} onChange={e => setOptions({...options, num_characters: Number(e.target.value)})}/></label>
                 <label>画面风格<select value={options.style} disabled={locked} onChange={e => setOptions({...options, style: e.target.value})}><option>现代都市</option><option>二维动画</option><option>三维动画</option><option>古装写实</option></select></label>
             </div>
-            {/* LLM功能已配置，显示生成剧本按钮 */}
             <button className="wb-button" disabled={locked || options.num_scenes < 5 || options.num_scenes > 20 || options.num_characters < 1 || options.num_characters > 4} onClick={() => {
                 if (!project.scenes?.length || window.confirm('重新生成会替换现有分镜，继续吗？')) run('剧本生成与情节复审');
             }}><FileText size={16}/>{project.scenes?.length ? '重新生成剧本' : '生成剧本'}</button>
+            </details>
             <ScriptPreview project={project} onReload={reload} locked={locked}/>
         </>}
-        {tab === 'characters' && <CharacterManager projectId={Number(id)} locked={locked}/>}
         {tab === 'production' && <ProductionProgress project={project} task={task} onReload={reload}/>}
         {tab === 'review' && <ReviewPanel projectId={Number(id)} updatedAt={project.updated_at}/>}
     </main>;

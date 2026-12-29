@@ -7,7 +7,7 @@
 
 另有少量由脚本或适配器直接读取、不属于 `Settings` 的变量（如 `DEFAULT_ADMIN_*`、`ENCRYPTION_KEY`），见 `.env.example`。
 
-共 337 项，按变量前缀分组。
+共 340 项，按变量前缀分组。
 
 ## 目录
 
@@ -21,7 +21,7 @@
 - [DEEPSEEK](#deepseek)（6 项）
 - [ENABLE](#enable)（1 项）
 - [ENVIRONMENT](#environment)（1 项）
-- [FACE](#face)（20 项）
+- [FACE](#face)（23 项）
 - [FACEID](#faceid)（3 项）
 - [GENERATION_ALLOW](#generation_allow)（1 项）
 - [GENERATION_BLOCK](#generation_block)（1 项）
@@ -193,9 +193,12 @@
 | `FACE_IDENTITY_MIN_SAFE_FRAME_RATIO` | `float` | `0.75` |
 | `FACE_IDENTITY_MIN_SIMILARITY` | `float` | `0.58` |
 | `FACE_IDENTITY_MODEL_ROOT` | `str` | `""` |
+| `FACE_IDENTITY_REPAIR_ENABLED` | `bool` | `False` |
+| `FACE_IDENTITY_REPAIR_TIMEOUT_SECONDS` | `int` | `900` |
 | `FACE_IDENTITY_RUNTIME` | `str` | `""` |
 | `FACE_IDENTITY_SAFE_MARGIN` | `float` | `0.04` |
 | `FACE_IDENTITY_SAMPLE_COUNT` | `int` | `12` |
+| `FACE_IDENTITY_SWAPPER_PATH` | `str` | `""` |
 | `FACE_IDENTITY_TIMEOUT_SECONDS` | `int` | `300` |
 
 ## FACEID

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from uuid import uuid4
 from pathlib import Path
 
 from src.config import settings
@@ -20,9 +21,12 @@ def repair_video_identity(video_path: str, reference_path: str | None) -> dict:
     worker = Path(__file__).resolve().parents[2] / "scripts" / "face_identity_repair_worker.py"
     swapper = Path(getattr(settings, "FACE_IDENTITY_SWAPPER_PATH", "") or "").resolve()
     model_root = Path(getattr(settings, "FACE_IDENTITY_MODEL_ROOT", "") or "").resolve()
-    if not worker.is_file() or not swapper.is_file():
+    models = model_root / "models" / "buffalo_l"
+    if not worker.is_file() or not swapper.is_file() or not all(
+        (models / name).is_file() for name in ("det_10g.onnx", "w600k_r50.onnx")
+    ):
         return {"status": "unavailable", "error": "face identity repair assets are missing"}
-    output = source.with_name(source.stem + ".identity_repaired.mp4")
+    output = source.with_name(f"{source.stem}.{uuid4().hex[:10]}.identity_repaired.mp4")
     command = [
         str(getattr(settings, "FACE_IDENTITY_RUNTIME", "") or sys.executable),
         str(worker), "--video", str(source), "--reference", str(reference),
@@ -41,7 +45,7 @@ def repair_video_identity(video_path: str, reference_path: str | None) -> dict:
         return {"status": "unavailable", "error": str(exc)}
     marker = "FACE_REPAIR_RESULT="
     line = next((item[len(marker):].strip() for item in reversed(completed.stdout.splitlines()) if item.startswith(marker)), None)
-    if not line:
+    if completed.returncode or not line:
         return {"status": "unavailable", "error": (completed.stderr or completed.stdout or "worker returned no result")[-1000:]}
     try:
         result = json.loads(line)
@@ -49,5 +53,8 @@ def repair_video_identity(video_path: str, reference_path: str | None) -> dict:
         return {"status": "unavailable", "error": f"invalid face repair JSON: {exc}"}
     if not isinstance(result, dict):
         return {"status": "unavailable", "error": "invalid face repair result"}
-    result["output"] = str(output) if output.is_file() else result.get("output")
+    if result.get("status") == "candidate":
+        if not output.is_file() or not output.stat().st_size:
+            return {"status": "unavailable", "error": "repair output missing"}
+        result["output"] = str(output)
     return result

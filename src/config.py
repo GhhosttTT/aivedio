@@ -40,6 +40,9 @@ class Settings(BaseSettings):
 
     # Optional offline face evidence for single-character reaction shots.
     FACE_IDENTITY_AUDIT_ENABLED: bool = False
+    FACE_IDENTITY_REPAIR_ENABLED: bool = False
+    FACE_IDENTITY_SWAPPER_PATH: str = ""
+    FACE_IDENTITY_REPAIR_TIMEOUT_SECONDS: int = 900
     FACE_IDENTITY_RUNTIME: str = ""
     FACE_IDENTITY_MODEL_ROOT: str = ""
     FACE_IDENTITY_SAMPLE_COUNT: int = 12

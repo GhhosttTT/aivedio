@@ -12,6 +12,13 @@
 .wb-button.primary { background: #16765e; border-color: #259376; }
 .wb-button.danger { color: #ffa29d; }
 .wb-icon { width: 38px; height: 38px; padding: 8px; flex-shrink: 0; }
+.workbench .script-options { border-bottom: 1px solid #383e40; padding: 0 0 16px; margin-bottom: 20px; }
+.script-options summary { cursor: pointer; color: #b9c8c5; font-size: 14px; }
+.workbench .wb-tabs[aria-label="项目工作区"] { margin: 18px 0 22px; flex-wrap: wrap; gap: 4px; }
+@media(max-width: 650px) {
+  .workbench .wb-tabs[aria-label="项目工作区"] { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .workbench .wb-tabs[aria-label="项目工作区"] button { font-size:13px; padding:9px 2px; justify-content:center; }
+}
 .wb-tabs { display: flex; gap: 8px; overflow-x: auto; border-bottom: 1px solid #3b3d40; margin: 28px 0; }
 .wb-tabs button { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 12px; border-bottom: 2px solid transparent; color: #aeb4b7; }
 .wb-tabs button[aria-selected="true"] { color: #75d7b9; border-bottom-color: #75d7b9; }

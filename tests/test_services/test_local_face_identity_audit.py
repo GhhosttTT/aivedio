@@ -3,6 +3,66 @@ import json
 from src.services.local_face_identity_audit import audit_video_identity
 
 
+def test_matching_side_view_cannot_hide_front_identity_failure(monkeypatch):
+    from unittest.mock import Mock
+    from src.tasks import video_tasks as t
+    monkeypatch.setattr(t.settings, "FACE_IDENTITY_AUDIT_ENABLED", True)
+    audit = Mock(side_effect=[{"status": "passed"}, {"status": "needs_review", "similarity_p10": .3}])
+    monkeypatch.setattr(t, "audit_video_identity", audit)
+    metrics = {}
+    t._attach_face_identity_evidence(metrics, "clip.mp4", "side.png",
+        {"visible_characters": [{"name": "A"}], "front_identity_reference": "front.png"},
+        {"shot_role": "dialogue", "framing": "close"})
+    assert metrics["face_identity_audit"]["status"] == "needs_review"
+    audit.assert_called_with("clip.mp4", "front.png")
+
+
+def test_local_repair_reenters_review_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from src.tasks import video_tasks as t
+    from src.services.generation_quality_policy import video_quality_budget
+    from dataclasses import replace
+
+    monkeypatch.setattr(t.settings, "FACE_IDENTITY_REPAIR_ENABLED", True)
+    monkeypatch.setattr(t.settings, "FACE_IDENTITY_AUDIT_ENABLED", True)
+    budget = replace(video_quality_budget(None, None), candidate_count=1, refinement_passes=0)
+    monkeypatch.setattr(t, "video_quality_budget", lambda *_: budget)
+    monkeypatch.setattr(t, "_scene_review_payload", lambda *_: {"visible_characters": [{"name": "A"}]})
+    monkeypatch.setattr(t, "video_candidate_metrics", lambda path: {"status": "available"})
+    monkeypatch.setattr(t, "video_start_frame_reference_metrics", lambda *_: {})
+    monkeypatch.setattr(t, "_video_candidate_passes", lambda c: c["technical_metrics"]["face_identity_audit"]["status"] == "passed")
+    monkeypatch.setattr(t, "_select_best_video_candidate", lambda candidates, *a, **kw: candidates)
+    monkeypatch.setattr(t, "GenerationReviewService", lambda: SimpleNamespace(
+        review_video=lambda *a: {"status": "passed", "average": 5}))
+    scene = SimpleNamespace(scene_number=1, visual_description="close", dialogue="", image_path="first.png")
+    plan = SimpleNamespace(as_dict=lambda: {"shot_role": "emotion_reaction", "framing": "close"})
+    service = SimpleNamespace(last_result_metadata={"provider_name": "local_comfyui"},
+                              generate_video=lambda **kw: kw["output_path"])
+    audit = Mock(side_effect=[{"status": "needs_review", "detection_ratio": 1, "safe_frame_ratio": 1,
+                               "blocking_issues": ["identity_drift"]}, {"status": "passed"}])
+    monkeypatch.setattr(t, "audit_video_identity", audit)
+    repair = Mock(return_value={"status": "candidate", "output": str(tmp_path / "repaired.mp4")})
+    monkeypatch.setattr(t, "repair_video_identity", repair)
+    candidates = t._generate_quality_video_candidates(
+        service, scene, None, str(tmp_path / "out.mp4"), None, num_frames=25, fps=24,
+        motion_bucket_id=100, noise_aug_strength=.03, sample_reference="actor.png", shot_plan=plan)
+    assert len(candidates) == 2 and audit.call_count == 2 and repair.call_count == 1
+    assert candidates[0]["technical_metrics"]["face_identity_audit"]["status"] == "needs_review"
+    assert candidates[1]["technical_metrics"]["face_identity_audit"]["status"] == "passed"
+
+
+def test_jump_requires_motion_regeneration_not_face_swap():
+    from src.tasks import video_tasks as t
+    audit = {"status": "needs_review", "detection_ratio": 1, "safe_frame_ratio": 1,
+             "blocking_issues": ["identity_drift", "face_position_jump"]}
+    assert not t._repairable_face(audit)
+    action = t._video_repair_action_from_candidates([{"technical_metrics": {"face_identity_audit": audit}}])
+    assert action == "lower_motion_and_regenerate_video"
+    motion, noise = t._apply_video_repair_action(100, .03, action)
+    assert motion < 100 and noise < .03
+
+
 def test_video_reference_tracks_view_without_using_back_as_face(monkeypatch):
     from types import SimpleNamespace
     from src.tasks import image_tasks, video_tasks

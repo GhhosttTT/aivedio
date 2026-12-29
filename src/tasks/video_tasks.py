@@ -56,6 +56,7 @@ from src.services.video_quality_metrics import (
 from src.services.visual_style_assets import VisualStyleAssetService
 from src.services.video_director_service import VideoDirectorService, VideoShotPlan, get_video_director_service
 from src.services.local_face_identity_audit import audit_video_identity
+from src.services.local_face_identity_repair import repair_video_identity
 from src.services.local_video_engine_router import resolve_local_video_engine_routes
 from src.services import ltx_union, motion_tracks, motion_track_review, pose_review, union_reference
 from src.services.local_omni_provider import OmniArtifactError, prepare_omni_shot
@@ -1373,10 +1374,20 @@ def _scene_review_payload(scene: Scene, project_id: int | None = None, db=None) 
     visible_characters = []
     character_sheet_contract = {"prompt": "", "negative": "", "references": [], "identity_contrast_matrix": {}}
     style_service = VisualStyleAssetService()
+    front_reference = None
     if project_id is not None and db is not None:
         from src.tasks.image_tasks import _character_sheet_generation_contract, _visible_character_payload
         visible_characters = _visible_character_payload(scene, project_id, db)
         character_sheet_contract = _character_sheet_generation_contract(visible_characters)
+        if settings.FACE_IDENTITY_AUDIT_ENABLED and len(visible_characters) == 1:
+            view = visible_characters[0].get("turnaround_reference") or {}
+            if view.get("view") in {"side", "three_quarter_left", "three_quarter_right",
+                                    "expression_intense", "expression_neutral"}:
+                from src.tasks.image_tasks import _visual_character, _turnaround_control_for_character
+                character = _visual_character(scene, project_id, db)
+                if character:
+                    front = _turnaround_control_for_character(character, project_id, "front")
+                    front_reference = (front or {}).get("path")
     shot_aesthetic_profile = style_service.shot_aesthetic_profile(
         scene,
         visible_count=len(visible_characters),
@@ -1393,6 +1404,7 @@ def _scene_review_payload(scene: Scene, project_id: int | None = None, db=None) 
         "shot_spec": shot_spec if isinstance(shot_spec, dict) else None,
         "visible_characters": visible_characters,
         "character_sheet_contract": character_sheet_contract["prompt"],
+        **({"front_identity_reference": front_reference} if front_reference else {}),
         "character_sheet_references": character_sheet_contract["references"],
         "identity_contrast_matrix": character_sheet_contract["identity_contrast_matrix"],
         "platform_aesthetic_contract": style_service.platform_aesthetic_contract(project_id),
@@ -1418,7 +1430,16 @@ def _attach_face_identity_evidence(metrics: dict, video_path: str, reference: st
         term in framing for term in ("close", "medium", "近景", "特写", "中景")
     ):
         return
-    metrics["face_identity_audit"] = audit_video_identity(video_path, reference)
+    audit = audit_video_identity(video_path, reference)
+    front = scene_payload.get("front_identity_reference")
+    if front and front != reference and audit.get("status") == "passed":
+        baseline = audit_video_identity(video_path, front)
+        if baseline.get("status") != "passed":
+            audit = {**baseline, "view_audit": audit, "error": "Front identity check: " +
+                     str(baseline.get("error") or baseline.get("status"))}
+        else:
+            audit = {**audit, "front_similarity_p10": baseline.get("similarity_p10")}
+    metrics["face_identity_audit"] = audit
 
 
 def _current_scene_story_contract(scene: Scene, project_id: int, db) -> dict:
@@ -3323,12 +3344,29 @@ def _pixel_format_chroma_rank(pixel_format: str) -> int:
     return 0
 
 
+def _repairable_face(audit: dict) -> bool:
+    if audit.get("status") != "needs_review":
+        return False
+    issues = set(audit.get("blocking_issues") or [])
+    return ("face_position_jump" not in issues
+            and audit.get("detection_ratio", 0) >= settings.FACE_IDENTITY_MIN_DETECTION_RATIO
+            and audit.get("safe_frame_ratio", 0) >= settings.FACE_IDENTITY_MIN_SAFE_FRAME_RATIO
+            and (bool(issues & {"identity_drift", "low_face_detail"})
+                 or audit.get("similarity_p10", 1) < settings.FACE_IDENTITY_MIN_SIMILARITY))
+
+
 def _video_repair_action_from_candidates(candidates: list[dict]) -> str | None:
     """Infer the next automatic video repair action from failed candidate reviews."""
     if not candidates:
         return None
+    best = max(candidates, key=_video_candidate_rank)
+    metrics = best.get("technical_metrics") or {}
+    audit = metrics.get("face_identity_audit") or {}
+    if ("face_position_jump" in (audit.get("blocking_issues") or [])
+            or (metrics.get("motion_jitter_ratio") or 0) > settings.GENERATION_VIDEO_MAX_MOTION_JITTER_RATIO):
+        return "lower_motion_and_regenerate_video"
     queue = build_repair_queue(
-        {"status": "needs_review", "candidates": sorted(candidates, key=_video_candidate_rank, reverse=True)[:1]},
+        {"status": "needs_review", "candidates": [best]},
         "video",
     )
     for item in queue:
@@ -3643,6 +3681,7 @@ def _generate_quality_video_candidates(
     next_candidate_index = 1
     total_generation_attempts = 0
     duplicate_candidates = 0
+    face_repair_attempted = False
     while pass_index <= max_refinement_passes:
         generated = []
         pass_fingerprints: list[tuple[int, dict]] = []
@@ -3674,6 +3713,15 @@ def _generate_quality_video_candidates(
                 pass_budget.max_candidates,
                 max(pass_budget.candidate_count, route_count),
             )
+            motion_retry = (
+                pass_index > 0 and not repair_action
+                and current_repair_action == "lower_motion_and_regenerate_video"
+                and any("face_position_jump" in (((item.get("technical_metrics") or {}).get(
+                    "face_identity_audit") or {}).get("blocking_issues") or [])
+                        for item in candidates if item.get("pass") == pass_index - 1)
+            )
+            if motion_retry and not route_count:
+                target_candidates = 1
             attempt_multiplier = max(1.0, min(float(settings.GENERATION_VIDEO_MAX_ATTEMPT_MULTIPLIER), 3.0))
             max_attempts = max(target_candidates, int(ceil(target_candidates * attempt_multiplier)))
             accepted_candidates = 0
@@ -3838,6 +3886,20 @@ def _generate_quality_video_candidates(
             _attach_face_identity_evidence(
                 candidate_technical_metrics, generated_path, reference, scene_payload, shot_plan_payload,
             )
+            audit = candidate_technical_metrics.get("face_identity_audit") or {}
+            if (not face_repair_attempted and settings.FACE_IDENTITY_REPAIR_ENABLED
+                    and generated_candidate["provider_metadata"].get("provider_name") == "local_comfyui"
+                    and reference and reference != scene.image_path and _repairable_face(audit)):
+                face_repair_attempted = True
+                result = repair_video_identity(generated_path, scene_payload.get("front_identity_reference") or reference)
+                candidate_technical_metrics["face_repair_attempt"] = result
+                if result.get("status") == "candidate":
+                    # Append once so the normal review loop recomputes all evidence on the new file.
+                    generated.append({**generated_candidate, "index": next_candidate_index,
+                                      "path": result["output"], "technical_metrics": None,
+                                      "provider_metadata": {**generated_candidate["provider_metadata"],
+                                                            "face_repair_source": str(generated_path)}})
+                    next_candidate_index += 1
             _apply_audio_quality_contract(
                 candidate_technical_metrics,
                 generated_candidate.get("provider_metadata"),
@@ -3922,6 +3984,8 @@ def _generate_quality_video_candidates(
         if any(_video_candidate_passes(candidate) for candidate in candidates) and pass_index + 1 >= minimum_quality_passes(pass_budget):
             break
         if all(candidate.get("status") == "error" for candidate in pass_candidates):
+            break
+        if motion_retry and not route_count:
             break
         if pass_index >= max_refinement_passes and max_refinement_passes < 4:
             next_repair_action = repair_action or _video_repair_action_from_candidates(candidates)

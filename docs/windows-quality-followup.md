@@ -16,6 +16,20 @@
 
 高细节档尚未验证 12GB 显存峰值、耗时或主观画质提升。放大导出分辨率不能证明真实细节提升。未下载 ControlNet、超分或口型模型，也未验证情绪配音和人物跨镜头稳定性。
 
+## 单人镜头身份修复
+
+在生成机的本地 .env 中设置 FACE_IDENTITY_AUDIT_ENABLED=true 和 FACE_IDENTITY_REPAIR_ENABLED=true。
+FACE_IDENTITY_RUNTIME 指向装有 InsightFace、OpenCV 和 ONNX Runtime 的 Python。
+FACE_IDENTITY_MODEL_ROOT 下需要 models/buffalo_l/det_10g.onnx 和 models/buffalo_l/w600k_r50.onnx。
+FACE_IDENTITY_SWAPPER_PATH 指向已有且获授权的兼容 InsightFace 局部换脸 ONNX 文件。
+重启任务进程后生效。默认不开启，不自动下载权重。
+
+仅处理本地 ComfyUI 正式候选中具备独立角色参考的单人对白、反应或近景镜头。
+视频生成释放资源后，修复进程逐帧使用 CPU，生成独立候选并重新审核。每镜每轮生产最多尝试一次。
+画面出现多人、检测覆盖不足或缺权重时不使用修复片。此路径为参考脸局部重建，不是扩散模型超分。
+位置突跳优先降运动强度重拍。多角度画册有正脸时额外比对正脸；极端侧脸需人工检查误拒率。
+需在目标显卡上分别记录原片和修复片的身份分数、五官清晰度、嘴型及耗时，确认可用后再批量开启。
+
 ## GPU 验收顺序
 
 1. 固定首帧、提示词和 seed，比较默认档与细节档的单镜结果、耗时、显存峰值及面部细节。

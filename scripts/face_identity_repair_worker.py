@@ -51,12 +51,14 @@ def main() -> int:
         return 0
 
     try:
-        app = FaceAnalysis(name="buffalo_l", root=str(model_root), providers=["CPUExecutionProvider"])
+        app = FaceAnalysis(name="buffalo_l", root=str(model_root), providers=["CPUExecutionProvider"],
+                           allowed_modules=["detection", "recognition"])
         app.prepare(ctx_id=-1, det_size=(640, 640))
     except Exception as exc:
         print("FACE_REPAIR_RESULT=" + json.dumps({"status": "unavailable", "error": f"face analysis unavailable: {exc}"}))
         return 0
-    reference_face = _largest_face(app.get(reference_image))
+    references = app.get(reference_image)
+    reference_face = references[0] if len(references) == 1 else None
     if reference_face is None:
         print("FACE_REPAIR_RESULT=" + json.dumps({"status": "unavailable", "error": "no face in reference"}))
         return 0
@@ -77,9 +79,9 @@ def main() -> int:
         return 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_video = output_path.with_suffix(".silent.mp4")
+    temp_video = output_path.with_suffix(".silent.avi")
     writer = cv2.VideoWriter(
-        str(temp_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
+        str(temp_video), cv2.VideoWriter_fourcc(*"FFV1"), fps, (width, height)
     )
     processed = 0
     swapped = 0
@@ -88,7 +90,9 @@ def main() -> int:
         if not ok:
             break
         faces = app.get(frame)
-        target = _largest_face(faces)
+        if len(faces) > 1:
+            break
+        target = faces[0] if faces else None
         if target is not None:
             x1, y1, x2, y2 = [float(value) for value in target.bbox]
             if min(x2 - x1, y2 - y1) >= args.min_face_size:
@@ -99,7 +103,7 @@ def main() -> int:
     capture.release()
     writer.release()
 
-    if processed < 1 or swapped / max(processed, 1) < 0.5:
+    if processed != frame_count or swapped / max(processed, 1) < 0.75:
         temp_video.unlink(missing_ok=True)
         print("FACE_REPAIR_RESULT=" + json.dumps({
             "status": "needs_review",
@@ -114,7 +118,7 @@ def main() -> int:
     command = [
         "ffmpeg", "-y", "-i", str(temp_video), "-i", str(video_path),
         "-map", "0:v:0", "-map", "1:a?", "-c:v", "libx264",
-        "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(output_path),
+        "-threads", "2", "-crf", "15", "-pix_fmt", "yuv420p", "-c:a", "copy", str(output_path),
     ]
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
     temp_video.unlink(missing_ok=True)
