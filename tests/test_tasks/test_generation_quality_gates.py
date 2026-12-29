@@ -5557,3 +5557,9 @@ def test_formal_composition_does_not_accept_preview_even_with_quality_sidecar(tm
         assert actual == (None if directory=='media_smoke' else payload)
         if directory=='images':
             p.write_bytes(b'changed');assert _read_scene_image_quality_report(SimpleNamespace(image_path=str(p))) is None
+
+
+def test_full_body_framing_preserves_explicit_character_angle():
+    assert _turnaround_view_for_scene(None, "全身背影") == "back"
+    assert _turnaround_view_for_scene(None, "full body side profile") == "side"
+    assert _turnaround_view_for_scene(None, "全身右侧45度侧脸") == "three_quarter_right"

@@ -58,18 +58,18 @@ def _turnaround_view_for_scene(scene: Scene | None, prompt: str = "") -> str:
         return "expression_intense"
     if any(term in text for term in ("neutral expression", "calm close-up", "passport-like", "定妆特写", "平静特写")):
         return "expression_neutral"
-    if any(term in text for term in ("full body", "head-to-toe", "wide full shot", "全身", "从头到脚")):
-        return "full_body"
     if any(term in text for term in ("back view", "rear view", "from behind", "turns away", "背影", "背面", "背对")):
         return "back"
-    if any(term in text for term in ("side view", "side profile", "profile", "90 degree", "侧脸", "侧面", "侧身")):
-        return "side"
     if any(term in text for term in ("three-quarter left", "left three quarter", "left 45", "左45", "左侧45")):
         return "three_quarter_left"
     if any(term in text for term in ("three-quarter right", "right three quarter", "right 45", "右45", "右侧45")):
         return "three_quarter_right"
     if any(term in text for term in ("three-quarter", "three quarter", "45 degree", "45度", "斜侧")):
         return "three_quarter_left"
+    if any(term in text for term in ("side view", "side profile", "profile", "90 degree", "侧脸", "侧面", "侧身")):
+        return "side"
+    if any(term in text for term in ("full body", "head-to-toe", "wide full shot", "全身", "从头到脚")):
+        return "full_body"
     return "front"
 
 
