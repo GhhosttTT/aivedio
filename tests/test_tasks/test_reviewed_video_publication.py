@@ -231,3 +231,52 @@ def test_draft_encoder_failure_keeps_previous_publication(shot, monkeypatch):
     assert path.read_bytes() == b"previous"
     assert json.loads(path.with_suffix(".quality.json").read_text()) == {"original": True}
     assert not list(path.parent.glob("*.draft.mp4"))
+
+
+@pytest.mark.parametrize("status", ["error", "unknown", "needs_review", "changed"])
+def test_normalized_review_failure_never_inherits_candidate_pass(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    monkeypatch.setattr(tasks, "_scene_review_payload", lambda *_: {"scene_number": 1})
+    monkeypatch.setattr(tasks, "_scene_end_frame_path", lambda *_: None)
+    monkeypatch.setattr(tasks, "video_candidate_metrics", lambda *_: {"status": "available", "technical_score": 5})
+    monkeypatch.setattr(tasks, "video_start_frame_reference_metrics", lambda *_: {})
+    video = tmp_path / "normalized.mp4"
+    video.write_bytes(b"normalized")
+    digest = file_hash(video)
+    original = {"status": "passed", "selected_path": "before-normalization.mp4"}
+
+    def review(*args):
+        if status == "changed":
+            video.write_bytes(b"changed since review")
+            return {"status": "passed", "average": 5, "video_sha256": digest}
+        return {"status": status, "average": 4, "error": "inspect the last shot"}
+
+    monkeypatch.setattr(tasks, "GenerationReviewService", lambda: SimpleNamespace(review_video=review))
+    scene = SimpleNamespace(id=1, scene_number=1, image_path="opening.png")
+    if status == "needs_review":
+        tasks._review_final_video_after_postprocess(str(video), scene, 1, None, quality_report=original)
+    else:
+        with pytest.raises(ReviewError, match="changed|inspect the last shot"):
+            tasks._review_final_video_after_postprocess(str(video), scene, 1, None, quality_report=original)
+    report = json.loads(video.with_suffix(".quality.json").read_text())
+    assert report["status"] == report["generation_run_evidence"]["status"] == "needs_review"
+    assert report["generation_run_evidence"]["accepted_video_sha256"] is None
+    assert report["final_video_review"]["status"] != "passed"
+    assert report["error"]
+
+
+@pytest.mark.parametrize("score", [None, True, "high", float("nan"), float("inf"), 5.5])
+def test_invalid_review_score_cannot_replace_a_valid_candidate(tmp_path, monkeypatch, score):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    invalid, valid = tmp_path / "invalid.mp4", tmp_path / "valid.mp4"
+    invalid.write_bytes(b"invalid")
+    valid.write_bytes(b"valid")
+    candidates = [
+        {"index": i, "path": str(p), "status": "passed", "average": average, "technical_metrics": {"status": "available"}}
+        for i, p, average in ((1, invalid, score), (2, valid, 4.5))
+    ]
+    _, report = tasks._select_best_video_candidate(candidates, str(tmp_path / "out.mp4"), tmp_path / "quality.json")
+    assert report["selected_path"] == str(valid)
+    assert report["candidates"][-1]["status"] == "error"
+    assert report["generation_run_evidence"]["promoted_path"] == str(tmp_path / "out.mp4")
+    json.dumps(report, allow_nan=False)

@@ -200,7 +200,8 @@ def build_video_generation_evidence(
         "selected_video_sha256": selected_video_sha256,
         "accepted_video_sha256": (
             quality_report.get("video_sha256")
-            if isinstance(quality_report.get("video_sha256"), str)
+            if quality_report.get("status") == "passed"
+            and isinstance(quality_report.get("video_sha256"), str)
             and len(quality_report.get("video_sha256")) == 64
             else None
         ),

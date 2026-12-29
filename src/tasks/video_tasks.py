@@ -37,6 +37,7 @@ from src.services.generation_review import (
     attach_video_character_distinctiveness_gate,
     attach_video_performance_gate,
     file_hash,
+    is_valid_review_score,
     platform_video_score,
     write_report,
 )
@@ -2878,6 +2879,15 @@ def _video_selection_components(candidate: dict) -> dict[str, float]:
     }
 
 
+def _validate_video_decision(review: dict) -> None:
+    """Exclude malformed reviewer results before scoring, retry or delivery."""
+    if is_valid_review_score(review.get("average")):
+        return
+    if review.get("status") in ("passed", "needs_review"):
+        review.update(status="error", error="Video review returned an invalid average score")
+    review["average"] = 0
+
+
 def _review_final_video_after_postprocess(
     video_path: str,
     scene: Scene,
@@ -2895,6 +2905,7 @@ def _review_final_video_after_postprocess(
     shot_plan_payload = scene_payload.get("shot_plan") or (shot_plan.as_dict() if shot_plan else None)
     review_scene_payload = {**scene_payload, "shot_plan": shot_plan_payload}
     review_path = Path(video_path).with_suffix(".final_review.json")
+    input_digest = file_hash(Path(video_path))
     technical_metrics = video_candidate_metrics(video_path)
     technical_metrics["start_frame_reference"] = video_start_frame_reference_metrics(
         video_path, scene.image_path,
@@ -2959,9 +2970,13 @@ def _review_final_video_after_postprocess(
         review_path,
         reference,
     )
+    _validate_video_decision(review)
+    if (review.get("video_sha256", input_digest) != input_digest
+            or file_hash(Path(video_path)) != input_digest):
+        review.update(status="error", error="Video changed during final review")
     final_review = {
         "path": video_path,
-        "video_sha256": file_hash(Path(video_path)),
+        "video_sha256": input_digest,
         "status": review.get("status"),
         "average": review.get("average", 0),
         "review_path": str(review_path),
@@ -3007,7 +3022,6 @@ def _review_final_video_after_postprocess(
         final_review["error"] = review["error"]
     quality_report["video_sha256"] = final_review["video_sha256"]
     quality_report["final_video_review"] = final_review
-    quality_report["generation_run_evidence"] = build_video_generation_evidence(quality_report)
     gate_ok, gate_scores = _video_gate_passes(final_review)
     aesthetic_ok = _video_aesthetic_gate_passes(final_review)
     reference_ok = _platform_reference_gate_passes(final_review)
@@ -3025,20 +3039,24 @@ def _review_final_video_after_postprocess(
         final_review.get("technical_score"),
         enforce_technical_evidence=True,
     )
-    if acceptance_error and (
-        settings.GENERATION_REQUIRE_VIDEO_REVIEW or _required_video_evidence_error(final_review, final=True)
-    ):
+    missing_decision = final_review["status"] not in ("passed", "needs_review")
+    if missing_decision:
+        acceptance_error = final_review.get("error") or acceptance_error or "Final video review is unavailable"
+    if acceptance_error:
+        final_review["status"] = "error" if missing_decision else "needs_review"
         final_review["error"] = acceptance_error
         quality_report["status"] = "needs_review"
         quality_report["error"] = acceptance_error
         quality_report["repair_queue"] = build_repair_queue(
-            {"status": "needs_review", "candidates": [final_review]},
-            "video",
+            {"status": "needs_review", "candidates": [final_review]}, "video",
         )
-        quality_report["generation_run_evidence"] = build_video_generation_evidence(quality_report)
-        write_report(Path(video_path).with_suffix(".quality.json"), quality_report)
-        raise ReviewError(quality_report["error"])
+    quality_report["generation_run_evidence"] = build_video_generation_evidence(quality_report)
     write_report(Path(video_path).with_suffix(".quality.json"), quality_report)
+    if acceptance_error and (
+        missing_decision or settings.GENERATION_REQUIRE_VIDEO_REVIEW
+        or _required_video_evidence_error(final_review, final=True)
+    ):
+        raise ReviewError(acceptance_error)
     return quality_report
 
 
@@ -3553,6 +3571,7 @@ def _select_best_video_candidate(
     # can even point at stale files left by an earlier run at the same path.
     reviewed, skipped = [], []
     for candidate in candidates:
+        _validate_video_decision(candidate)
         if candidate.get("status") not in ("passed", "needs_review"):
             skipped.append(candidate)
             continue
@@ -3612,7 +3631,6 @@ def _select_best_video_candidate(
         report["quality_budget"] = quality_budget
         if isinstance(quality_budget.get("engine_diversity"), dict):
             report["engine_diversity"] = quality_budget["engine_diversity"]
-    report["generation_run_evidence"] = build_video_generation_evidence(report)
     required_error = _required_video_evidence_error(best)
     if required_error:
         report["error"] = required_error
@@ -3665,6 +3683,7 @@ def _select_best_video_candidate(
     elif isinstance(performance_gate, dict) and performance_gate.get("status") != "passed":
         report["error"] = "Selected video performance gate did not pass"
     if report["status"] != "passed" and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or required_error):
+        report["generation_run_evidence"] = build_video_generation_evidence(report)
         attach_repair_queue(report, "video")
         write_report(report_path, report)
         raise ReviewError(
@@ -3675,6 +3694,7 @@ def _select_best_video_candidate(
     Path(final_path).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(best["path"], final_path)
     report["promoted_path"] = final_path
+    report["generation_run_evidence"] = build_video_generation_evidence(report)
     if report["status"] != "passed":
         attach_repair_queue(report, "video")
     write_report(report_path, report)
@@ -4026,6 +4046,7 @@ def _generate_quality_video_candidates(
                 review_path,
                 reference,
             )
+            _validate_video_decision(review)
             candidate = {
                 "index": index,
                 "pass": generated_candidate["pass"],
@@ -4488,6 +4509,7 @@ def generate_video_task(
             )
             result_path = normalized
             quality_report["promoted_path"] = result_path
+            quality_report["generation_run_evidence"] = build_video_generation_evidence(quality_report)
             continuity_metadata_path = _write_scene_continuity_metadata(
                 result_path,
                 {

@@ -245,7 +245,7 @@ def weighted_review_score(review: dict, weights: dict[str, float]) -> float | No
     weight_total = 0.0
     for key, weight in weights.items():
         value = review.get(key)
-        if not isinstance(value, dict) or not _is_valid_score(value.get("score")):
+        if not isinstance(value, dict) or not is_valid_review_score(value.get("score")):
             continue
         weighted_total += float(value["score"]) * weight
         weight_total += weight
@@ -270,12 +270,11 @@ def _clamp_score(value: float) -> float:
     return round(max(0.0, min(5.0, value)), 2)
 
 
-def _is_valid_score(value) -> bool:
+def is_valid_review_score(value) -> bool:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
-        and math.isfinite(float(value))
-        and 0 <= float(value) <= 5
+        and 0 <= value <= 5
     )
 
 
@@ -289,7 +288,7 @@ def _feature_score_or_missing(
     item = supplied.get(feature) if isinstance(supplied, dict) else None
     score = item.get("score") if isinstance(item, dict) else None
     evidence = str(item.get("evidence") or "").strip() if isinstance(item, dict) else ""
-    if not _is_valid_score(score):
+    if not is_valid_review_score(score):
         missing.append(feature)
         return {
             "score": 0.0,
