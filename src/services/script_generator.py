@@ -18,6 +18,7 @@ from src.utils.logger import logger
 from src.services.generation_review import GenerationReviewService, TextReviewer, require_passed
 from src.utils.storage import storage_manager
 from src.services.topic_brief import TopicBriefService
+from src.services.storyboard_skill import audit_storyboard
 import asyncio
 
 
@@ -63,6 +64,21 @@ def _send_websocket_message(project_id: int, message: dict):
 class ScriptParseError(Exception):
     """剧本解析错误"""
     pass
+
+
+def _review_storyboard(reviewer, script, path):
+    board = audit_storyboard(script["scenes"])
+    script["storyboard_audit"] = board
+    if board["status"] == "unavailable":
+        logger.warning("{}", board["error"])
+    report = reviewer.review_story(script, path)
+    issues = [gate["detail"] for gate in board.get("gates", []) if not gate["ok"]]
+    if issues:
+        report["status"] = "needs_review"
+        report["review"] = {**(report.get("review") or {}), "storyboard_issues": issues}
+        from src.services.generation_review import write_report
+        write_report(path, report)
+    return report
 
 
 class ScriptGenerator:
@@ -232,7 +248,7 @@ class ScriptGenerator:
             for attempt in range(4):
                 if outline or project.outline:
                     parsed_script["source_outline"] = outline or project.outline
-                review = reviewer.review_story(parsed_script, review_path.with_name(f"story_attempt_{attempt}.json"))
+                review = _review_storyboard(reviewer, parsed_script, review_path.with_name(f"story_attempt_{attempt}.json"))
                 from src.services.generation_review import write_report
                 write_report(review_path, review)
                 if review["status"] != "needs_review" or attempt == 3:
@@ -299,7 +315,7 @@ class ScriptGenerator:
                 if outline or project.outline:
                     fallback["source_outline"] = outline or project.outline
                 review_path = storage_manager.get_project_path(project_id) / "reviews" / "story.json"
-                review = GenerationReviewService(TextReviewer(self.llm_service)).review_story(
+                review = _review_storyboard(GenerationReviewService(TextReviewer(self.llm_service)),
                     fallback, review_path.with_name("story_fallback.json")
                 )
                 from src.services.generation_review import write_report
@@ -554,7 +570,7 @@ Prefer a clean 5-beat structure: setup, misunderstanding, clarification, small e
                 )
             if project.outline:
                 current_script["source_outline"] = project.outline
-            review = reviewer.review_story(
+            review = _review_storyboard(reviewer,
                 current_script,
                 review_path.with_name(f"{review_path.stem}_repair_attempt_{attempt + 1}.json"),
             )
@@ -567,7 +583,7 @@ Prefer a clean 5-beat structure: setup, misunderstanding, clarification, small e
         fallback_script = self._build_safe_fallback_script(project, current_script, expected_scenes)
         if project.outline:
             fallback_script["source_outline"] = project.outline
-        review = reviewer.review_story(
+        review = _review_storyboard(reviewer,
             fallback_script,
             review_path.with_name(f"{review_path.stem}_repair_fallback.json"),
         )
