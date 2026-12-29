@@ -2039,20 +2039,31 @@ def _sequence_segment_quality_report(
         expected_duration_seconds=expected_duration_seconds,
         scene_number=getattr(scene, "scene_number", None),
     )
+    if segment_metadata.get("video_sha256"):
+        segment_metadata["sequence_source_video_sha256"] = segment_metadata["video_sha256"]
+    segment_metadata["video_sha256"] = file_hash(Path(segment_path))
     base_report = {
         "kind": "video_candidate_selection",
         "status": "passed",
         "selected_provider_metadata": segment_metadata,
     }
-    if settings.GENERATION_REQUIRE_VIDEO_REVIEW:
-        return _review_final_video_after_postprocess(
-            segment_path,
-            scene,
-            project_id,
-            db,
-            quality_report=base_report,
-            reference=_reference_for_scene(scene, project_id, db),
+    if settings.GENERATION_REQUIRE_VIDEO_REVIEW or settings.FACE_IDENTITY_AUDIT_ENABLED:
+        # A sequence may cut to a listener or an entirely different cast.
+        # Resolve identity, framing and performance requirements for this cut.
+        scene_payload = _scene_review_payload(scene, project_id, db)
+        reference = _reference_for_scene(scene, project_id, db)
+        plan = VideoDirectorService(planning_only=True).plan_scene(
+            scene, project_id, scene_payload["visible_characters"],
+            story_contract=scene_payload.get("story_contract"),
         )
+        if expected_duration_seconds is not None:
+            plan = replace(plan, target_duration_seconds=expected_duration_seconds,
+                           num_frames=max(1, ceil(expected_duration_seconds * plan.fps)))
+        if settings.GENERATION_REQUIRE_VIDEO_REVIEW:
+            return _review_final_video_after_postprocess(
+                segment_path, scene, project_id, db, quality_report=base_report,
+                reference=reference, shot_plan=plan, review_payload=scene_payload,
+            )
 
     metrics = video_candidate_metrics(segment_path)
     metrics["start_frame_reference"] = video_start_frame_reference_metrics(
@@ -2065,6 +2076,8 @@ def _sequence_segment_quality_report(
             segment_path, end_frame_reference,
         )
     _apply_audio_quality_contract(metrics, segment_metadata)
+    if settings.FACE_IDENTITY_AUDIT_ENABLED:
+        _attach_face_identity_evidence(metrics, segment_path, reference, scene_payload, plan.as_dict())
     error = None
     if metrics.get("status") != "available":
         error = "sequence segment technical metrics are unavailable"
@@ -2099,10 +2112,11 @@ def _sequence_segment_quality_report(
         < settings.GENERATION_VIDEO_END_FRAME_REFERENCE_MIN_SCORE
     ):
         error = "sequence segment ending frame reference did not pass"
+    error = _required_video_evidence_error({"technical_metrics": metrics}, final=True) or error
     report = {
         **base_report,
         "status": "needs_review" if error else "passed",
-        "video_sha256": file_hash(Path(segment_path)),
+        "video_sha256": segment_metadata["video_sha256"],
         "technical_metrics": metrics,
         "error": error,
     }
@@ -2177,6 +2191,7 @@ def _derive_sequence_segment_provider_metadata(
     ).encode("utf-8")
     derived_contract["contract_hash"] = hashlib.sha256(encoded).hexdigest()
     metadata["request_contract"] = derived_contract
+    metadata["request_contract_hash"] = derived_contract["contract_hash"]
     metadata["derived_from_sequence"] = True
     return metadata
 
@@ -2846,10 +2861,11 @@ def _review_final_video_after_postprocess(
     quality_report: dict,
     reference: str | None = None,
     shot_plan: VideoShotPlan | None = None,
+    review_payload: dict | None = None,
 ) -> dict:
     """Review the final normalized clip before accepting it for composition."""
     reviewer = GenerationReviewService()
-    scene_payload = _scene_review_payload(scene, project_id, db)
+    scene_payload = review_payload if review_payload is not None else _scene_review_payload(scene, project_id, db)
     shot_plan_payload = shot_plan.as_dict() if shot_plan else None
     review_scene_payload = {**scene_payload, "shot_plan": shot_plan_payload}
     review_path = Path(video_path).with_suffix(".final_review.json")
@@ -4506,7 +4522,6 @@ def generate_sequence_video_task(
     db = next(get_db())
     sequence_path: Path | None = None
     temporary_source: Path | None = None
-    sequence_manifest_path: Path | None = None
     sequence_manifest: dict | None = None
     previous_video_paths: dict[int, str | None] = {}
     staging_paths: list[Path] = []
@@ -4558,7 +4573,6 @@ def generate_sequence_video_task(
         }
         if sequence_path.resolve() in protected_paths:
             raise ValueError("The sequence source must be separate from scene inputs and published shots")
-        sequence_manifest_path = sequence_path.with_suffix(".sequence.json")
         sequence_manifest = {
             "kind": "sequence_source_manifest",
             "status": "processing",
@@ -4698,19 +4712,9 @@ def generate_sequence_video_task(
             "timeline_report_path": str(timeline_report_path),
             "boundary_report_path": str(boundary_report_path),
         })
-        segment_provider_metadata: dict[int, dict] = {}
-        for scene, staging_path, segment in zip(scenes, staging_paths, segments):
-            derived_metadata = _derive_sequence_segment_provider_metadata(
-                sequence_provider_metadata,
-                expected_duration_seconds=getattr(segment, "duration_seconds", None),
-            )
-            segment_provider_metadata[scene.id] = derived_metadata
+        for scene, staging_path, output_path, segment in zip(scenes, staging_paths, output_paths, segments):
             segment_report = _sequence_segment_quality_report(
-                scene,
-                str(staging_path),
-                project_id,
-                db,
-                derived_metadata,
+                scene, str(staging_path), project_id, db, sequence_provider_metadata,
                 expected_duration_seconds=getattr(segment, "duration_seconds", None),
             )
             if segment_report.get("status") != "passed":
@@ -4721,7 +4725,7 @@ def generate_sequence_video_task(
             # Stage provider provenance and the continuity anchor before any
             # segment becomes visible. The sidecars point to final paths,
             # while their source hash is computed from the staged media.
-            output_path = output_paths[scenes.index(scene)]
+            derived_metadata = segment_report.get("selected_provider_metadata") or {}
             _write_provider_metadata(staging_path, derived_metadata)
             last_frame_path = _extract_video_last_frame(staging_path)
             if last_frame_path:
@@ -4769,13 +4773,13 @@ def generate_sequence_video_task(
             },
             "status": "completed",
         }
-    except Exception:
-        if sequence_manifest is not None and sequence_manifest_path is not None:
-            sequence_manifest.update({"status": "failed"})
+    except Exception as exc:
+        if sequence_manifest is not None and sequence_path is not None:
+            sequence_manifest.update({"status": "failed", "error_type": type(exc).__name__})
             try:
-                _write_sequence_manifest(sequence_manifest_path, sequence_manifest)
+                _write_sequence_manifest(sequence_path, sequence_manifest)
             except OSError:
-                logger.warning("Could not persist failed sequence manifest: {}", sequence_manifest_path)
+                logger.warning("Could not persist failed sequence manifest for {}", sequence_path)
         db.rollback()
         if previous_video_paths:
             for scene_id, video_path in previous_video_paths.items():

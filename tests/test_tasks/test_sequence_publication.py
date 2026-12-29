@@ -22,7 +22,7 @@ def sequence(tmp_path, monkeypatch):
             id=number, scene_number=number, project_id=7, character_name=name,
             video_path=str(video), image_path=str(image), audio_duration=None, audio_path=None,
             visual_description=f"close-up of {name}", image_prompt=f"close-up of {name}",
-            dialogue="你好", shot_spec={"shot_role": "dialogue_reaction", "framing": "close-up"},
+            dialogue="你好", shot_spec={"shot_role": "dialogue_reaction"},
         ))
 
     db = Mock()
@@ -104,3 +104,74 @@ def test_prevent_sequence_source_colliding_with_published_shots(sequence):
         sequence.run(sequence_output_path=str(previous))
     sequence.generate.assert_not_called()
     assert previous.read_bytes() == b"original-Bob"
+
+
+def _bind_cast(monkeypatch):
+    monkeypatch.setattr(tasks.settings, "FACE_IDENTITY_AUDIT_ENABLED", True)
+    monkeypatch.setattr(tasks, "_reference_for_scene", lambda scene, *_: f"{scene.character_name}.png")
+    monkeypatch.setattr(tasks, "_scene_review_payload", lambda scene, *_: {
+        "visible_characters": [{"name": scene.character_name}],
+        "story_contract": {"speaker": scene.character_name}, "dialogue": scene.dialogue,
+    })
+
+
+def test_identity_failure_in_second_segment_preserves_all_published_shots(sequence, monkeypatch):
+    _bind_cast(monkeypatch)
+    checks = []
+
+    def audit(path, reference):
+        checks.append((Path(path).read_bytes(), reference))
+        if reference == "Bob.png":
+            return {"status": "needs_review", "error": "Bob identity mismatch"}
+        return {"status": "passed"}
+
+    monkeypatch.setattr(tasks, "audit_video_identity", audit)
+    with pytest.raises(tasks.ReviewError, match="scene 2.*Bob identity mismatch"):
+        sequence.run()
+    assert checks == [(b"new-1", "Alice.png"), (b"new-2", "Bob.png")]
+    assert [Path(s.video_path).read_bytes() for s in sequence.scenes] == [b"original-Alice", b"original-Bob"]
+    assert not list(sequence.root.glob("*.part.mp4"))
+    manifest = json.loads((sequence.root / "sequence_42.sequence.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["error_type"] == "ReviewError"
+    assert not list(sequence.root.glob("*.sequence.sequence.json"))
+
+
+def test_each_segment_has_its_own_plan_for_full_review(sequence, monkeypatch):
+    _bind_cast(monkeypatch)
+    monkeypatch.setattr(tasks.settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    review = Mock(return_value={"status": "passed"})
+    monkeypatch.setattr(tasks, "_review_final_video_after_postprocess", review)
+    sequence.scenes[1].shot_spec = {"shot_role": "emotion_reaction"}
+    assert sequence.run()["status"] == "completed"
+    assert [call.kwargs["reference"] for call in review.call_args_list] == ["Alice.png", "Bob.png"]
+    plans = [call.kwargs["shot_plan"] for call in review.call_args_list]
+    assert [plan.shot_role for plan in plans] == ["dialogue_reaction", "emotion_reaction"]
+    assert all(plan.visible_character_count == 1 for plan in plans)
+    assert all(plan.target_duration_seconds == 2 for plan in plans)
+
+
+def test_segment_metadata_matches_the_published_video_and_its_shot_contract(sequence):
+    source = sequence.root / "sequence_42.mp4"
+    metadata = {
+        "video_sha256": "a" * 64, "request_contract_hash": "original",
+        "request_contract": {
+            "contract_hash": "original", "duration_seconds": 4,
+            "sequence_shot_contracts": [
+                {"scene_number": i, "scene_contract_hash": f"shot-{i}"} for i in (1, 2)
+            ],
+        },
+    }
+    source.with_suffix(".provider.json").write_text(json.dumps(metadata))
+    assert sequence.run()["status"] == "completed"
+    for scene in sequence.scenes:
+        path = Path(scene.video_path)
+        quality = json.loads(path.with_suffix(".quality.json").read_text())
+        provider = json.loads(path.with_suffix(".provider.json").read_text())
+        assert quality["selected_provider_metadata"] == provider
+        assert provider["video_sha256"] == quality["video_sha256"] == tasks.file_hash(path)
+        contract = provider["request_contract"]
+        assert provider["request_contract_hash"] == contract["contract_hash"] != "original"
+        assert contract["sequence_segment_scene_number"] == scene.scene_number
+        assert contract["spatial_asset_pack"]["scene_contract_hash"] == f"shot-{scene.scene_number}"
+        assert contract["duration_seconds"] == 2
