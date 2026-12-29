@@ -3371,9 +3371,11 @@ def _repairable_face(audit: dict) -> bool:
 
 def _video_repair_action_from_candidates(candidates: list[dict]) -> str | None:
     """Infer the next automatic video repair action from failed candidate reviews."""
-    if not candidates:
+    # Dedup records have no review and may carry the failed shot's metrics.
+    usable = [item for item in candidates if item.get("status") not in ("error", "duplicate")]
+    if not usable:
         return None
-    best = max(candidates, key=_video_candidate_rank)
+    best = max(usable, key=_video_candidate_rank)
     metrics = best.get("technical_metrics") or {}
     audit = metrics.get("face_identity_audit") or {}
     if ("face_position_jump" in (audit.get("blocking_issues") or [])
@@ -3488,16 +3490,31 @@ def _select_best_video_candidate(
 ) -> tuple[str, dict]:
     if not candidates:
         raise ReviewError("No video candidates were generated")
+    # Optional editorial gates still need a review decision. Failed generations
+    # can even point at stale files left by an earlier run at the same path.
+    reviewed, skipped = [], []
     for candidate in candidates:
+        if candidate.get("status") not in ("passed", "needs_review"):
+            skipped.append(candidate)
+            continue
         _attach_video_technical_metrics(candidate)
         candidate["critical_floor_score"] = _video_critical_floor_score(candidate)
         candidate["selection_components"] = _video_selection_components(candidate)
         candidate["selection_score"] = _video_selection_score(candidate)
-    ranked = sorted(
-        candidates,
-        key=_video_candidate_rank,
-        reverse=True,
-    )
+        reviewed.append(candidate)
+    if not reviewed:
+        report = {
+            "kind": "video_candidate_selection",
+            "status": "review_unavailable",
+            "error": "All video candidate reviews failed",
+            "candidates": candidates,
+            "quality_budget": quality_budget or {},
+        }
+        report["generation_run_evidence"] = build_video_generation_evidence(report)
+        attach_repair_queue(report, "video")
+        write_report(report_path, report)
+        raise ReviewError(report["error"])
+    ranked = sorted(reviewed, key=_video_candidate_rank, reverse=True) + skipped
     best = ranked[0]
     gate_ok, gate_scores = _video_gate_passes(best)
     aesthetic_gate = best.get("video_aesthetic_gate")
@@ -3997,7 +4014,7 @@ def _generate_quality_video_candidates(
             pass_candidates.append(candidate)
         if any(_video_candidate_passes(candidate) for candidate in candidates) and pass_index + 1 >= minimum_quality_passes(pass_budget):
             break
-        if all(candidate.get("status") == "error" for candidate in pass_candidates):
+        if not any(candidate.get("status") in ("passed", "needs_review") for candidate in pass_candidates):
             break
         if motion_retry and not route_count:
             break
@@ -4007,18 +4024,6 @@ def _generate_quality_video_candidates(
                 max_refinement_passes = pass_index + 1
         current_motion, current_noise = _refined_video_base_params(pass_motion, pass_noise)
         pass_index += 1
-    if all(candidate.get("status") == "error" for candidate in candidates):
-        report = {
-            "kind": "video_candidate_selection",
-            "status": "review_unavailable",
-            "selected_path": candidates[0]["path"],
-            "candidates": candidates,
-            "quality_budget": strongest_budget.as_dict(),
-        }
-        report["generation_run_evidence"] = build_video_generation_evidence(report)
-        attach_repair_queue(report, "video")
-        write_report(Path(selection_path or output_path).with_suffix(".quality.json"), report)
-        raise ReviewError("All video candidate reviews failed")
     engine_diversity = _local_engine_diversity_summary(svd_service, candidates)
     return _select_best_video_candidate(
         candidates,

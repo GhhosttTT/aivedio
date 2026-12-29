@@ -141,3 +141,25 @@ def test_publish_failure_restores_previous_clip_and_all_sidecars(shot, monkeypat
     assert not path.with_suffix(".final_review.json").exists()
     assert path.with_suffix(".last_frame.png").read_bytes() == b"previous frame"
     assert not list(path.parent.glob("*.bak"))
+
+
+def test_skipped_candidates_cannot_replace_prior_video_or_trigger_a_repair(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    previous = tmp_path / "previous.mp4"
+    previous.write_bytes(b"approved")
+    stale = tmp_path / "stale-candidate.mp4"
+    stale.write_bytes(b"stale")
+    skipped = [
+        {"path": str(stale), "status": "error", "stage": "generation", "index": 1},
+        {"path": str(stale), "status": "duplicate", "index": 2, "duplicate_of": 1,
+         "technical_metrics": {"motion_jitter_ratio": 100}},
+    ]
+    assert tasks._video_repair_action_from_candidates(skipped) is None
+    report = tmp_path / "selection.json"
+    with pytest.raises(ReviewError, match="All video candidate reviews failed"):
+        tasks._select_best_video_candidate(skipped, str(previous), report)
+    failed = json.loads(report.read_text())
+    assert failed["status"] == "review_unavailable"
+    assert failed["generation_run_evidence"]["selected_path"] is None
+    assert "promoted_path" not in failed
+    assert previous.read_bytes() == b"approved"

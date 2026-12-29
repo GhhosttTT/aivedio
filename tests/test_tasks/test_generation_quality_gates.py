@@ -3538,7 +3538,10 @@ def test_pending_comfy_job_does_not_start_another_candidate(project_data, tmp_pa
     generator.generate_video.assert_called_once()
 
 
-def test_video_generation_blocks_when_all_candidate_reviews_error_even_if_review_not_required(project_data, tmp_path, monkeypatch):
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_video_generation_blocks_when_all_candidate_reviews_error_even_if_review_not_required(
+    project_data, tmp_path, monkeypatch, deduplicate,
+):
     db, project, scene, _, _ = project_data
     scene.image_path = str(tmp_path / "source.png")
     Path(scene.image_path).write_bytes(b"image")
@@ -3555,7 +3558,11 @@ def test_video_generation_blocks_when_all_candidate_reviews_error_even_if_review
 
     output = tmp_path / "scene.mp4"
     monkeypatch.setattr("src.tasks.video_tasks.GenerationReviewService", FakeReviewService)
-    monkeypatch.setattr("src.tasks.video_tasks.settings.GENERATION_VIDEO_CANDIDATES", 1)
+    monkeypatch.setattr("src.tasks.video_tasks.video_quality_budget", lambda *_: QualityBudget(2, 0, 2, "test"))
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_DEDUP_ENABLED", deduplicate)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_MAX_ATTEMPT_MULTIPLIER", 1)
+    monkeypatch.setattr("src.tasks.video_tasks.video_candidate_metrics", lambda _: {"status": "available"})
+    monkeypatch.setattr("src.tasks.video_tasks.video_metrics_are_near_duplicate", lambda *_a, **_k: (True, 0.0))
     monkeypatch.setattr("src.tasks.video_tasks.settings.GENERATION_REQUIRE_VIDEO_REVIEW", False)
 
     with pytest.raises(ReviewError, match="All video candidate reviews failed"):
@@ -3569,6 +3576,29 @@ def test_video_generation_blocks_when_all_candidate_reviews_error_even_if_review
     assert report["status"] == "review_unavailable"
     assert report["repair_queue"]
     assert "promoted_path" not in report
+    if deduplicate:
+        assert sorted(c["status"] for c in report["candidates"]) == ["duplicate", "error"]
+        assert report["quality_budget"]["duplicate_candidates"] == 1
+        assert not report.get("selected_path")
+
+
+@pytest.mark.parametrize("skipped", ["error", "duplicate", None, "unknown"])
+def test_only_reviewed_video_can_be_a_draft_even_if_its_score_is_lower(tmp_path, monkeypatch, skipped):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    bad, good = tmp_path / "unreviewed.mp4", tmp_path / "reviewed.mp4"
+    bad.write_bytes(b"unreviewed")
+    good.write_bytes(b"reviewed draft")
+    candidates = [
+        {"index": 1, "status": skipped, "average": 5, "platform_score": 5, "path": str(bad),
+         "technical_metrics": {"status": "available", "technical_score": 5}},
+        {"index": 2, "status": "needs_review", "average": 1, "path": str(good),
+         "technical_metrics": {"status": "available", "technical_score": 1}},
+    ]
+    out = tmp_path / "out.mp4"
+    _, report = _select_best_video_candidate(candidates, str(out), tmp_path / "report.json")
+    assert out.read_bytes() == b"reviewed draft"
+    assert report["status"] == "needs_review" and report["selected_path"] == str(good)
+    assert [row["index"] for row in report["candidates"]] == [2, 1]
 
 
 def test_video_refinement_pass_reduces_motion_after_low_score(project_data, tmp_path, monkeypatch):
