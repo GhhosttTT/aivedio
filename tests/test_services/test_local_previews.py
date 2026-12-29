@@ -223,3 +223,20 @@ def test_reservation_is_exclusive_expires_and_late_writes_cannot_clear_new_job(t
     assert not jobs.claim(7, 1, job, "sig")
     assert jobs.claim(7, 1, new, "modified")
     assert jobs.read_receipt(jobs.receipt(7, 1))["state"] == "running"
+
+
+def test_batch_reservation_ignores_reels_and_takes_from_other_scenes(tmp_path, monkeypatch):
+    from src.services import preview_jobs as jobs
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    folder = tmp_path / "projects" / "7" / "previews"
+    folder.mkdir(parents=True)
+    (folder / "edit-abc.mp4").write_bytes(b"partial cut")
+    (folder / "reels.json").write_text('[{"file":"edit-abc.mp4","title":"partial"}]')
+    (folder / f"scene_12_{uuid4()}.mp4").write_bytes(b"other shot")
+
+    job, submitted = jobs.reserve(7, 1, "sig", only_missing=True)
+    assert submitted
+    assert jobs.reserve(7, 1, "sig", only_missing=True) == (job, False)
+    with pytest.raises(jobs.PreviewConflict, match="已有试拍记录"):
+        jobs.reserve(7, 12, "sig", only_missing=True)

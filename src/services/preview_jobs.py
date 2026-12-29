@@ -68,7 +68,7 @@ def reserve(project_id: int, scene_id: int, signature: str, only_missing: bool) 
                 raise PreviewConflict("旧版分镜仍在试拍，请等待当前镜头结束后重试")
         if only_missing:
             root = storage_manager.base_path.resolve() / "projects" / str(project_id)
-            clips = preview_catalog(root, {scene_id: 1})
+            clips = preview_catalog(root, {scene_id: 1}, include_edits=False)
             if clips:
                 raise PreviewConflict("该镜已有试拍记录，请刷新核对后按需单镜重拍")
         job_id = str(uuid4())

@@ -37,7 +37,7 @@ def local_device(base_url: str) -> dict | None:
         return None
 
 
-def preview_catalog(project_dir: Path, scenes: dict[int, int]) -> list[dict]:
+def preview_catalog(project_dir: Path, scenes: dict[int, int], *, include_edits: bool = True) -> list[dict]:
     """An optional local index describes edited cuts. Other files must belong to a scene."""
     folder = project_dir / "previews"
     try:
@@ -48,7 +48,7 @@ def preview_catalog(project_dir: Path, scenes: dict[int, int]) -> list[dict]:
     try:
         index = folder / "reels.json"
         curated = []
-        if index.is_file() and index.resolve() == index and index.stat().st_size <= 256_000:
+        if include_edits and index.is_file() and index.resolve() == index and index.stat().st_size <= 256_000:
             curated = json.loads(index.read_text(encoding="utf-8"))
     except (ValueError, OSError, RuntimeError):
         curated = []

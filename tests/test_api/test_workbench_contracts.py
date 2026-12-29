@@ -2803,6 +2803,19 @@ def test_trial_inventory_distinguishes_eight_ready_scenes_from_eight_other_state
     assert len(data["takes"]) == 9
     assert [(t["number"], t["trim_frames"]) for t in data["takes"] if t.get("trim_warning")] == [(10, [6, 30])]
 
+    # Editing the first eight shots must not block a later batch for the missing one.
+    (folder / "edit-preview.mp4").write_bytes(b"first cut")
+    (folder / "reels.json").write_text('[{"file":"edit-preview.mp4"}]')
+    submit = Mock()
+    monkeypatch.setattr("src.tasks.video_tasks.preview_scene_video_task.apply_async", submit)
+    for row in data["inventory"][:-1]:
+        response = client.post(f"/api/projects/1/scenes/{row['number']}/local-preview", json={
+            "signature_version": data["signature_version"], "revision": row["revision"], "only_missing": True,
+        })
+        assert response.status_code == (202 if row["number"] == 15 else 409), response.text
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["args"][1] == db.query(Scene).filter_by(scene_number=15).one().id
+
 
 def test_trial_submission_reuses_gpu_job_recovers_receipt_and_guards_reshoots(setup, monkeypatch):
     from celery.exceptions import Ignore
