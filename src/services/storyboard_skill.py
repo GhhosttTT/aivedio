@@ -13,6 +13,32 @@ def _signature(scene):
     return hashlib.sha256(json.dumps([scene.get(k) for k in fields], sort_keys=True).encode()).hexdigest()
 
 
+def _usable_binding(binding):
+    """Ignore incomplete saved plans before image and video workers consume them."""
+    if not isinstance(binding.get("people"), list):
+        return False
+    for key in ("anchors", "scales"):
+        values = binding.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            return False
+    for key in ("location", "lighting", "blocking"):
+        if binding.get(key) and not isinstance(binding[key], str):
+            return False
+    for person in binding["people"]:
+        if not isinstance(person, dict):
+            return False
+        if not all(isinstance(person.get(k), str) and person[k].strip() for k in ("name", "album_view")):
+            return False
+        if any(person.get(k) and not isinstance(person[k], str) for k in ("start", "end")):
+            return False
+        pos = person.get("position")
+        if pos and (not isinstance(pos, dict)
+                    or not all(isinstance(pos.get(k), str) for k in ("side", "row"))
+                    or not all(type(pos.get(k)) in (int, float) for k in ("x", "y"))):
+            return False
+    return True
+
+
 def scene_binding(scene):
     raw = getattr(getattr(scene, "project", None), "script", None)
     if not isinstance(raw, str):
@@ -33,7 +59,7 @@ def scene_binding(scene):
                     or item.get("description") != scene.visual_description
                     or (item.get("dialogue") or "") != (scene.dialogue or "")):
                 return {}
-            return binding
+            return binding if _usable_binding(binding) else {}
     except (KeyError, ValueError, TypeError, AttributeError):
         pass
     return {}
@@ -46,7 +72,7 @@ def binding_prompt(scene, *, ending=False):
     parts = []
     for label, field in (("Location", "location"), ("Lighting", "lighting"), ("Blocking", "blocking")):
         text = bound.get(field)
-        if text and text not in ("无", bound["location_id"]):
+        if text and text not in ("无", bound.get("location_id")):
             parts.append(f"{label}: {text[:120]}")
     for key in ("anchors", "scales"):
         if bound.get(key):

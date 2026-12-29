@@ -196,3 +196,18 @@ def test_series_pacing_and_planning_pack():
     assert any(g["id"] == "beat-gap" and not g["ok"] for g in direction["checks"]["outline"])
     assert len(direction["delivery"]["manifest"]) == 6
     assert direction["delivery"]["missing"] > 0
+
+
+@pytest.mark.parametrize("broken", [
+    {"people": None}, {"people": [{"name": "甲"}]}, {"anchors": [None]},
+    {"people": [{"name": "甲", "album_view": "front", "position": {"side": "left"}}]},
+])
+def test_damaged_saved_plan_falls_back_to_scene_prompt(broken):
+    from src.services.storyboard_skill import _signature
+    item = {"scene_number": 1, "description": "甲走进门"}
+    binding = {"source": _signature(item), "number": 1, "people": [], **broken}
+    script = {"scenes": [item], "storyboard_audit": {"production": {"bindings": [binding]}}}
+    scene = SimpleNamespace(project=SimpleNamespace(script=json.dumps(script)),
+                            scene_number=1, visual_description=item["description"], dialogue="")
+    assert scene_binding(scene) == {}
+    assert binding_prompt(scene) == ""
