@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
-import math
 from pathlib import Path
 from typing import Iterable
 from uuid import uuid4
 
 from src.services.sequence_plan import SequenceSegment
+from src.utils.media_publication import publish_artifacts, remove_temporary_file
 
 
 class SequenceVideoError(RuntimeError):
@@ -148,6 +149,9 @@ def split_sequence_video(
         raise SequenceVideoError(f"Sequence video is missing or empty: {source}")
     if not segment_list or len(segment_list) != len(destination_list):
         raise SequenceVideoError("Sequence segments and output paths must have the same non-zero length")
+    destinations = {item.resolve() for item in destination_list}
+    if source.resolve() in destinations or len(destinations) != len(destination_list):
+        raise SequenceVideoError("Sequence source and all segment destinations must be distinct")
     if any(
         not all(
             math.isfinite(value)
@@ -175,7 +179,6 @@ def split_sequence_video(
             "ffprobe is required to validate sequence duration and audio continuity"
         )
 
-    outputs: list[str] = []
     prepared: list[tuple[Path, Path]] = []
     current_scene_number: int | str = "unknown"
     source_duration = _probe_duration(source)
@@ -208,17 +211,24 @@ def split_sequence_video(
             destination.parent.mkdir(parents=True, exist_ok=True)
             # Keep the container suffix so ffmpeg can infer the muxer while
             # the leading dot and .part marker keep the file unpublished.
-            temporary = destination.with_name(f".{destination.stem}.part{destination.suffix}")
+            temporary = destination.with_name(f".{destination.stem}.part-{uuid4().hex}{destination.suffix}")
+            # Use the same half-open time range for both streams. Rebase the
+            # first retained video frame, preserving audio delays in the source.
+            # Shifting negative DTS to zero would add B-frame and AAC preroll.
+            start = f"{segment.start_seconds:.6f}"
+            end = f"{segment.end_seconds:.6f}"
+            interval = f"start={start}:end={end}"
             command = [
-                "ffmpeg", "-y", "-v", "error", "-i", str(source),
-                "-ss", f"{segment.start_seconds:.3f}",
-                "-t", f"{segment.duration_seconds:.3f}",
+                "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(source),
                 "-map", "0:v:0", "-map", "0:a?",
+                "-vf", f"trim={interval},setpts=PTS-STARTPTS",
+                "-fps_mode", "passthrough",
+                *(["-af", f"atrim={interval},asetpts=PTS-{start}/TB"] if source_has_audio else []),
                 "-c:v", "libx265" if high_bit_depth else "libx264",
                 "-preset", "medium", "-crf", "18",
                 "-pix_fmt", output_pixel_format,
                 *( ["-tag:v", "hvc1"] if high_bit_depth else [] ),
-                "-c:a", "aac", "-b:a", "192k", "-avoid_negative_ts", "make_zero",
+                "-c:a", "aac", "-b:a", "192k", "-avoid_negative_ts", "disabled",
                 str(temporary),
             ]
             prepared.append((temporary, destination))
@@ -254,47 +264,14 @@ def split_sequence_video(
                         f"Audio/video sync drift for scene {segment.scene_number}: "
                         f"start_offset={start_offset:.3f}s, duration_delta={duration_delta:.3f}s"
                     )
-        # Publish the complete batch as a small filesystem transaction. A
-        # replacement can fail after an earlier destination was promoted
-        # (disk pressure, permissions, network filesystem hiccup, ...); keep
-        # the previous batch recoverable until every replacement succeeds.
-        backups: list[tuple[Path | None, Path]] = []
-        promoted: list[Path] = []
-        try:
-            for temporary, destination in prepared:
-                backup = None
-                if destination.exists():
-                    backup = destination.with_name(
-                        f".{destination.name}.{uuid4().hex}.bak"
-                    )
-                    destination.replace(backup)
-                backups.append((backup, destination))
-                temporary.replace(destination)
-                promoted.append(destination)
-            outputs = [str(destination) for _temporary, destination in prepared]
-        except Exception as exc:
-            for destination in reversed(promoted):
-                destination.unlink(missing_ok=True)
-            for backup, destination in reversed(backups):
-                if backup is not None and backup.exists():
-                    backup.replace(destination)
-            raise SequenceVideoError(
-                f"Could not publish the complete sequence batch: {exc}"
-            ) from exc
-        finally:
-            for backup, destination in backups:
-                # If restoration itself failed, leave the backup in place so
-                # the previous published batch remains recoverable.
-                if backup is not None and backup.exists() and destination.exists():
-                    backup.unlink(missing_ok=True)
+        publish_artifacts(prepared, description="complete sequence batch")
+        return [str(destination) for _, destination in prepared]
     except SequenceVideoError:
-        for temporary, _destination in prepared:
-            temporary.unlink(missing_ok=True)
         raise
     except Exception as exc:
-        for temporary, _destination in prepared:
-            temporary.unlink(missing_ok=True)
         raise SequenceVideoError(
             f"Could not split scene {current_scene_number} from sequence video: {exc}"
         ) from exc
-    return outputs
+    finally:
+        for temporary, _ in prepared:
+            remove_temporary_file(temporary)

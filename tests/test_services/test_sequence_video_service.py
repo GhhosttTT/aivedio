@@ -123,9 +123,9 @@ def test_split_sequence_video_writes_atomic_segments(tmp_path, monkeypatch):
     assert result == [str(path) for path in outputs]
     assert all(path.read_bytes() == b"segment" for path in outputs)
     ffmpeg_calls = [command for command in calls if command[0] == "ffmpeg"]
-    assert ffmpeg_calls[0][ffmpeg_calls[0].index("-ss") + 1] == "0.000"
-    assert ffmpeg_calls[1][ffmpeg_calls[1].index("-t") + 1] == "3.000"
-    assert ffmpeg_calls[0].index("-ss") > ffmpeg_calls[0].index("-i")
+    assert "trim=start=0.000000:end=2.000000,setpts=PTS-STARTPTS" in ffmpeg_calls[0]
+    assert "trim=start=2.000000:end=5.000000,setpts=PTS-STARTPTS" in ffmpeg_calls[1]
+    assert "-af" not in ffmpeg_calls[0]
     assert ffmpeg_calls[0][ffmpeg_calls[0].index("-c:v") + 1] == "libx264"
 
 
@@ -356,3 +356,19 @@ def test_split_sequence_video_rejects_unknown_source_streams(tmp_path, monkeypat
             [SequenceSegment(1, 0.0, 2.0)],
             [tmp_path / "scene.mp4"],
         )
+
+
+@pytest.mark.parametrize("repeat", [True, False])
+def test_sequence_rejects_duplicate_or_source_outputs_before_encoding(tmp_path, repeat, monkeypatch):
+    from unittest.mock import Mock
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    output = tmp_path / "result.mp4"
+    run = Mock()
+    monkeypatch.setattr("src.services.sequence_video_service.subprocess.run", run)
+    with pytest.raises(SequenceVideoError, match="distinct"):
+        split_sequence_video(source, [SequenceSegment(1, 0, 1), SequenceSegment(2, 1, 2)],
+                             [output, output if repeat else source])
+    run.assert_not_called()
+    assert source.read_bytes() == b"original"
