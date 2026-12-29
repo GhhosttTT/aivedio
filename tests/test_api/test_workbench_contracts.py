@@ -2922,3 +2922,67 @@ def test_ready_cache_invalidated_by_successful_character_edit(setup, monkeypatch
         assert calls == [1, 1]
     finally:
         production_readiness.clear_production_readiness_cache()
+
+
+def test_trial_frame_compares_saved_revision_before_and_after_generation(setup, monkeypatch):
+    from pathlib import Path
+    from src.services.local_previews import trial_frame_path
+    from src.utils.atomic_json import json_update_lock
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    scene.image_path = None
+    scene.image_prompt = "A sealed envelope"
+    db.commit()
+    target = trial_frame_path(scene)
+    monkeypatch.setattr("src.api.routes.media.local_device", lambda _: {"remaining": 0})
+    service = Mock()
+    monkeypatch.setattr("src.services.comfyui_service.ComfyUIService", lambda **_: service)
+    url = "/api/projects/1/local-previews/frames/1"
+    catalog = "/api/projects/1/local-previews"
+
+    def revision():
+        row = client.get(catalog).json()["inventory"][0]
+        return row["frame_revision"]
+
+    def draw(**kwargs):
+        Image.new("RGB", (64, 96), "red").save(kwargs["output_path"])
+
+    service.generate_image.side_effect = draw
+    body = {"prompt": "A sealed envelope", "frame_revision": revision(), "only_missing": True}
+    with json_update_lock(storage_manager.base_path / "preview-jobs" / "frames"):
+        assert client.post(url, json=body).status_code == 409
+    service.generate_image.assert_not_called()
+    assert client.post(url, json=body).status_code == 200
+    first = target.read_bytes()
+    current = revision()
+    assert current and current != body["frame_revision"]
+    for stale in (body, {**body, "frame_revision": current}, {**body, "only_missing": False},
+                  {"prompt": "A different draft", "only_missing": False}):
+        assert client.post(url, json=stale).status_code == 409
+    service.generate_image.assert_called_once()
+
+    def replace_during_generation(**kwargs):
+        draw(**kwargs)
+        target.write_bytes(b"newer result")
+
+    service.generate_image.side_effect = replace_during_generation
+    manual = {**body, "only_missing": False, "frame_revision": current}
+    assert client.post(url, json=manual).status_code == 409
+    assert target.read_bytes() == b"newer result"
+    assert not list(target.parent.glob("draft-*.png"))
+
+    service.generate_image.side_effect = draw
+    assert client.post(url, json={**manual, "frame_revision": revision()}).status_code == 200
+    assert target.read_bytes() == first
+    assert scene.image_path is None
+
+    def edit_during_generation(**kwargs):
+        Path(kwargs["output_path"]).write_bytes(b"new draft")
+        scene.visual_description = "Changed while rendering"
+        db.commit()
+
+    service.generate_image.side_effect = edit_during_generation
+    assert client.post(url, json={**manual, "frame_revision": revision()}).status_code == 409
+    assert target.read_bytes() == first
+    assert not list(target.parent.glob("draft-*.png"))

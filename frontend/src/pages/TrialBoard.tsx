@@ -6,7 +6,7 @@ import { apiClient, projectApi, errorText } from '../api/client';
 import { watchPreview } from '../api/scenePreview';
 import { useAuthStore } from '../store/authStore';
 
-import { canBatch, compatibleCatalog, restoreTrial, signatureVersion, stateLabel, type SceneStatus } from '../api/trialInventory';
+import { canBatch, compatibleCatalog, frameRequest, restoreTrial, signatureVersion, stateLabel, type SceneStatus } from '../api/trialInventory';
 
 function FrameImage({id, path}: {id:number; path:string}) {
     const {url, error} = useMediaUrl(id, path);
@@ -20,11 +20,12 @@ export function TrialBoard({id, inventory, online, refresh}: {
     const [message, setMessage] = useState('');
     const [frameNumber, setFrameNumber] = useState<number>();
     const [prompt, setPrompt] = useState('');
-    const [revision, setRevision] = useState<Record<number, number>>({});
+    const [openedRevision, setOpenedRevision] = useState<string | null>();
     const selected = inventory.find(item=>item.number===frameNumber);
+    const changed = selected?.frame_revision !== openedRevision;
     const stopFrames = useRef(false);
     const [batch, setBatch] = useState(false);
-    const unframed = inventory.filter(s=>s.trial && !s.keyframe && (s.prompt?.trim().length || 0)>=3);
+    const unframed = inventory.filter(s=>s.trial && s.frame_revision && !s.keyframe && (s.prompt?.trim().length || 0)>=3);
     useEffect(()=>()=>{stopFrames.current=true;},[id]);
 
     async function createFrames(items: SceneStatus[], onlyMissing = true) {
@@ -37,23 +38,25 @@ export function TrialBoard({id, inventory, online, refresh}: {
             for (const item of items) {
                 if (stopFrames.current) break;
                 const number = item.number;
-                let description = prompt;
+                let row = item;
                 if (onlyMissing) {
                     const latest = await apiClient.get<unknown,{inventory: SceneStatus[]; signature_version: number; guarded_submissions: boolean}>('/projects/'+id+'/local-previews');
                     if (!compatibleCatalog(latest)) throw new Error('试拍服务版本已变化，请刷新后核对');
-                    const row = latest.inventory.find(s=>s.number===number);
-                    if (!row?.trial || row.keyframe || !row.prompt || stopFrames.current) continue;
+                    const fresh = latest.inventory.find(s=>s.number===number);
+                    if (!fresh?.trial || fresh.keyframe || !fresh.prompt || stopFrames.current) continue;
+                    row = fresh;
                     if (row.action!==item.action || row.prompt!==item.prompt) throw new Error('分镜已修改，请刷新后继续');
-                    description = row.prompt;
                 }
+                const body = frameRequest(row, onlyMissing ? item.frame_revision : openedRevision,
+                    onlyMissing ? row.prompt! : prompt, onlyMissing);
                 setMessage('正在生成第 '+number+' 镜首帧 · 已完成 '+completed+'/'+items.length);
-                await apiClient.post('/projects/'+id+'/local-previews/frames/'+number, {prompt:description}, {timeout:360000});
+                await apiClient.post('/projects/'+id+'/local-previews/frames/'+number, body, {timeout:360000});
                 completed++;
-                setRevision(x=>({...x,[number]:(x[number]||0)+1}));
+                if (!onlyMissing) setFrameNumber(undefined);
                 refresh();
             }
             setMessage((stopFrames.current ? '已暂停，' : '')+'已生成 '+completed+' 张试拍首帧，请核对人物与动作');
-        } catch(e) { setMessage(errorText(e)); }
+        } catch(e) { refresh(); setMessage(errorText(e)); }
         finally { setBusy(false); setBatch(false); }
     }
     const controller = useRef<AbortController | null>(null);
@@ -159,6 +162,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
                     <button className="wb-button" disabled={busy} onClick={()=>{
                         setFrameNumber(s.number===frameNumber ? undefined : s.number);
                         setPrompt(s.prompt || '');
+                        setOpenedRevision(s.frame_revision);
                     }}>{s.trial && !s.keyframe ? '生成首帧' : '查看首帧'}</button>
                     <span>{stateLabel(s)}</span>
                     {s.keyframe ? <button className="wb-button" disabled={busy || !online || !s.revision || s.state === 'incompatible'}
@@ -167,15 +171,17 @@ export function TrialBoard({id, inventory, online, refresh}: {
                 </div>)}
             </div>
             {selected && <section className="trial-frame">
-                {selected.frame && <FrameImage id={id} key={selected.frame+(revision[selected.number]||0)} path={selected.frame}/>}
+                {selected.frame && <FrameImage id={id} key={selected.frame_revision || selected.revision || selected.frame} path={selected.frame}/>}
                 <div>
                     <strong>第 {selected.number} 镜</strong>
                     <p>{selected.action}</p>
                     {selected.trial && <>
+                        {!selected.frame_revision ? <p role="alert">无法核对首帧版本，请更新试拍服务后刷新。</p> :
+                            changed && <p role="alert">首帧或分镜已更新，请重新打开核对。</p>}
                         <textarea aria-label="首帧画面描述" rows={3} maxLength={1200}
                             placeholder="本地 SDXL 建议用英文描述人物外貌、动作前的姿势、场景和景别"
                             value={prompt} disabled={busy} onChange={e=>setPrompt(e.target.value)}/>
-                        <button className="wb-button" disabled={busy || !online || prompt.trim().length<3}
+                        <button className="wb-button" disabled={busy || !online || changed || !selected.frame_revision || prompt.trim().length<3}
                             onClick={()=>void createFrames([selected],false)}>
                             {selected.keyframe ? '替换试拍首帧并将原镜头标为旧版' : '生成试拍首帧'}
                         </button>
@@ -193,7 +199,7 @@ export function TrialBoard({id, inventory, online, refresh}: {
         {!filming && ready.length>0 && <button disabled={!online || busy || !queue.length} className="wb-button cut-save"
             onClick={()=>void submit(queue, true)}>补拍 {queue.length} 镜</button>}
         {message && <span role="status">{message}</span>}
-        {sheet && <TrialContactSheet id={id} inventory={inventory} busy={busy} revision={revision}
+        {sheet && <TrialContactSheet id={id} inventory={inventory} busy={busy}
             excluded={excluded} toggle={number=>setExcluded(items=>items.includes(number)
                 ? items.filter(item=>item!==number) : [...items,number])}/>}
     </div>;

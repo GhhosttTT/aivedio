@@ -5,13 +5,12 @@ import { canBatch, stateLabel, type SceneStatus } from '../api/trialInventory';
 
 type Line = {scene_number: number; character_name?: string | null; dialogue?: string | null};
 
-export function TrialContactSheet({id, inventory, excluded, toggle, busy, revision}: {
+export function TrialContactSheet({id, inventory, excluded, toggle, busy}: {
     id: number;
     inventory: SceneStatus[];
     excluded: number[];
     toggle: (number:number)=>void;
     busy: boolean;
-    revision: Record<number,number>;
 }) {
     const [lines, setLines] = useState<Line[]>([]);
     const [error, setError] = useState('');
@@ -35,7 +34,7 @@ export function TrialContactSheet({id, inventory, excluded, toggle, busy, revisi
                         : <span>{stateLabel(s)}</span>}
                 </header>
                 <div className="trial-photo">
-                    {s.frame ? <ProjectImage key={s.frame+(revision[s.number]||0)} projectId={id} path={s.frame}
+                    {s.frame ? <ProjectImage key={s.frame_revision || s.revision || s.frame} projectId={id} path={s.frame}
                         alt={'第 '+s.number+' 镜首帧'}/> : '缺关键帧'}
                 </div>
                 <p>{s.action}</p>

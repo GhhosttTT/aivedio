@@ -2,7 +2,6 @@
 from datetime import timedelta
 from pathlib import Path
 import subprocess
-from threading import Lock
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from src.services.generation_review import file_hash
@@ -19,6 +18,7 @@ from src.database.models import Project, Scene
 from src.services.local_previews import PREVIEW_SIGNATURE_VERSION, local_device, preview_catalog, scene_inventory
 from src.database.session import get_db_session
 from src.utils.storage import storage_manager
+from src.utils.atomic_json import json_update_lock
 
 router = APIRouter(prefix="/api", tags=["媒体"])
 ALLOWED = {".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".webp", ".srt", ".ass", ".json", ".wav", ".mp3", ".zip"}
@@ -119,51 +119,70 @@ def read_media(token: str, download: bool = False):
 
 class TrialFrameRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=1200)
-
-
-_frame_lock = Lock()
+    frame_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    only_missing: bool = True
 
 
 @router.post("/projects/{project_id}/local-previews/frames/{number}")
 def make_trial_frame(project_id: int, number: int, body: TrialFrameRequest,
                      user=Depends(get_current_user), db: Session = Depends(get_db_session)):
     from src.services.comfyui_service import ComfyUIService
-    from src.services.local_previews import trial_frame_path
+    from src.services.local_previews import trial_frame_path, trial_frame_revision
 
-    scene = db.query(Scene).join(Project).filter(
+    query = db.query(Scene).join(Project).filter(
         Project.user_id == user.id, Scene.project_id == project_id, Scene.scene_number == number
-    ).first()
+    )
+    scene = query.first()
     if not scene:
         raise HTTPException(404, "分镜不存在")
     if scene.image_path:
         raise HTTPException(409, "已有项目关键帧，请在分镜页调整")
     if not body.prompt.strip():
         raise HTTPException(422, "请填写画面描述")
-    device = local_device(settings.COMFYUI_BASE_URL)
-    if not device or device.get("remaining") != 0 or not _frame_lock.acquire(blocking=False):
-        raise HTTPException(409, "本机引擎离线或正在生成，请稍后重试")
-    try:
+
+    def check_frame():
+        if scene.image_path or scene.scene_number != number:
+            raise HTTPException(409, "分镜已更新，请刷新后重新选择")
         target = trial_frame_path(scene)
-        target.parent.mkdir(exist_ok=True, parents=True)
-        tmp = target.with_name(f"draft-{uuid4()}.png")
-        db.rollback()
-        service = ComfyUIService(base_url=settings.COMFYUI_BASE_URL, max_retries=1)
-        try:
-            service.generate_image(
-                prompt=body.prompt.strip(), width=576, height=1024, steps=25, cfg_scale=5.5,
-                negative_prompt="deformed face, duplicate people, extra fingers, unreadable text, watermark, collage",
-                output_path=str(tmp), use_ipadapter=False,
-            )
-        finally:
-            service.client.close()
-        db.refresh(scene)
-        if scene.image_path or trial_frame_path(scene) != target:
-            raise HTTPException(409, "分镜已更新，请重新生成")
-        tmp.replace(target)
-        return {"number": number}
+        revision = trial_frame_revision(scene)
+        if target.exists() and (body.only_missing or not body.frame_revision):
+            raise HTTPException(409, "已有试拍首帧，请刷新后确认是否替换")
+        if body.frame_revision and body.frame_revision != revision:
+            raise HTTPException(409, "分镜或试拍首帧已更新，请刷新后重新选择")
+        return target, revision
+
+    try:
+        # All API processes sharing this local engine use the same nonblocking lock.
+        with json_update_lock(storage_manager.base_path / "preview-jobs" / "frames", blocking=False):
+            device = local_device(settings.COMFYUI_BASE_URL)
+            if not device or device.get("remaining") != 0:
+                raise HTTPException(409, "本机引擎离线或正在生成，请稍后重试")
+            target, revision = check_frame()
+            target.parent.mkdir(exist_ok=True, parents=True)
+            tmp = target.with_name(f"draft-{uuid4()}.png")
+            db.rollback()
+            try:
+                service = ComfyUIService(base_url=settings.COMFYUI_BASE_URL, max_retries=1)
+                try:
+                    service.generate_image(
+                        prompt=body.prompt.strip(), width=576, height=1024, steps=25, cfg_scale=5.5,
+                        negative_prompt="deformed face, duplicate people, extra fingers, unreadable text, watermark, collage",
+                        output_path=str(tmp), use_ipadapter=False,
+                    )
+                finally:
+                    service.client.close()
+                scene = query.populate_existing().first()
+                if scene is None:
+                    raise HTTPException(409, "分镜已移除，请刷新后重新选择")
+                if check_frame() != (target, revision):
+                    raise HTTPException(409, "分镜已更新，请重新生成")
+                tmp.replace(target)
+                return {"number": number}
+            finally:
+                tmp.unlink(missing_ok=True)
+    except BlockingIOError as exc:
+        raise HTTPException(409, "正在生成试拍首帧，请稍后重试") from exc
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(503, "生成失败，请检查本机图像模型和工作流") from exc
-    finally:
-        _frame_lock.release()

@@ -102,6 +102,17 @@ def trial_frame_path(scene) -> Path:
     return folder / f"{scene.id}-{revision}.png"
 
 
+def trial_frame_revision(scene) -> str:
+    """Identify both the intended shot and any existing trial still before replacement."""
+    from src.services.generation_review import file_hash, fingerprint
+
+    path = trial_frame_path(scene)
+    if path.resolve() != path:
+        raise ValueError("试拍首帧路径无效")
+    digest = file_hash(path) if path.exists() else None
+    return fingerprint([path.name, scene.scene_number, scene.dialogue, getattr(scene, "shot_spec", None), digest])
+
+
 def preview_opening(scene) -> Path:
     from src.utils.storage import storage_manager
 
@@ -219,9 +230,15 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             frame = str(preview_opening(scene))
         except (ValueError, OSError, RuntimeError):
             signature = None
+        frame_revision = None
+        if not scene.image_path:
+            try:
+                frame_revision = trial_frame_revision(scene)
+            except (ValueError, OSError, RuntimeError):
+                pass  # A missing or unsafe storage location must not enable replacement.
         stats[scene.id] = {"number": scene.scene_number, "keyframe": bool(signature),
                            "signature": signature, "versions": 0, "older": 0, "counts": {},
-                           "frame": frame if signature else None,
+                           "frame": frame if signature else None, "frame_revision": frame_revision,
                            "trial": not bool(scene.image_path),
                            "prompt": prompts.get(scene.scene_number) or getattr(scene, "image_prompt", "") or "",
                            "action": (scene.visual_description or "")[:120]}

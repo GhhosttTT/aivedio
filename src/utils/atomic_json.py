@@ -12,11 +12,12 @@ from typing import Any
 
 
 @contextmanager
-def json_update_lock(path: str | Path):
+def json_update_lock(path: str | Path, *, blocking: bool = True):
     """Serialize a complete read/modify/write transaction across workers.
 
     Lock a stable sibling file because replacing the JSON changes its inode.
     Keep the lock file in place so waiting and new writers lock the same file.
+    A nonblocking caller gets BlockingIOError if another writer is active.
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -32,14 +33,16 @@ def json_update_lock(path: str | Path):
                 try:
                     msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except PermissionError:
+                except PermissionError as exc:
+                    if not blocking:
+                        raise BlockingIOError("Resource is busy") from exc
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.025)
         else:
             import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:

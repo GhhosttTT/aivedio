@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {canBatch, compatibleCatalog, restoreTrial, stateLabel, type SceneStatus} from '../trialInventory';
+import {canBatch, compatibleCatalog, frameRequest, restoreTrial, stateLabel, type SceneStatus} from '../trialInventory';
 
 const missing: SceneStatus = {
     number: 1, keyframe: true, state: 'missing', revision: 'a'.repeat(64), versions: 0, older: 0, action: '打开信封',
@@ -29,5 +29,18 @@ describe('trial inventory', () => {
         expect(rows.map(stateLabel).slice(8, 13)).toEqual(['旧版待核对','可手动裁剪','质检未通过','服务版本不符','记录待核对']);
         expect(canBatch({...missing, revision: null})).toBe(false);
         expect(canBatch({...missing, older: 1})).toBe(false);
+    });
+});
+
+describe('trial frame changes', () => {
+    it('requires the displayed revision for manual replacement and an absent image for batch', () => {
+        const row = {...missing, trial: true, frame_revision: 'f'.repeat(64)};
+        expect(() => frameRequest(row, row.frame_revision, 'desk', true)).toThrow();
+        expect(() => frameRequest(row, 'old', 'desk', false)).toThrow();
+        expect(() => frameRequest(missing, undefined, 'desk', false)).toThrow();
+        expect(frameRequest(row, row.frame_revision, 'desk', false)).toEqual({
+            frame_revision: row.frame_revision, only_missing: false, prompt: 'desk',
+        });
+        expect(frameRequest({...row, keyframe: false}, row.frame_revision, 'desk', true).only_missing).toBe(true);
     });
 });

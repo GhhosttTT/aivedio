@@ -13,7 +13,7 @@ const stateLabels = {
 
 export type SceneStatus = {
     number: number; keyframe: boolean; trial?: boolean; prompt?: string; frame?: string;
-    versions: number; older: number; action: string; revision?: string | null;
+    versions: number; older: number; action: string; revision?: string | null; frame_revision?: string | null;
     state?: keyof typeof stateLabels;
 };
 
@@ -43,4 +43,13 @@ export function restoreTrial(value: string | null, inventory: SceneStatus[]) {
             return {number: number as number, token: saved.token as string};
         }
     } catch { /* Invalid storage is ignored without submitting any jobs. */ }
+}
+
+// Bind a manual prompt to the still the user opened, even if polling refreshes the same path.
+export function frameRequest(scene: SceneStatus, openedRevision: string | null | undefined, prompt: string, onlyMissing: boolean) {
+    if (!scene.trial || !scene.frame_revision || scene.frame_revision !== openedRevision ||
+        (onlyMissing && scene.keyframe)) {
+        throw new Error('分镜或首帧已变化，请重新打开首帧核对');
+    }
+    return {prompt, frame_revision: scene.frame_revision, only_missing: onlyMissing};
 }

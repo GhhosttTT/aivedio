@@ -65,3 +65,13 @@ def test_write_json_atomic_concurrent_writers_leave_valid_snapshot(tmp_path):
     assert snapshot["complete"] is True
     assert snapshot["scene_contracts"] == [f"scene-{snapshot['version']}"]
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_nonblocking_writer_rejects_busy_resource_and_releases_it(tmp_path):
+    path = tmp_path / "frame"
+    with json_update_lock(path):
+        with pytest.raises(BlockingIOError):
+            with json_update_lock(path, blocking=False):
+                pytest.fail("entered a busy frame lock")
+    with json_update_lock(path, blocking=False):
+        pass
