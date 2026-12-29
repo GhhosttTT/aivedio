@@ -280,3 +280,74 @@ def test_invalid_review_score_cannot_replace_a_valid_candidate(tmp_path, monkeyp
     assert report["candidates"][-1]["status"] == "error"
     assert report["generation_run_evidence"]["promoted_path"] == str(tmp_path / "out.mp4")
     json.dumps(report, allow_nan=False)
+
+
+def passed_video_review():
+    return {
+        "status": "passed", "average": 4.5, "platform_score": 4.2,
+        "gate_scores": {"facial_identity": 4.5, "identity_consistency": 4.5, "temporal_consistency": 4.5},
+        "video_aesthetic_gate": {"status": "passed", "average": 4.5},
+        "platform_reference_gate": {"status": "passed", "average": 4.5},
+        "video_performance_gate": {"status": "passed", "average": 4.5},
+    }
+
+
+@pytest.mark.parametrize("mutations", [
+    {"average": float("nan")}, {"average": "5"}, {"average": 6},
+    {"platform_score": float("inf")}, {"platform_score": "4.2"},
+    {"gate_scores": []}, {"gate_scores": {}}, {"gate_evidence_complete": False},
+    {"gate_scores": {**passed_video_review()["gate_scores"], "facial_identity": float("nan")}},
+    {"video_aesthetic_gate": {"status": "passed", "average": 1, "min_score": 4}},
+    {"video_performance_gate": {"status": "passed", "min_score": True}},
+    {"platform_reference_gate": {"status": "passed", "scores": {"motion": {"score": "5"}}}},
+    {"character_distinctiveness_gate": {"status": "passed", "low": {"profile": {"score": 2}}}},
+    {"character_distinctiveness_gate": "passed"},
+    {"technical_metrics": {"face_identity_audit": {"status": "needs_review"}}},
+    {"error": "review unavailable"},
+])
+def test_failed_evidence_is_rejected_at_composition_and_sample_promotion(monkeypatch, mutations):
+    from src.services.controlled_video_review import final_video_reviews_passed
+
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    review = passed_video_review()
+    report = {"status": "passed", "final_video_review": review}
+    assert final_video_reviews_passed([review])
+    assert composition_tasks._final_video_review_error(report) is None
+    review.update(mutations)
+    assert composition_tasks._final_video_review_error(report)
+    assert not final_video_reviews_passed([review])
+
+
+@pytest.mark.parametrize("issue", ["stale", "invalid", "failed"])
+def test_composition_refuses_inconsistent_quality_sidecar(tmp_path, monkeypatch, issue):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"current")
+    review = dict(passed_video_review(), video_sha256="a" * 64 if issue == "stale" else file_hash(clip))
+    report = {"status": "passed", "video_sha256": file_hash(clip), "final_video_review": review}
+    if issue == "failed":
+        report["error"] = "review incomplete"
+    clip.with_suffix(".quality.json").write_text(json.dumps([] if issue == "invalid" else report))
+    scene = SimpleNamespace(video_path=str(clip), scene_number=3)
+    with pytest.raises(ValueError, match="3: .*review|3: invalid video quality"):
+        composition_tasks._require_passed_scene_videos([scene])
+
+
+@pytest.mark.parametrize("field", ["average", "platform_score", "facial_identity", "temporal_consistency", "batch", "total"])
+def test_composition_rechecks_all_sampled_batches(monkeypatch, field):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", True)
+    batch = passed_video_review()
+    batch["review"] = {key: {"score": value} for key, value in batch.pop("gate_scores").items()}
+    batch["episode_continuity_gate"] = {"status": "passed"}
+    batch["final_composition_finishing_gate"] = {"status": "passed"}
+    report = {"status": "passed", "batches": [batch], "average": 4.5}
+    assert composition_tasks._composition_review_error(report) is None
+    if field in batch["review"]:
+        batch["review"][field]["score"] = float("nan")
+    elif field == "batch":
+        report["batches"] = [None]
+    elif field == "total":
+        report["average"] = float("inf")
+    else:
+        batch[field] = float("nan")
+    assert composition_tasks._composition_review_error(report)

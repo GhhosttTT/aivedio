@@ -8,37 +8,14 @@ from pathlib import Path
 from src.config import settings
 from src.services import ltx_union, motion_track_review, motion_tracks, pose_review, union_reference
 from src.services.generation_review import file_hash
+from src.services.video_review_validation import normalized_review_error
 
 
 def final_video_reviews_passed(final_reviews: list[dict]) -> bool:
-    if not final_reviews:
-        return True
-    for review in final_reviews:
-        if review.get("status") != "passed":
-            return False
-        if float(review.get("average") or 0) < settings.GENERATION_VIDEO_MIN_SCORE:
-            return False
-        gate_scores = review.get("gate_scores") if isinstance(review.get("gate_scores"), dict) else {}
-        if gate_scores:
-            if float(gate_scores.get("facial_identity") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-                return False
-            if float(gate_scores.get("identity_consistency") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-                return False
-            if float(gate_scores.get("temporal_consistency") or 0) < settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE:
-                return False
-        platform_score = review.get("platform_score")
-        if isinstance(platform_score, (int, float)) and platform_score < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE:
-            return False
-        aesthetic_gate = review.get("video_aesthetic_gate")
-        if not isinstance(aesthetic_gate, dict) or aesthetic_gate.get("status") != "passed":
-            return False
-        distinctiveness_gate = review.get("character_distinctiveness_gate")
-        if isinstance(distinctiveness_gate, dict) and distinctiveness_gate.get("status") != "passed":
-            return False
-        performance_gate = review.get("video_performance_gate")
-        if not isinstance(performance_gate, dict) or performance_gate.get("status") != "passed":
-            return False
-    return True
+    # Legacy control samples omitted the platform reference. Recheck it when present.
+    return bool(final_reviews) and all(
+        normalized_review_error(review, require_reference=False) is None for review in final_reviews
+    )
 
 
 def _controlled_sample_passes(report, engine):
@@ -61,7 +38,7 @@ def _controlled_sample_passes(report, engine):
         return False
     union = engine.get("model_profile") in ltx_union.PROFILES.values()
     return (
-        report.get("status") == "passed" and not review.get("error")
+        report.get("status") == "passed" and not report.get("error")
         and report.get("video_sha256") == review.get("video_sha256") == digest
         and metadata.get("provider_name") == "local_comfyui"
         and report.get("selected_provider_metadata") == metadata

@@ -361,7 +361,7 @@ def test_finalizer_keeps_all_sixteen_approved_omni_shots(finalization_case, monk
     assert composer._get_duration(str(case.final)) == pytest.approx(16.0, abs=0.025)
 
 
-@pytest.mark.parametrize("visibility", ["passed", "invisible", "unavailable"])
+@pytest.mark.parametrize("visibility", ["passed", "invisible", "unavailable", "changed", "wrong_digest", "invalid_report"])
 def test_composition_really_gates_rendered_subtitles_before_publication(finalization_case, monkeypatch, visibility):
     case = finalization_case
     subtitle = case.root / "scene.srt"
@@ -399,6 +399,12 @@ def test_composition_really_gates_rendered_subtitles_before_publication(finaliza
     }})
     model_review = {"status": "passed", "average": 5.0, "batches": [batch]}
     def sample_review(_video, _payload, report_path):
+        if visibility == "changed":
+            Path(_video).write_bytes(b"other master")
+        if visibility == "wrong_digest":
+            model_review["video_sha256"] = "b" * 64
+        if visibility == "invalid_report":
+            return None
         frames_dir = report_path.with_suffix("")
         frames_dir.mkdir(parents=True, exist_ok=True)
         frame = frames_dir / "frame_000.jpg"
@@ -414,17 +420,25 @@ def test_composition_really_gates_rendered_subtitles_before_publication(finaliza
         assert report["rendered_edit"] == {"video_frames": 24}
         assert case.final.read_bytes() == b"subtitled candidate"
     else:
-        message = "not visibly integrated" if visibility == "invisible" else "visibility evidence is unavailable"
+        message = {
+            "invisible": "not visibly integrated",
+            "unavailable": "visibility evidence is unavailable",
+            "invalid_report": "Invalid composition review response",
+        }.get(visibility, "changed during composition review")
         with pytest.raises(ValueError, match=message):
             composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
         case.publish.assert_not_called()
         assert case.final.read_bytes() == b"previous approved master"
         report = json.loads((case.root / "reviews" / "final_composition.json").read_text(encoding="utf-8"))
+        assert report["status"] in ("needs_review", "error")
+        assert message in report["error"]
     inspect.assert_called_once()
     assert inspect.call_args.args[1][0].text == "可见字幕"
     assert report["rendered_subtitle_visual"] == visual
     assert review_video.call_args.args[1]["rendered_subtitle_visual"] == visual
     assert not Path(inspect.call_args.args[0]).parent.exists()
+    if visibility == "invalid_report":
+        return
     frame = Path(report["frames"][0]["path"])
     assert frame.read_bytes() == b"retained review frame"
     assert composition_tasks.file_hash(frame) == report["frames"][0]["sha256"]
@@ -477,7 +491,7 @@ def test_new_unreviewed_master_cannot_inherit_old_success_report(finalization_ca
     assert not previous.exists()
 
 
-@pytest.mark.parametrize("problem", ["missing", "wrong_video", "rejected", "malformed"])
+@pytest.mark.parametrize("problem", ["missing", "wrong_video", "rejected", "malformed", "error", "replaced"])
 def test_invalid_review_cannot_replace_prior_master_and_report(finalization_case, problem):
     case = finalization_case
     previous = case.final.with_suffix(".composition_review.json")
@@ -486,6 +500,11 @@ def test_invalid_review_cannot_replace_prior_master_and_report(finalization_case
     candidate.write_bytes(b"new video")
     path = candidate.with_suffix(".composition_review.json")
     review = {"status": "passed", "path": str(path), "video_sha256": composition_tasks.file_hash(candidate)}
+    if problem == "error":
+        path.write_text(json.dumps({**review, "error": "unavailable"}))
+    if problem == "replaced":
+        review.update(stage="final_composition", average=4.2)
+        path.write_text(json.dumps({**review, "average": 5}))
     if problem == "malformed":
         path.write_text("[]")
     if problem == "wrong_video":

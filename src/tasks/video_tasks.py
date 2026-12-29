@@ -29,6 +29,7 @@ from src.services.image_workflow_graph import stage_seed
 from src.services.comfyui_service import ComfyUIError, ComfyUIWaitTimeout, ComfyUIRecoverableWaitTimeout
 from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 from src.services.generation_quality_policy import video_quality_budget, video_quality_pipeline, minimum_quality_passes
+from src.services.video_review_validation import gate_passed
 from src.services.generation_review import (
     GenerationReviewService,
     ReviewError,
@@ -2512,27 +2513,7 @@ def _video_performance_gate_passes(candidate: dict) -> bool:
 
 def _video_summary_gate_passes(gate: dict) -> bool:
     """Validate compact gate summaries before allowing candidate promotion."""
-    if gate.get("status") != "passed" or gate.get("missing") or gate.get("low"):
-        return False
-    minimum = gate.get("min_score")
-    average = gate.get("average")
-    if (
-        isinstance(average, bool)
-        or not isinstance(average, (int, float))
-        or not isfinite(float(average))
-        or not 0 <= float(average) <= 5
-    ):
-        return False
-    if minimum is not None:
-        if (
-            isinstance(minimum, bool)
-            or not isinstance(minimum, (int, float))
-            or not isfinite(float(minimum))
-            or not 0 <= float(minimum) <= 5
-            or float(average) < float(minimum)
-        ):
-            return False
-    return True
+    return gate_passed(gate, require_average=True)
 
 
 def _video_gate_passes(candidate: dict) -> tuple[bool, dict[str, float]]:

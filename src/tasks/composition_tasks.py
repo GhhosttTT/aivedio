@@ -22,9 +22,11 @@ from src.services.generation_review import (
     GenerationReviewService,
     VIDEO_AESTHETIC_FEATURES,
     file_hash,
+    is_valid_review_score,
     write_report,
 )
 from src.services import controlled_video_review
+from src.services.video_review_validation import feature_error, gate_passed, normalized_review_error
 from src.services.repair_queue import attach_repair_queue
 from src.services.rhythm_audit import RhythmAuditService
 from src.services.asr_service import ASRSegment
@@ -274,7 +276,7 @@ def _publish_composition_candidate(
     source_report = None
     published_review = None
     if review is not None:
-        if not isinstance(review, dict) or review.get("status") != "passed":
+        if not isinstance(review, dict) or review.get("status") != "passed" or review.get("error"):
             raise ValueError("Composition review did not pass")
         digest = file_hash(candidate)
         if review.get("video_sha256") not in (None, digest):
@@ -284,10 +286,14 @@ def _publish_composition_candidate(
             saved = json.loads(source_report.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ValueError("Composition review is missing or unreadable") from exc
-        if not isinstance(saved, dict) or saved.get("status") != "passed":
+        if not isinstance(saved, dict) or saved.get("status") != "passed" or saved.get("error"):
             raise ValueError("Saved composition review did not pass")
         if saved.get("video_sha256") not in (None, digest):
             raise ValueError("Saved composition review is stale for the current candidate video")
+        if review.get("stage") == "final_composition":
+            # The report was just written by this attempt. Refuse a replaced or truncated sidecar.
+            if saved != json.loads(json.dumps(review)):
+                raise ValueError("Saved composition review changed after evaluation")
         published_review = {**review, **saved, "path": str(destination_report),
                             "video_path": str(final), "video_sha256": digest}
 
@@ -314,7 +320,8 @@ def _persist_failed_composition_review(project_id: int, report: dict) -> Path:
     destination = storage_manager.get_project_path(project_id) / "reviews" / "final_composition.json"
     payload = dict(report)
     payload["kind"] = "final_composition"
-    payload["status"] = payload.get("status") or "needs_review"
+    if not payload.get("status") or payload["status"] == "passed":
+        payload["status"] = "needs_review"
     payload["path"] = str(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     write_report(destination, payload)
@@ -619,6 +626,12 @@ def _require_passed_scene_videos(scenes: list[Scene]) -> None:
         except (OSError, ValueError) as exc:
             failed.append(f"{scene.scene_number}: invalid video quality report: {exc}")
             continue
+        if not isinstance(report, dict):
+            failed.append(f"{scene.scene_number}: invalid video quality report")
+            continue
+        if report.get("error"):
+            failed.append(f"{scene.scene_number}: video quality review contains an error")
+            continue
         if report.get("status") != "passed":
             failed.append(f"{scene.scene_number}: video quality status={report.get('status') or 'unknown'}")
             continue
@@ -887,56 +900,15 @@ def _normalize_subtitle_text(text: str) -> str:
     return re.sub(r"[\s,，.。!！?？:：;；\"'“”‘’、…-]+", "", text or "").lower()
 
 
-def _gate_status_passed(review: dict, key: str) -> bool:
-    gate = review.get(key)
-    if not isinstance(gate, dict) or gate.get("status") != "passed":
-        return False
-    if gate.get("missing") or gate.get("low"):
-        return False
-    min_score = gate.get("min_score")
-    scores = gate.get("scores")
-    if isinstance(min_score, (int, float)) and isinstance(scores, dict):
-        for item in scores.values():
-            if isinstance(item, dict) and isinstance(item.get("score"), (int, float)):
-                if float(item["score"]) < float(min_score):
-                    return False
-    return True
-
-
-def _optional_gate_status_passed(review: dict, key: str) -> bool:
-    gate = review.get(key)
-    return not isinstance(gate, dict) or gate.get("status") == "passed"
-
-
 def _final_video_review_error(report: dict) -> str | None:
     if not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
         return None
     review = report.get("final_video_review")
-    if not isinstance(review, dict):
-        return "missing final normalized video review"
-    if review.get("status") != "passed":
-        return f"final normalized video review status={review.get('status') or 'unknown'}"
-    if float(review.get("average") or 0) < settings.GENERATION_VIDEO_MIN_SCORE:
-        return f"final normalized video average={review.get('average') or 0} below {settings.GENERATION_VIDEO_MIN_SCORE}"
-    gate_scores = review.get("gate_scores") if isinstance(review.get("gate_scores"), dict) else {}
-    if gate_scores:
-        if float(gate_scores.get("facial_identity") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-            return "final normalized video facial identity gate failed"
-        if float(gate_scores.get("identity_consistency") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
-            return "final normalized video identity consistency gate failed"
-        if float(gate_scores.get("temporal_consistency") or 0) < settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE:
-            return "final normalized video temporal gate failed"
-    platform_score = review.get("platform_score")
-    if isinstance(platform_score, (int, float)) and platform_score < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE:
-        return f"final normalized video platform score={platform_score} below {settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE}"
-    if not _gate_status_passed(review, "video_aesthetic_gate"):
-        return "final normalized video aesthetic gate failed"
-    if not _gate_status_passed(review, "platform_reference_gate"):
-        return "final normalized video platform reference gate failed"
-    if not _optional_gate_status_passed(review, "character_distinctiveness_gate"):
-        return "final normalized video character distinctiveness gate failed"
-    if not _gate_status_passed(review, "video_performance_gate"):
-        return "final normalized video performance gate failed"
+    error = normalized_review_error(review)
+    if error:
+        return error
+    if "video_sha256" in review and review["video_sha256"] != report.get("video_sha256"):
+        return "final normalized video review is stale for current quality report"
     return None
 
 
@@ -1069,6 +1041,10 @@ def _require_editing_plan(project: Project, scenes: list[Scene]) -> list[dict]:
 def _composition_review_error(report: dict) -> str | None:
     if not settings.GENERATION_REQUIRE_VIDEO_REVIEW:
         return None
+    if not isinstance(report, dict):
+        return "invalid composition review"
+    if report.get("error"):
+        return f"composition review error: {report['error']}"
     subtitle_visual = report.get("rendered_subtitle_visual")
     if isinstance(subtitle_visual, dict):
         if subtitle_visual.get("status") != "available":
@@ -1342,40 +1318,38 @@ def _composition_review_error(report: dict) -> str | None:
         return "final composed episode style consistency gate failed"
     if report.get("status") != "passed":
         return f"composition review status={report.get('status') or 'unknown'}"
-    if float(report.get("average") or 0) < settings.GENERATION_VIDEO_MIN_SCORE:
+    if not is_valid_review_score(report.get("average")):
+        return "composition review average is missing or invalid"
+    if report["average"] < settings.GENERATION_VIDEO_MIN_SCORE:
         return f"composition review average={report.get('average') or 0} below {settings.GENERATION_VIDEO_MIN_SCORE}"
     batches = report.get("batches") if isinstance(report.get("batches"), list) else []
     if not batches:
         return "composition review has no sampled-frame batches"
     for index, batch in enumerate(batches, start=1):
+        if not isinstance(batch, dict) or batch.get("error"):
+            return f"composition review batch {index} is invalid"
+        if "average" in batch and not is_valid_review_score(batch["average"]):
+            return f"composition review batch {index} average is invalid"
         if batch.get("status") != "passed":
             return f"composition review batch {index} status={batch.get('status') or 'unknown'}"
         review = batch.get("review") if isinstance(batch.get("review"), dict) else {}
         for key in ("facial_identity", "identity_consistency"):
             value = review.get(key)
-            if not isinstance(value, dict) or not isinstance(value.get("score"), (int, float)):
+            if not isinstance(value, dict) or not is_valid_review_score(value.get("score")):
                 return f"composition review batch {index} {key} evidence is missing"
             if float(value["score"]) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
                 return f"composition review batch {index} {key} gate failed"
         value = review.get("temporal_consistency")
-        if not isinstance(value, dict) or not isinstance(value.get("score"), (int, float)):
+        if not isinstance(value, dict) or not is_valid_review_score(value.get("score")):
             return f"composition review batch {index} temporal_consistency evidence is missing"
         if float(value["score"]) < settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE:
             return f"composition review batch {index} temporal gate failed"
-        platform_score = batch.get("platform_score")
-        if isinstance(platform_score, (int, float)) and platform_score < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE:
-            return f"composition review batch {index} platform score={platform_score} below {settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE}"
-        if not _gate_status_passed(batch, "video_aesthetic_gate"):
-            return f"composition review batch {index} aesthetic gate failed"
-        if not _gate_status_passed(batch, "platform_reference_gate"):
-            return f"composition review batch {index} platform reference gate failed"
-        if not _optional_gate_status_passed(batch, "character_distinctiveness_gate"):
-            return f"composition review batch {index} character distinctiveness gate failed"
-        if not _gate_status_passed(batch, "video_performance_gate"):
-            return f"composition review batch {index} performance gate failed"
-        if not _gate_status_passed(batch, "episode_continuity_gate"):
+        feature_failure = feature_error(batch)
+        if feature_failure:
+            return f"composition review batch {index} {feature_failure}"
+        if not gate_passed(batch.get("episode_continuity_gate")):
             return f"composition review batch {index} episode continuity gate failed"
-        if not _gate_status_passed(batch, "final_composition_finishing_gate"):
+        if not gate_passed(batch.get("final_composition_finishing_gate")):
             return f"composition review batch {index} final composition finishing gate failed"
     return None
 
@@ -1400,6 +1374,7 @@ def _review_final_composed_video(
         for scene in scenes
         if isinstance(scene.video_path, (str, Path)) and str(scene.video_path).strip()
     ]
+    input_digest = file_hash(Path(final_video_path))
     technical_boundary_report = video_boundary_continuity(scene_video_paths)
     final_technical_metrics = video_candidate_metrics(final_video_path)
     audio_expected = native_audio_expected or any(_scene_audio_expected(scene) for scene in scenes)
@@ -1424,9 +1399,13 @@ def _review_final_composed_video(
         review_payload,
         report_path,
     )
+    if not isinstance(report, dict):
+        report = {"status": "error", "error": "Invalid composition review response"}
     report["path"] = str(report_path)
     report["video_path"] = str(final_video_path)
-    report["video_sha256"] = file_hash(Path(final_video_path))
+    if report.get("video_sha256", input_digest) != input_digest or file_hash(Path(final_video_path)) != input_digest:
+        report.update(status="error", error="Video changed during composition review")
+    report["video_sha256"] = input_digest
     report["video_signature"] = _video_version_signature(final_video_path)
     report["composition_input_signature"] = composition_input_signature(
         project,
@@ -1456,6 +1435,8 @@ def _review_final_composed_video(
         report["episode_style_consistency_gate"] = style_gate
     error = _composition_review_error(report)
     if error:
+        if report.get("status") != "error":
+            report["status"] = "needs_review"
         report["error"] = error
         attach_repair_queue(report, "video")
         write_report(report_path, report)
