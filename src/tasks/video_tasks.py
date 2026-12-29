@@ -2983,7 +2983,9 @@ def _review_final_video_after_postprocess(
         final_review.get("technical_score"),
         enforce_technical_evidence=True,
     )
-    if acceptance_error and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or _motion_track_error(final_review, final=True)):
+    if acceptance_error and (
+        settings.GENERATION_REQUIRE_VIDEO_REVIEW or _required_video_evidence_error(final_review, final=True)
+    ):
         final_review["error"] = acceptance_error
         quality_report["status"] = "needs_review"
         quality_report["error"] = acceptance_error
@@ -2991,6 +2993,7 @@ def _review_final_video_after_postprocess(
             {"status": "needs_review", "candidates": [final_review]},
             "video",
         )
+        quality_report["generation_run_evidence"] = build_video_generation_evidence(quality_report)
         write_report(Path(video_path).with_suffix(".quality.json"), quality_report)
         raise ReviewError(quality_report["error"])
     write_report(Path(video_path).with_suffix(".quality.json"), quality_report)
@@ -3022,6 +3025,17 @@ def _first_frame_review_error(review: dict, metadata: dict, metrics: dict) -> st
     return None
 
 
+def _required_video_evidence_error(review: dict, *, final: bool = False) -> str | None:
+    """Explicit identity and motion checks apply independently of optional editorial review."""
+    metrics = review.get("technical_metrics")
+    if isinstance(metrics, dict) and "face_identity_audit" in metrics:
+        audit = metrics["face_identity_audit"]
+        if not isinstance(audit, dict) or audit.get("status") != "passed":
+            reason = (audit.get("error") or audit.get("status")) if isinstance(audit, dict) else None
+            return "Face identity audit needs review: " + str(reason or "unavailable")
+    return _motion_track_error(review, final=final)
+
+
 def _final_video_acceptance_error(
     final_review: dict,
     gate_ok: bool,
@@ -3040,12 +3054,9 @@ def _final_video_acceptance_error(
         if isinstance(final_review.get("technical_metrics"), dict)
         else {}
     )
-    face_audit = technical_metrics.get("face_identity_audit")
-    if isinstance(face_audit, dict) and face_audit.get("status") != "passed":
-        return "Face identity audit needs review: " + str(face_audit.get("error") or face_audit.get("status") or "unavailable")
-    track_error = _motion_track_error(final_review, final=final)
-    if track_error:
-        return track_error
+    required_error = _required_video_evidence_error(final_review, final=final)
+    if required_error:
+        return required_error
     temporal_error = temporal_sample_evidence_error(technical_metrics, context="Final normalized video")
     if temporal_error:
         return temporal_error
@@ -3362,11 +3373,17 @@ def _repairable_face(audit: dict) -> bool:
     if audit.get("status") != "needs_review":
         return False
     issues = set(audit.get("blocking_issues") or [])
-    return ("face_position_jump" not in issues
-            and audit.get("detection_ratio", 0) >= settings.FACE_IDENTITY_MIN_DETECTION_RATIO
-            and audit.get("safe_frame_ratio", 0) >= settings.FACE_IDENTITY_MIN_SAFE_FRAME_RATIO
-            and (bool(issues & {"identity_drift", "low_face_detail"})
-                 or audit.get("similarity_p10", 1) < settings.FACE_IDENTITY_MIN_SIMILARITY))
+    if issues - {"identity_drift", "low_face_detail"}:
+        return False
+    detection = audit.get("detection_ratio")
+    safe = audit.get("safe_frame_ratio")
+    p10 = audit.get("similarity_p10", 1)
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+           for value in (detection, safe, p10)):
+        return False
+    return (settings.FACE_IDENTITY_MIN_DETECTION_RATIO <= detection <= 1
+            and settings.FACE_IDENTITY_MIN_SAFE_FRAME_RATIO <= safe <= 1
+            and (bool(issues) or p10 < settings.FACE_IDENTITY_MIN_SIMILARITY))
 
 
 def _video_repair_action_from_candidates(candidates: list[dict]) -> str | None:
@@ -3450,7 +3467,7 @@ def _video_candidate_rank(candidate: dict) -> tuple:
     pose = motion.get("pose") if isinstance(motion, dict) else None
     return (
         _video_candidate_passes(candidate),
-        not _motion_track_error(candidate),
+        not _required_video_evidence_error(candidate),
         _driving_motion_gate_passes(candidate),
         _video_gate_passes(candidate)[0],
         _video_aesthetic_gate_passes(candidate),
@@ -3554,9 +3571,9 @@ def _select_best_video_candidate(
         if isinstance(quality_budget.get("engine_diversity"), dict):
             report["engine_diversity"] = quality_budget["engine_diversity"]
     report["generation_run_evidence"] = build_video_generation_evidence(report)
-    track_error = _motion_track_error(best)
-    if track_error:
-        report["error"] = track_error
+    required_error = _required_video_evidence_error(best)
+    if required_error:
+        report["error"] = required_error
     elif best.get("status") != "passed":
         report["error"] = best.get("story_mismatch") or f"Selected video review status={best.get('status') or 'unknown'}"
     elif (
@@ -3605,7 +3622,7 @@ def _select_best_video_candidate(
         report["error"] = "Selected video character distinctiveness gate did not pass"
     elif isinstance(performance_gate, dict) and performance_gate.get("status") != "passed":
         report["error"] = "Selected video performance gate did not pass"
-    if report["status"] != "passed" and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or track_error):
+    if report["status"] != "passed" and (settings.GENERATION_REQUIRE_VIDEO_REVIEW or required_error):
         attach_repair_queue(report, "video")
         write_report(report_path, report)
         raise ReviewError(
@@ -3931,7 +3948,8 @@ def _generate_quality_video_candidates(
                     generated.append({**generated_candidate, "index": next_candidate_index,
                                       "path": result["output"], "technical_metrics": None,
                                       "provider_metadata": {**generated_candidate["provider_metadata"],
-                                                            "face_repair_source": str(generated_path)}})
+                                                            "face_repair_source": str(generated_path),
+                                                            "video_sha256": file_hash(Path(result["output"]))}})
                     next_candidate_index += 1
             _apply_audio_quality_contract(
                 candidate_technical_metrics,

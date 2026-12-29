@@ -398,7 +398,9 @@ def _technical_metric_evidence(candidate: dict[str, Any]) -> list[str]:
         evidence.append(f"face identity audit failed: {details}")
         if face_audit.get("missing_frame_indices"):
             evidence.append("missing face samples during video identity audit")
-        if isinstance(face_audit.get("similarity_min"), (int, float)):
+        similarity = face_audit.get("similarity_p10", face_audit.get("similarity_min"))
+        minimum = face_audit.get("min_similarity", settings.FACE_IDENTITY_MIN_SIMILARITY)
+        if isinstance(similarity, (int, float)) and isinstance(minimum, (int, float)) and similarity < minimum:
             evidence.append("face similarity below identity audit threshold")
         safe_ratio = face_audit.get("safe_frame_ratio")
         min_safe_ratio = face_audit.get("min_safe_frame_ratio")

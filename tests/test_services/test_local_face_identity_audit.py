@@ -37,11 +37,12 @@ def test_local_repair_reenters_review_once(tmp_path, monkeypatch):
         review_video=lambda *a: {"status": "passed", "average": 5}))
     scene = SimpleNamespace(scene_number=1, visual_description="close", dialogue="", image_path="first.png")
     plan = SimpleNamespace(as_dict=lambda: {"shot_role": "emotion_reaction", "framing": "close"})
-    service = SimpleNamespace(last_result_metadata={"provider_name": "local_comfyui"},
+    service = SimpleNamespace(last_result_metadata={"provider_name": "local_comfyui", "video_sha256": "a" * 64},
                               generate_video=lambda **kw: kw["output_path"])
     audit = Mock(side_effect=[{"status": "needs_review", "detection_ratio": 1, "safe_frame_ratio": 1,
                                "blocking_issues": ["identity_drift"]}, {"status": "passed"}])
     monkeypatch.setattr(t, "audit_video_identity", audit)
+    (tmp_path / "repaired.mp4").write_bytes(b"repaired")
     repair = Mock(return_value={"status": "candidate", "output": str(tmp_path / "repaired.mp4")})
     monkeypatch.setattr(t, "repair_video_identity", repair)
     candidates = t._generate_quality_video_candidates(
@@ -50,6 +51,8 @@ def test_local_repair_reenters_review_once(tmp_path, monkeypatch):
     assert len(candidates) == 2 and audit.call_count == 2 and repair.call_count == 1
     assert candidates[0]["technical_metrics"]["face_identity_audit"]["status"] == "needs_review"
     assert candidates[1]["technical_metrics"]["face_identity_audit"]["status"] == "passed"
+    assert candidates[0]["provider_metadata"]["video_sha256"] == "a" * 64
+    assert candidates[1]["provider_metadata"]["video_sha256"] == t.file_hash(tmp_path / "repaired.mp4")
 
 
 def test_jump_requires_motion_regeneration_not_face_swap():
@@ -154,3 +157,118 @@ def test_unavailable_face_audit_cannot_promote_candidate():
         True, True, True, True, True, 5.0,
     )
     assert "model missing" in result
+
+
+def _run_audit_worker(tmp_path, monkeypatch, capsys, reference_faces, frame_faces):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from scripts import face_identity_audit_worker as worker
+
+    models = tmp_path / "models" / "buffalo_l"
+    models.mkdir(parents=True, exist_ok=True)
+    for name in ("det_10g.onnx", "w600k_r50.onnx"):
+        (models / name).touch()
+    frame = np.random.default_rng(10).integers(0, 255, (256, 256, 3), dtype=np.uint8)
+    detector = Mock()
+    detector.get.side_effect = [reference_faces, *frame_faces]
+    capture = Mock()
+    capture.get.return_value = len(frame_faces)
+    capture.read.return_value = (True, frame)
+    monkeypatch.setitem(sys.modules, "insightface.app", SimpleNamespace(FaceAnalysis=lambda **kw: detector))
+    monkeypatch.setattr(worker.cv2, "imread", lambda *_: frame)
+    monkeypatch.setattr(worker.cv2, "VideoCapture", lambda *_: capture)
+    monkeypatch.setattr(sys, "argv", ["audit", "--video", "clip.mp4", "--reference", "ref.jpg",
+                                      "--model-root", str(tmp_path)])
+    assert worker.main() == 0
+    return json.loads(capsys.readouterr().out.split("FACE_AUDIT_RESULT=")[-1])
+
+
+def _face(vector=(1, 0), bbox=(50, 25, 200, 200)):
+    from types import SimpleNamespace
+    import numpy as np
+    return SimpleNamespace(embedding=np.asarray(vector, dtype=np.float32), bbox=bbox)
+
+
+def test_background_match_cannot_hide_another_face_in_a_single_actor_shot(tmp_path, monkeypatch, capsys):
+    from src.tasks.video_tasks import _repairable_face
+
+    samples = [[_face()] for _ in range(12)]
+    normal = _run_audit_worker(tmp_path, monkeypatch, capsys, [_face()], samples)
+    assert normal["status"] == "passed"
+    samples[7] = [_face((0, 1)), _face(bbox=(15, 15, 49, 49))]
+    audit = _run_audit_worker(tmp_path, monkeypatch, capsys, [_face()], samples)
+    assert audit["status"] == "needs_review"
+    assert audit["blocking_issues"] == ["multiple_faces"]
+    assert audit["frame_issues"]["multiple_faces"] == [7]
+    assert audit["detected_frames"] == 11
+    assert 7 not in [row["index"] for row in audit["face_frame_positions"]]
+    assert not _repairable_face({**audit, "similarity_p10": 0.3})
+
+
+def test_ambiguous_or_corrupt_reference_cannot_certify_a_single_actor(tmp_path, monkeypatch, capsys):
+    for refs in ([_face(), _face()], [_face((0, 0))], [_face((float("nan"), 1))]):
+        result = _run_audit_worker(tmp_path, monkeypatch, capsys, refs, [[_face()]] * 12)
+        assert result["status"] == "unavailable"
+        assert "reference" in result["error"]
+
+
+def test_invalid_embedding_is_excluded_and_does_not_enable_face_repair(tmp_path, monkeypatch, capsys):
+    from src.tasks.video_tasks import _repairable_face
+
+    samples = [[_face()]] * 12
+    samples[2] = [_face((float("nan"), 1))]
+    samples[8] = [_face((1, 0, 0))]
+    result = _run_audit_worker(tmp_path, monkeypatch, capsys, [_face()], samples)
+    assert result["status"] == "needs_review"
+    assert result["frame_issues"]["invalid_embedding"] == [2, 8]
+    assert result["detected_frames"] == 10
+    assert not _repairable_face({**result, "similarity_p10": None})
+    json.dumps(result, allow_nan=False)
+
+
+def test_face_rejection_blocks_selection_even_if_editorial_review_is_optional(tmp_path, monkeypatch):
+    import pytest
+    from src.tasks import video_tasks as t
+
+    monkeypatch.setattr(t.settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    monkeypatch.setattr(t.settings, "FACE_IDENTITY_AUDIT_ENABLED", True)
+    output = tmp_path / "approved.mp4"
+    output.write_bytes(b"previous")
+    take = tmp_path / "take.mp4"
+    take.write_bytes(b"unexpected extra face")
+    report = tmp_path / "quality.json"
+    candidate = {"index": 1, "path": str(take), "status": "passed", "average": 5.0,
+                 "technical_metrics": {"face_identity_audit": {"status": "needs_review",
+                                                              "error": "multiple_faces at 7"}}}
+    with pytest.raises(t.ReviewError, match="multiple_faces"):
+        t._select_best_video_candidate([candidate], str(output), report)
+    assert output.read_bytes() == b"previous"
+    assert "multiple_faces" in json.loads(report.read_text())["error"]
+
+
+def test_normalized_face_rejection_blocks_optional_review(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from src.tasks import video_tasks as t
+
+    monkeypatch.setattr(t.settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    monkeypatch.setattr(t.settings, "FACE_IDENTITY_AUDIT_ENABLED", True)
+    monkeypatch.setattr(t, "audit_video_identity", lambda *_: {"status": "needs_review", "error": "face drift"})
+    monkeypatch.setattr(t, "_scene_review_payload", lambda *_: {"visible_characters": [{"name": "A"}]})
+    monkeypatch.setattr(t, "_scene_end_frame_path", lambda *_: None)
+    monkeypatch.setattr(t, "video_candidate_metrics", lambda *_: {"status": "available"})
+    monkeypatch.setattr(t, "video_start_frame_reference_metrics", lambda *_: {})
+    monkeypatch.setattr(t, "GenerationReviewService", lambda: SimpleNamespace(
+        review_video=lambda *a: {"status": "passed", "average": 5}))
+    scene = SimpleNamespace(id=1, scene_number=1, image_path="opening.png")
+    plan = SimpleNamespace(as_dict=lambda: {"shot_role": "dialogue", "framing": "close"})
+    normalized = tmp_path / "normalized.mp4"
+    normalized.write_bytes(b"normalized")
+    with pytest.raises(t.ReviewError, match="face drift"):
+        t._review_final_video_after_postprocess(
+            str(normalized), scene, 1, None, quality_report={"status": "passed"},
+            reference="a.png", shot_plan=plan)
+    report = json.loads(normalized.with_suffix(".quality.json").read_text())
+    assert report["status"] == report["generation_run_evidence"]["status"] == "needs_review"

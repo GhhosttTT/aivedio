@@ -42,32 +42,20 @@ def _temporal_issues(positions, indices, minimum):
     return {"identity_drift": drift, "low_face_detail": soft, "face_position_jump": jumps}
 
 
-def _largest_face(faces):
-    return max(faces, key=lambda face: max(0.0, float(face.bbox[2] - face.bbox[0])) * max(0.0, float(face.bbox[3] - face.bbox[1]))) if faces else None
-
-
 def _normalized_embedding(face):
     embedding = getattr(face, "embedding", None)
     if embedding is None:
         return None
-    vector = embedding.astype(np.float32)
-    vector /= max(float(np.linalg.norm(vector)), 1e-8)
-    return vector
-
-
-def _best_matching_face(faces, reference_embedding):
-    """Select the visible face closest to the approved character identity."""
-    best_face = None
-    best_similarity = None
-    for face in faces or []:
-        embedding = _normalized_embedding(face)
-        if embedding is None:
-            continue
-        similarity = float(np.dot(reference_embedding, embedding))
-        if best_similarity is None or similarity > best_similarity:
-            best_face = face
-            best_similarity = similarity
-    return best_face, best_similarity
+    try:
+        vector = np.asarray(embedding, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
+        return None
+    norm = float(np.linalg.norm(vector))
+    if not np.isfinite(norm) or norm <= 1e-8:
+        return None
+    return vector / norm
 
 
 def main() -> int:
@@ -94,11 +82,14 @@ def main() -> int:
     app.prepare(ctx_id=-1, det_size=(640, 640))
     reference = cv2.imread(args.reference)
     reference_faces = app.get(reference) if reference is not None else []
-    reference_face = _largest_face(reference_faces)
-    if reference_face is None:
-        print("FACE_AUDIT_RESULT=" + json.dumps({"status": "unavailable", "error": "no face in identity reference"}))
+    if len(reference_faces) != 1:
+        reason = "multiple faces" if reference_faces else "no face"
+        print("FACE_AUDIT_RESULT=" + json.dumps({"status": "unavailable", "error": reason + " in identity reference"}))
         return 0
-    reference_embedding = _normalized_embedding(reference_face)
+    reference_embedding = _normalized_embedding(reference_faces[0])
+    if reference_embedding is None:
+        print("FACE_AUDIT_RESULT=" + json.dumps({"status": "unavailable", "error": "invalid identity reference embedding"}))
+        return 0
 
     capture = cv2.VideoCapture(args.video)
     frame_count = max(1, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
@@ -106,6 +97,8 @@ def main() -> int:
     indices = np.linspace(0, frame_count - 1, sample_count, dtype=int).tolist()
     similarities = []
     missing_indices = []
+    ambiguous_indices = []
+    invalid_indices = []
     safe_frames = 0
     edge_margins = []
     frame_positions = []
@@ -113,10 +106,20 @@ def main() -> int:
         capture.set(cv2.CAP_PROP_POS_FRAMES, index)
         ok, frame = capture.read()
         faces = app.get(frame) if ok and frame is not None else []
-        face, similarity = _best_matching_face(faces, reference_embedding)
-        if face is None:
+        # This audit is only for a single visible actor. Matching the nearest
+        # embedding can otherwise certify an extra in the background.
+        if not faces:
             missing_indices.append(index)
             continue
+        if len(faces) != 1:
+            ambiguous_indices.append(index)
+            continue
+        face = faces[0]
+        embedding = _normalized_embedding(face)
+        if embedding is None or embedding.shape != reference_embedding.shape:
+            invalid_indices.append(index)
+            continue
+        similarity = float(np.clip(np.dot(reference_embedding, embedding), -1.0, 1.0))
         height, width = frame.shape[:2]
         x1, y1, x2, y2 = [float(value) for value in face.bbox]
         edge_margin = min(
@@ -146,23 +149,24 @@ def main() -> int:
     p10 = float(np.percentile(similarities, 10)) if similarities else 0.0
     average = float(np.mean(similarities)) if similarities else 0.0
     issues = _temporal_issues(frame_positions, indices, args.min_similarity)
+    issues.update(multiple_faces=ambiguous_indices, invalid_embedding=invalid_indices)
     blocking = [kind for kind, hits in issues.items()
                 if hits and (kind != "low_face_detail" or len(hits) >= max(2, len(indices) / 4))]
-    status = (
-        "passed"
-        if (
-            detected_ratio >= args.min_detection_ratio
-            and p10 >= args.min_similarity
-            and safe_frame_ratio >= args.min_safe_frame_ratio
-            and not blocking and len(indices) >= 4
-        )
-        else "needs_review"
-    )
+    reasons = [f"{kind}: {issues[kind]}" for kind in blocking]
+    if len(indices) < 4:
+        reasons.append("fewer than four samples")
+    if detected_ratio < args.min_detection_ratio:
+        reasons.append(f"face detection ratio {detected_ratio:.4f} below {args.min_detection_ratio}")
+    if p10 < args.min_similarity:
+        reasons.append(f"face similarity p10 {p10:.4f} below {args.min_similarity}")
+    if safe_frame_ratio < args.min_safe_frame_ratio:
+        reasons.append(f"safe frame ratio {safe_frame_ratio:.4f} below {args.min_safe_frame_ratio}")
+    status = "needs_review" if reasons else "passed"
     print("FACE_AUDIT_RESULT=" + json.dumps({
         "status": status,
         "frame_issues": issues,
         "blocking_issues": blocking,
-        "error": "; ".join(f"{kind}: {issues[kind]}" for kind in blocking) or None,
+        "error": "; ".join(reasons) or None,
         "sample_count": len(indices),
         "detected_frames": len(similarities),
         "detection_ratio": round(detected_ratio, 4),
