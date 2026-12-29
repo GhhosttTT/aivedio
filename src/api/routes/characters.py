@@ -564,7 +564,9 @@ def get_character_asset_pack(
         character_id=character_id,
         status=str(asset_pack.get("status") or "missing"),
         asset_pack=asset_pack,
-        turnaround={**{key: album.get(key) for key in ("status", "verified_views", "missing", "stale", "review_issues")}, "views": accessible},
+        turnaround={**{key: album.get(key) for key in (
+            "status", "verified_views", "missing", "stale", "review_issues", "revision", "history"
+        )}, "regenerate_views": album.get("regenerate_views", album.get("missing", [])), "views": accessible},
     )
 
 

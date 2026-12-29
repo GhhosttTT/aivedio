@@ -136,8 +136,11 @@ def _visual_character(scene: Scene, project_id: int, db) -> Optional[Character]:
 
 
 def _visible_character_payload(scene: Scene, project_id: int, db) -> list[dict]:
+    from src.services.storyboard_skill import scene_binding
     payload = []
     view = _turnaround_view_for_scene(scene)
+    people = scene_binding(scene).get("people", [])
+    views = {person["name"]: person["album_view"] for person in people} if len(people) > 1 else {}
     for character in _visual_characters(scene, project_id, db):
         identity_spec = load_identity_spec(character.visual_description)
         item = {
@@ -148,7 +151,7 @@ def _visible_character_payload(scene: Scene, project_id: int, db) -> list[dict]:
             item["personality"] = character.personality.strip()
         if identity_spec:
             item["identity_spec"] = identity_spec
-        turnaround = _turnaround_control_for_character(character, project_id, view)
+        turnaround = _turnaround_control_for_character(character, project_id, views.get(character.name, view))
         if turnaround:
             item["turnaround_reference"] = turnaround
         payload.append({

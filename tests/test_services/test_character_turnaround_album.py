@@ -1,5 +1,6 @@
 from tests.turnaround_fixture import reviewed_views
 import json
+import pytest
 
 from PIL import Image
 
@@ -45,6 +46,10 @@ def test_turnaround_album_freezes_front_side_back_views(tmp_path, monkeypatch):
     stale = service.validate_album(character)
     assert stale["status"] == "stale"
     assert stale["stale"] == ["side"]
+    assert stale["regenerate_views"] == ["side"]
+    assert stale["revision"] == album["revision"]
+    character.appearance = "new appearance"
+    assert service.validate_album(character)["regenerate_views"] == list(PRODUCTION_TURNAROUND_VIEWS)
 
 
 def test_turnaround_album_detects_changed_identity_spec(tmp_path, monkeypatch):
@@ -62,6 +67,15 @@ def test_turnaround_album_detects_changed_identity_spec(tmp_path, monkeypatch):
     stale = service.validate_album(character)
     assert stale["status"] == "stale"
     assert "identity_spec" in stale["stale"]
+    assert stale["regenerate_views"] == list(PRODUCTION_TURNAROUND_VIEWS)
+    with pytest.raises(ValueError, match="evidence"):
+        service.freeze_album(character, reviewed_views(character))
+    # Simulate a fresh master approval before issuing new view receipts.
+    pack = storage_manager.base_path / "characters" / "1" / "7" / "asset_pack.json"
+    pack.rename(pack.with_suffix(".previous"))
+    updated = service.freeze_album(character, reviewed_views(character))
+    assert updated["revision"] != stale["revision"]
+    assert updated["history"][-1]["revision"] == stale["revision"]
 
 
 def test_turnaround_album_rejects_legacy_three_view_only_pack(tmp_path, monkeypatch):

@@ -2024,6 +2024,44 @@ def repair_script(project_id: int, db_session: Session = Depends(get_db_session)
         raise HTTPException(status_code=500, detail="重写剧本失败，请检查 LLM 和故事审核服务配置") from exc
 
 
+@router.get("/{project_id}/storyboard-pack")
+def storyboard_pack(project_id: int, db_session: Session = Depends(get_db_session)):
+    """Download planning instructions only; never read asset paths from a script."""
+    import io
+    import json
+    import zipfile
+    from fastapi.responses import Response
+    from src.services.storyboard_skill import audit_storyboard
+
+    project = db_session.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "项目不存在")
+    try:
+        script = json.loads(project.script or "{}")
+        items = script["scenes"]
+        if not isinstance(items, list) or not items or any(
+            not isinstance(item, dict) or item.get("scene_number") != index
+            for index, item in enumerate(items, 1)
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(409, "请先生成编号连续的分镜")
+    board = audit_storyboard(items, roster=script.get("characters"), source=script.get("source_outline"))
+    if board["status"] == "unavailable":
+        raise HTTPException(503, board["error"])
+    production = board["production"]
+    delivery = production["review"]["delivery"]
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(delivery, ensure_ascii=False, indent=2))
+        archive.writestr("audit.json", json.dumps(board, ensure_ascii=False))
+        for i, binding in enumerate(production["bindings"], 1):
+            archive.writestr(f"E01-{i:02d}/seedance.md", binding["direction"])
+    return Response(stream.getvalue(), media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="storyboard-{project_id}.zip"',
+    })
+
+
 @router.post("/{project_id}/compile-shot-contracts")
 def compile_shot_contracts(project_id: int, db_session: Session = Depends(get_db_session)):
     """Upgrade missing shot execution contracts without calling the LLM."""
@@ -2807,8 +2845,10 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             name for name in existing_visible
             if name == speaker or name.lower() in visual_text
         ]
-    if speaker and speaker not in visible_characters:
-        visible_characters.insert(0, speaker)
+        if speaker and speaker not in visible_characters and (
+            not script_item or "characters" not in script_item or speaker.lower() in visual_text
+        ):
+            visible_characters.insert(0, speaker)
 
     if request.shot_spec is not None:
         state_names = [state.character_name for state in request.shot_spec.character_states]
@@ -2890,11 +2930,12 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
         if "storyboard_audit" in script:
             from src.services.storyboard_skill import audit_storyboard
             if scene.visual_description != original_description:
-                for key in ("camera", "location_id", "environment", "lighting", "blocking"):
+                for key in ("camera", "location_id", "environment", "lighting", "blocking", "set_anchors"):
                     script_item.pop(key, None)
             elif existing_visible != visible_characters:
                 script_item.pop("blocking", None)
-            script["storyboard_audit"] = audit_storyboard(script_items, roster=script.get("characters"))
+            script["storyboard_audit"] = audit_storyboard(script_items, roster=script.get("characters"),
+                                                          source=script.get("source_outline") or project.outline)
         # Compare the whole script atomically so two concurrent edits to different
         # shots cannot overwrite one another after the per-track check above.
         with db_session.no_autoflush:

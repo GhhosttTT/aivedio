@@ -1161,6 +1161,19 @@ class GenerationReviewService:
                 raise ReviewError("Scene numbers must be nonempty, unique and contiguous")
             if any(not scene.get("description", "").strip() for scene in scenes):
                 raise ReviewError("A scene has no visual description")
+            # Keep the full audit in the signed report, not in the local LLM context.
+            review_input = {key: value for key, value in script.items() if key != "storyboard_audit"}
+            board = script.get("storyboard_audit") or {}
+            direction = board.get("production", {}).get("review", {})
+            if direction:
+                review_input["direction_notes"] = direction.get("advice", [])[:16]
+                review_input["episode_checks"] = [
+                    g["label"] for g in direction.get("checks", {}).get("script", []) if not g["ok"]
+                ]
+                review_input["characters"] = [
+                    {k: v for k, v in actor.items() if k != "character_refs"} if isinstance(actor, dict) else actor
+                    for actor in script.get("characters") or []
+                ]
             review = self.reviewer.evaluate(
                 RUBRIC + "Review causal logic, character motivation, continuity, and one-action-per-shot "
                 "filmability. Compare the actual scenes against source_outline when provided. Mark missing key "
@@ -1174,7 +1187,7 @@ class GenerationReviewService:
                 "chain. Only flag a major filmability issue when one shot explicitly combines two visible "
                 "actions, two character performances, or a required action and an unshown state transition. "
                 "List every reviewed scene number.",
-                script, StoryReview,
+                review_input, StoryReview,
             )
             if sorted(review.reviewed_scenes) != numbers:
                 raise ReviewError("Story review did not cover every scene exactly once")

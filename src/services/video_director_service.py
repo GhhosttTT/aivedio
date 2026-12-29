@@ -204,7 +204,9 @@ class VideoDirectorService:
         audio_duration = getattr(scene, "audio_duration", None)
         motion, noise = self._motion_params(shot_role, action_intensity)
         screen = screen_direction(visual, len(visible))
-        spatial_plan = self._spatial_plan(visual if screen else prompt or visual, shot_role, visible)
+        from src.services.storyboard_skill import scene_binding
+        binding = scene_binding(scene)
+        spatial_plan = self._spatial_plan(visual if screen else prompt or visual, shot_role, visible, binding)
         camera_movement = self._camera_movement(shot_role, action_intensity)
         if screen:
             camera_movement = "locked camera, preserve the display and eyeline"
@@ -280,6 +282,9 @@ class VideoDirectorService:
         coverage = ""
         if listening:
             coverage = "Offscreen dialogue. Show only the silent listener(s), lips closed. No one enters frame."
+        elif not cast and dialogue.lower() not in NO_DIALOGUE_MARKERS and speaker.lower() not in NO_DIALOGUE_MARKERS:
+            if binding.get("people") == []:
+                coverage = "Offscreen dialogue. Empty insert: no people or speaking faces enter the frame."
         elif known_speaker:
             coverage = f"Only {speaker} speaks. Keep any other visible mouths closed."
         if coverage:
@@ -604,7 +609,7 @@ class VideoDirectorService:
             priorities.append("facial performance and lip timing")
         return priorities
 
-    def _spatial_plan(self, prompt: str, shot_role: str, visible_characters: list[dict]) -> dict:
+    def _spatial_plan(self, prompt: str, shot_role: str, visible_characters: list[dict], binding=None) -> dict:
         text = prompt.lower()
         names = [str(item.get("name") or f"character {index + 1}") for index, item in enumerate(visible_characters)]
         if any(term in text for term in ("close-up", "close up", "特写", "脸部", "face")):
@@ -645,6 +650,15 @@ class VideoDirectorService:
         }
         if screen:
             eyelines.setdefault(names[0], "toward the monitor in front")
+        coordinates = {}
+        for person in (binding or {}).get("people", []):
+            name = person["name"]
+            pos = person.get("position")
+            if name in positions and pos:
+                positions[name] = "frame " + pos["side"]
+                coordinates[name] = {"x": pos["x"], "y": pos["y"]}
+                if pos.get("gaze"):
+                    eyelines[name] = pos["gaze"]
         prop_focus = "computer display" if screen else self._prop_focus(prompt)
         axis = "keep a fixed 180-degree screen direction; do not flip left/right positions"
         continuity = (
@@ -673,6 +687,7 @@ class VideoDirectorService:
             "camera_angle": camera_angle,
             "camera_axis": axis,
             "character_positions": positions,
+            "screen_coordinates": coordinates,
             "character_eyelines": eyelines,
             "prop_focus": prop_focus,
             "continuity_prompt": continuity,

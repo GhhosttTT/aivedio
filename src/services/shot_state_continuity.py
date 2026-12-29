@@ -54,7 +54,7 @@ class ShotStateContinuityService:
     flip without a declared handoff, leaving all other transitions to review.
     """
 
-    def assess(self, script_scenes: Iterable[dict]) -> dict:
+    def assess(self, script_scenes: Iterable[dict], *, bridge_inserts: bool = False) -> dict:
         scenes = sorted(
             (scene for scene in script_scenes if isinstance(scene, dict) and isinstance(scene.get("scene_number"), int)),
             key=lambda scene: scene["scene_number"],
@@ -64,7 +64,7 @@ class ShotStateContinuityService:
         asset_transitions = []
         asset_conflicts = []
         previous_states: dict[str, tuple[int, dict, str]] = {}
-        previous_assets: dict[str, tuple[int, dict]] = {}
+        previous_assets: dict[str | tuple, tuple[int, dict]] = {}
 
         for scene in scenes:
             scene_number = scene["scene_number"]
@@ -101,8 +101,15 @@ class ShotStateContinuityService:
                     previous_states[character_name] = (scene_number, current, end_state)
 
             for asset_id, current in _asset_map(scene).items():
-                previous = previous_assets.get(asset_id)
-                if previous and previous[0] == scene_number - 1:
+                # Props and wardrobe can return after a cutaway. Spatial facts
+                # are local to the set, so avoid comparisons across locations.
+                kind = current.get("kind") or "other"
+                spatial = kind in ("environment", "blocking")
+                location = scene.get("location_id") if spatial else None
+                identity = (kind, asset_id, location) if bridge_inserts else asset_id
+                previous = previous_assets.get(identity)
+                bridge = bridge_inserts and (bool(location) if spatial else kind in ("prop", "injury", "wardrobe"))
+                if previous and (previous[0] == scene_number - 1 or bridge):
                     previous_scene, previous_asset = previous
                     previous_end = previous_asset.get("end_state") or {}
                     current_start = current.get("start_state") or {}
@@ -136,7 +143,7 @@ class ShotStateContinuityService:
                                     "但未声明转场原因。"
                                 ),
                             })
-                previous_assets[asset_id] = (scene_number, current)
+                previous_assets[identity] = (scene_number, current)
 
         return {
             "status": "needs_review" if conflicts or asset_conflicts else (

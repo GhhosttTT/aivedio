@@ -8,7 +8,8 @@ import subprocess
 
 def _signature(scene):
     fields = ("scene_number", "characters", "description", "speaker", "dialogue", "camera",
-              "environment", "lighting", "blocking", "location_id", "shot_spec", "single_action", "emotion")
+              "environment", "lighting", "blocking", "location_id", "shot_spec", "single_action", "emotion",
+              "set_anchors", "story_beat", "recipe", "h3_prompt", "episode_number")
     return hashlib.sha256(json.dumps([scene.get(k) for k in fields], sort_keys=True).encode()).hexdigest()
 
 
@@ -28,6 +29,7 @@ def scene_binding(scene):
             if item["scene_number"] != scene.scene_number:
                 continue
             if (binding["number"] != scene.scene_number
+                    or (item.get("speaker") or "") != (getattr(scene, "character_name", item.get("speaker")) or "")
                     or item.get("description") != scene.visual_description
                     or (item.get("dialogue") or "") != (scene.dialogue or "")):
                 return {}
@@ -46,25 +48,42 @@ def binding_prompt(scene, *, ending=False):
         text = bound.get(field)
         if text and text not in ("无", bound["location_id"]):
             parts.append(f"{label}: {text[:120]}")
+    for key in ("anchors", "scales"):
+        if bound.get(key):
+            parts.append(f"{key}: " + ", ".join(bound[key])[:100])
     for person in bound["people"]:
+        if pos := person.get("position"):
+            parts.append(f"{person['name']} frame {pos['side']}, {pos['row']} depth")
         state = person.get("end" if ending else "start")
         if state:
             parts.append(f"{person['name']}: {state[:90]}")
     return ". ".join(parts)[:500]
 
 
-def audit_storyboard(scenes: list[dict], *, roster=None) -> dict:
+def audit_storyboard(scenes: list[dict], *, roster=None, source=None) -> dict:
     node = shutil.which("node")
     if not node:
         return {"status": "unavailable", "error": "分镜检查需要 Node.js 18 或以上版本"}
     adapter = Path(__file__).resolve().parents[2] / "scripts" / "audit_local_storyboard.mjs"
     try:
         proc = subprocess.run(
-            [node, str(adapter)], input=json.dumps({"scenes": scenes, "roster": roster or []}, ensure_ascii=False),
+            [node, str(adapter)], input=json.dumps({"scenes": scenes, "roster": roster or [],
+                                                    "source": source if isinstance(source, str) else ""}, ensure_ascii=False),
             encoding="utf-8", capture_output=True, timeout=12, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         board = json.loads(proc.stdout)
+        from src.services.shot_state_continuity import ShotStateContinuityService
+        continuity = ShotStateContinuityService().assess(scenes, bridge_inserts=True)
+        board["continuity"] = continuity["summary"]
+        issues = continuity["conflicts"] + continuity["asset_conflicts"]
+        if issues:
+            board["status"] = "needs_review"
+            board["gates"].append({
+                "id": "state-continuity", "ok": False,
+                "detail": "；".join(issue["message"] + " " + ", ".join(issue.get("mismatches", {}))
+                                    for issue in issues[:12]),
+            })
         for scene, binding in zip(scenes, board["production"]["bindings"], strict=True):
             binding["source"] = _signature(scene)
         return board

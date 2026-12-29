@@ -99,3 +99,100 @@ def test_failed_gate_overrides_model_approval(tmp_path, monkeypatch):
 def test_missing_runtime_is_not_a_pass(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     assert audit_storyboard([{"scene_number": 1}])["status"] == "unavailable"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_return_from_insert_requires_continuity_or_transition():
+    asset = dict(asset_id="coat", kind="wardrobe", end_state={"color": "red"})
+    next_asset = dict(asset_id="coat", kind="wardrobe", start_state={"color": "blue"})
+    scenes = [dict(scene_number=1, shot_spec=dict(continuity_assets=[asset])),
+              dict(scene_number=2), dict(scene_number=3, shot_spec=dict(continuity_assets=[next_asset]))]
+    report = audit_storyboard(scenes)
+    assert report["status"] == "needs_review"
+    assert report["continuity"]["conflicts"] == 1
+    assert "color" in report["gates"][-1]["detail"]
+    next_asset["transition_note"] = "换装后"
+    assert audit_storyboard(scenes)["status"] == "estimated"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_offscreen_voice_cannot_have_a_blocking_position():
+    scene = dict(scene_number=1, characters=["甲"], speaker="乙", dialogue="停", blocking="乙：画左")
+    assert audit_storyboard([scene], roster=["甲", "乙"])["gates"][-1]["id"] == "blocking-cast"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_light_follows_adjacent_set_until_cut_or_reset():
+    scenes = [dict(scene_number=i, location_id=location)
+              for i, location in enumerate(["A", "A", "B", "B", "B", "B"], 1)]
+    scenes[0]["lighting"] = "冷光"
+    scenes[3]["lighting"] = "暖光"
+    scenes[4]["lighting"] = "顶光"
+    scenes[5]["shot_spec"] = {"continuity_assets": [
+        {"kind": "environment", "asset_id": "B", "transition_note": "次日"}]}
+    bound = audit_storyboard(scenes)["production"]["bindings"]
+    assert [b.get("lighting") for b in bound] == ["冷光", "冷光", None, "暖光", "顶光", None]
+    assert [b["number"] for b in bound if b["lighting_inherited"]] == [2]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_graph_and_explicit_aliases():
+    from src.services.script_generator import ScriptGenerator
+    cast = ScriptGenerator._parse_characters(None, "【角色】\n- 林：主角【别名：小林、老师】【关系：周=同事】\n"
+                                             "- 周：配角【别名：老师】\n【分镜】")
+    shot = dict(scene_number=1, characters=["小林", "周"], speaker="小林", dialogue="停",
+                blocking="小林：画左；周：画右", shot_spec={"character_states":[{"character_name":"小林"}]})
+    other = dict(characters=["老师"])
+    ScriptGenerator._resolve_cast_aliases(cast, [shot, other])
+    assert other["characters"] == ["老师"]
+    assert shot["characters"] == ["林", "周"]
+    assert shot["speaker"] == shot["shot_spec"]["character_states"][0]["character_name"] == "林"
+    assert shot["blocking"].startswith("林：")
+    board = audit_storyboard([shot], roster=cast, source="第一章 雨夜\n楼顶\n第二章 追逐\n街口")
+    review = board["production"]["review"]
+    assert review["source"]["chapters"] == 2
+    assert review["graph"]["edges"][0]["notes"][0]["text"] == "同事"
+    assert review["aliases"][0]["candidates"] == ["林", "周"]
+    cast[0]["character_refs"] = {"outfits": {}}
+    assert audit_storyboard([shot], roster=cast)["status"] == "needs_review"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_axis_overlap_anchors_and_camera_advice():
+    shots = [dict(scene_number=i, characters=["甲", "乙"], location_id="A", camera="全景固定",
+                  description="两人对视", shot_spec=dict(shot_role="emotion_reaction", duration_seconds=4))
+             for i in range(1, 4)]
+    shots[0].update(blocking="甲：画左，看向右；乙：画右", set_anchors="左窗、右门、中央桌")
+    result = audit_storyboard(shots)["production"]
+    assert result["bindings"][2]["anchors"] == ["左窗", "右门", "中央桌"]
+    assert result["bindings"][2]["people"][0]["position"]["x"] == .22
+    assert "两人对视" in result["bindings"][0]["direction"]
+    assert len(result["review"]["advice"][-1]["notes"]) == 2
+    shots[1]["blocking"] = "甲：画右；乙：画右"
+    assert any("叠" in e for e in audit_storyboard(shots)["production"]["review"]["errors"])
+    shots[1]["blocking"] = "甲：画右；乙：画左"
+    assert audit_storyboard(shots)["status"] == "needs_review"
+    shots[1]["camera"] = "全景换轴"
+    assert audit_storyboard(shots)["status"] == "passed"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_prop_scale_and_optional_prompt_audit():
+    shots = [dict(scene_number=i, shot_spec=dict(continuity_assets=[
+        dict(kind="prop", asset_id="box", start_state={"scale": scale})]))
+        for i, scale in enumerate(["桌面级", "家具级"], 1)]
+    report = audit_storyboard(shots)
+    assert report["status"] == "needs_review"
+    assert "尺度" in report["production"]["review"]["errors"][0]
+    shots[0]["h3_prompt"] = "broken"
+    assert any(g["id"] == "h3-structure" and not g["ok"] for g in audit_storyboard(shots)["gates"])
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_series_pacing_and_planning_pack():
+    shots = [dict(scene_number=i, episode_number=i, story_beat="发现" if i == 1 else "",
+                  characters=["甲"], description="甲抬头") for i in range(1, 7)]
+    direction = audit_storyboard(shots)["production"]["review"]
+    assert any(g["id"] == "beat-gap" and not g["ok"] for g in direction["checks"]["outline"])
+    assert len(direction["delivery"]["manifest"]) == 6
+    assert direction["delivery"]["missing"] > 0

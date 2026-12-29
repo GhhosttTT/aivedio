@@ -85,6 +85,17 @@ class CharacterTurnaroundAlbumService:
             "notes": notes,
         }
         path = self._album_path(character.project_id, character.id)
+        previous = self.get_album(character.project_id, character.id) or {}
+        manifest["appearance_hash"] = self._json_hash(character.appearance or "")
+        manifest["revision"] = self._json_hash([
+            identity_hash, manifest["appearance_hash"],
+            [(v, item["sha256"], item["review_evidence"]["reference_sha256"])
+             for v, item in manifest["views"].items()],
+        ])
+        history = previous.get("history") if isinstance(previous.get("history"), list) else []
+        if previous.get("revision") and previous["revision"] != manifest["revision"]:
+            history = [*history, {k: previous.get(k) for k in ("revision", "created_at", "identity_spec_hash")}]
+        manifest["history"] = history[-20:]
         path.parent.mkdir(parents=True, exist_ok=True)
         staged = path.with_name(f".{path.name}.{uuid4().hex}.part")
         try:
@@ -165,6 +176,8 @@ class CharacterTurnaroundAlbumService:
         identity_hash = self._json_hash(identity_spec)
         if manifest.get("identity_spec_hash") != identity_hash:
             stale.append("identity_spec")
+        if manifest.get("appearance_hash") and manifest["appearance_hash"] != self._json_hash(character.appearance or ""):
+            stale.append("appearance")
         views = manifest.get("views") if isinstance(manifest.get("views"), dict) else {}
         root = self._album_path(character.project_id, character.id).parent.resolve()
         pixels, masters = set(), set()
@@ -191,7 +204,11 @@ class CharacterTurnaroundAlbumService:
                 stale.append(view);issues[view] = "current view review evidence missing or not passed"
         if len(masters) > 1:
             stale.append("identity_reference")
+        if {"identity_reference", "identity_spec", "appearance"}.intersection(stale):
+            verified.clear()
         return {"status": "valid" if not missing and not stale else "stale", "missing": missing,
+                "revision": manifest.get("revision"), "history": manifest.get("history", []),
+                "regenerate_views": [v for v in required if v not in verified],
                 "stale": sorted(set(stale)), "verified_views": verified, "review_issues": issues, "manifest": manifest}
 
     def get_album(self, project_id: int, character_id: int) -> dict | None:

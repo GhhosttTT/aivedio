@@ -67,7 +67,7 @@ class ScriptParseError(Exception):
 
 
 def _review_storyboard(reviewer, script, path):
-    board = audit_storyboard(script["scenes"], roster=script.get("characters") or [])
+    board = audit_storyboard(script["scenes"], roster=script.get("characters") or [], source=script.get("source_outline"))
     script["storyboard_audit"] = board
     if board["status"] == "unavailable":
         logger.warning("{}", board["error"])
@@ -399,6 +399,7 @@ class ScriptGenerator:
             
             # 提取分镜部分
             scenes = self._parse_scenes(script_text)
+            self._resolve_cast_aliases(characters, scenes)
             self._complete_shot_execution_contracts(scenes)
             
             # 验证解析结果
@@ -496,8 +497,8 @@ class ScriptGenerator:
             if before.get(int(scene.get("scene_number") or 0)) != execution_contract(scene)
         ]
         changed = sorted(number for number in set(changed) if number > 0)
-        if changed and "storyboard_audit" in payload:
-            payload["storyboard_audit"] = audit_storyboard(scenes, roster=payload.get("characters"))
+        payload["storyboard_audit"] = audit_storyboard(scenes, roster=payload.get("characters"),
+                                                       source=payload.get("source_outline") or project.outline)
         project.script = json.dumps(payload, ensure_ascii=False)
         if changed:
             for scene in self.db.query(Scene).filter(
@@ -1383,13 +1384,14 @@ Output only this parser-compatible format:
 100字以内的故事摘要，包含冲突和结局。
 
 【角色】
-- 实际姓名：年龄、性别、发型、一件标识服装；性格和故事定位。
+- 实际姓名：年龄、性别、发型、一件标识服装；性格和故事定位。可在行末加【别名：小名】【关系：对方姓名=关系】，多项用顿号分隔。
 
 【分镜】
 分镜1：
 - 故事节点：本镜头推进什么情节，20字以内
 - 场景编号：同一物理地点复用同一编号，例如 L01，换机位不换编号
-- 人物站位：按角色姓名给出左右、朝向、视线落点，空镜填无
+- 场景锚点：同一地点复用3至5个固定物件及方位，用顿号分隔。换轴在镜头描述注明。道具尺寸在 start_state.scale 填手持级、桌面级或家具级。
+- 人物站位：每人写“姓名：画面位置，面部角度，视线落点”，用分号分隔。角度用正面、左45度、右45度、侧脸或背面。空镜填无
 - 环境描述：一个地点，必要道具，30字以内
 - 人物描述：可见人物和一个动作或静态表情，30字以内
 - 镜头描述：一个景别、一个角度、视觉焦点，20字以内
@@ -1404,6 +1406,28 @@ Output only this parser-compatible format:
 
 Continue through 分镜{expected_scenes}. Do not include markdown fences or commentary.
 """
+
+    @staticmethod
+    def _resolve_cast_aliases(characters, scenes):
+        owners = {}
+        names = {c["name"] for c in characters}
+        for c in characters:
+            for alias in c.get("aliases", []):
+                owners.setdefault(alias, set()).add(c["name"])
+        aliases = {a: next(iter(group)) for a, group in owners.items() if len(group) == 1 and a not in names}
+        if not aliases:
+            return
+        for scene in scenes:
+            if "characters" in scene:
+                scene["characters"] = list(dict.fromkeys(aliases.get(n, n) for n in scene["characters"]))
+            if scene.get("speaker") in aliases:
+                scene["speaker"] = aliases[scene["speaker"]]
+            for state in (scene.get("shot_spec") or {}).get("character_states", []):
+                if state.get("character_name") in aliases:
+                    state["character_name"] = aliases[state["character_name"]]
+            if scene.get("blocking"):
+                scene["blocking"] = re.sub(r"(^|[；;])\s*([^：:；;]+)(?=[：:])",
+                    lambda m: m[1] + aliases.get(m[2].strip(), m[2]), scene["blocking"])
 
     def _parse_characters(self, script_text: str) -> List[Dict]:
         """
@@ -1438,10 +1462,17 @@ Continue through 分镜{expected_scenes}. Do not include markdown fences or comm
             )
             
             for name, description in character_lines:
-                characters.append({
-                    "name": name.strip(),
-                    "description": description.strip()
-                })
+                entry = {"name": name.strip(), "description": re.sub(
+                    r"【(?:别名|关系)[：:][^】]*】", "", description).strip()}
+                for tag, values in re.findall(r"【(别名|关系)[：:]([^】]+)】", description):
+                    parts = [x.strip() for x in re.split("[、,，]", values) if x.strip() and x.strip() != "无"]
+                    if tag == "别名":
+                        entry["aliases"] = parts
+                    else:
+                        entry["persona"] = {"relationships": [
+                            {"name": x.split("=", 1)[0].strip(), "relation": x.split("=", 1)[1].strip()}
+                            for x in parts if "=" in x]}
+                characters.append(entry)
             
             logger.debug(f"解析到 {len(characters)} 个角色")
             
@@ -1511,6 +1542,7 @@ Continue through 分镜{expected_scenes}. Do not include markdown fences or comm
         # Parse fields only. Prompt compilation happens once before rendering.
         labels = {
             "场景编号": "location_id", "人物站位": "blocking",
+            "场景锚点": "set_anchors",
             "场景描述": "description", "环境描述": "environment",
             "人物描述": "character_description", "镜头描述": "camera",
             "光线描述": "lighting", "氛围描述": "atmosphere",
@@ -1525,6 +1557,9 @@ Continue through 分镜{expected_scenes}. Do not include markdown fences or comm
             match = re.search(r"-\s*" + label + r"[：:]\s*([^\n\r]+)", scene_content)
             if match:
                 scene_data[key] = match.group(1).strip()
+        episode = re.search(r"-\s*集号[：:]\s*([1-9]\d{0,3})\b", scene_content)
+        if episode:
+            scene_data["episode_number"] = int(episode[1])
         match = re.search(r"-\s*出现角色[：:]\s*\[([^\]]*)\]", scene_content)
         if match:
             scene_data["characters"] = [
@@ -1767,7 +1802,7 @@ English identity anchor:"""
         updated_script, report = apply_atomic_split_to_script(script, scene_number)
         if "storyboard_audit" in updated_script:
             updated_script["storyboard_audit"] = audit_storyboard(
-                updated_script["scenes"], roster=updated_script.get("characters")
+                updated_script["scenes"], roster=updated_script.get("characters"), source=updated_script.get("source_outline")
             )
         affected = self.db.query(Scene).filter(
             Scene.project_id == project_id,
@@ -1874,7 +1909,7 @@ English identity anchor:"""
                 for item in items:
                     if item.get("scene_number") == scene_number:
                         if item.get("description") != scene.visual_description:
-                            for key in ("camera", "location_id", "environment", "lighting", "blocking",
+                            for key in ("camera", "location_id", "environment", "lighting", "blocking", "set_anchors",
                                         "shot_spec", "single_action", "precondition", "trigger", "obstacle",
                                         "result_state", "motion_track_opening_sha256", "image_prompt"):
                                 item.pop(key, None)
@@ -1883,7 +1918,8 @@ English identity anchor:"""
                                 item[key] = new_scene_data[key]
                         item.update(description=scene.visual_description, dialogue=scene.dialogue,
                                     speaker=scene.character_name)
-                        payload["storyboard_audit"] = audit_storyboard(items, roster=payload.get("characters"))
+                        payload["storyboard_audit"] = audit_storyboard(items, roster=payload.get("characters"),
+                                                                       source=payload.get("source_outline"))
                         project.script = json.dumps(payload, ensure_ascii=False)
                         break
             
