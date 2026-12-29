@@ -7,6 +7,7 @@ import json
 import hashlib
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional
@@ -44,6 +45,7 @@ from src.utils.media_quality_paths import (
     existing_subtitle_quality_report_path,
 )
 from src.utils.logger import get_logger
+from src.utils.media_publication import publish_artifacts
 
 logger = get_logger(__name__)
 
@@ -260,69 +262,50 @@ def _publish_composition_candidate(
     candidate_path: str | Path,
     final_path: str | Path,
     review: dict | None = None,
+    *,
+    finalize: Callable[[], None] | None = None,
 ) -> dict | None:
-    """Publish a reviewed composition and its report as one filesystem transaction."""
+    """Publish a master under the task completion claim, keeping its prior version until commit."""
     candidate = Path(candidate_path)
     final = Path(final_path)
-    published_review = dict(review) if isinstance(review, dict) else None
     if not candidate.is_file() or candidate.stat().st_size <= 0:
         raise ValueError(f"Composition candidate is missing or empty: {candidate}")
-    if isinstance(published_review, dict):
-        reviewed_hash = published_review.get("video_sha256")
-        if isinstance(reviewed_hash, str) and reviewed_hash.strip():
-            current_hash = file_hash(candidate)
-            if reviewed_hash.strip().lower() != current_hash:
-                raise ValueError("Composition review is stale for the current candidate video")
+    destination_report = final.with_suffix(".composition_review.json")
+    source_report = None
+    published_review = None
+    if review is not None:
+        if not isinstance(review, dict) or review.get("status") != "passed":
+            raise ValueError("Composition review did not pass")
+        digest = file_hash(candidate)
+        if review.get("video_sha256") not in (None, digest):
+            raise ValueError("Composition review is stale for the current candidate video")
+        source_report = Path(review.get("path") or candidate.with_suffix(".composition_review.json"))
+        try:
+            saved = json.loads(source_report.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("Composition review is missing or unreadable") from exc
+        if not isinstance(saved, dict) or saved.get("status") != "passed":
+            raise ValueError("Saved composition review did not pass")
+        if saved.get("video_sha256") not in (None, digest):
+            raise ValueError("Saved composition review is stale for the current candidate video")
+        published_review = {**review, **saved, "path": str(destination_report),
+                            "video_path": str(final), "video_sha256": digest}
 
-    pairs: list[tuple[Path, Path]] = [(candidate, final)]
-    if published_review is not None:
-        report_path = published_review.get("path")
-        source_report = Path(report_path) if isinstance(report_path, (str, Path)) and report_path else candidate.with_suffix(".composition_review.json")
-        destination_report = final.with_suffix(".composition_review.json")
-        if source_report.is_file():
-            report_payload = json.loads(source_report.read_text(encoding="utf-8"))
-            if isinstance(report_payload, dict):
-                report_payload["path"] = str(destination_report)
-                report_payload["video_path"] = str(final)
-                write_report(source_report, report_payload)
-            pairs.append((source_report, destination_report))
-            published_review["path"] = str(destination_report)
-            published_review["video_path"] = str(final)
+    def finish():
+        if published_review is not None:
+            if file_hash(final) != published_review["video_sha256"]:
+                raise ValueError("Composition changed after review")
+            published_review["video_signature"] = _video_version_signature(final)
+            if published_review["video_signature"] is None:
+                raise ValueError("Cannot verify the published composition")
+            if "video" in published_review:
+                published_review["video"] = str(final)
+            write_report(destination_report, published_review)
+        if finalize is not None:
+            finalize()
 
-    backups: list[tuple[Path, Path]] = []
-    promoted: list[Path] = []
-    try:
-        for source, destination in pairs:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists():
-                backup = destination.with_name(f".{destination.name}.{uuid4().hex}.bak")
-                destination.replace(backup)
-                backups.append((backup, destination))
-            source.replace(destination)
-            promoted.append(destination)
-    except Exception as exc:
-        for destination in reversed(promoted):
-            destination.unlink(missing_ok=True)
-        for backup, destination in reversed(backups):
-            if backup.exists():
-                backup.replace(destination)
-        raise RuntimeError(f"Could not publish the composed video: {exc}") from exc
-    finally:
-        for backup, destination in backups:
-            if backup.exists() and destination.exists():
-                backup.unlink(missing_ok=True)
-    if published_review is not None:
-        final_signature = _video_version_signature(final)
-        final_hash = file_hash(final)
-        published_review["video_signature"] = final_signature
-        published_review["video_sha256"] = final_hash
-        destination_report = final.with_suffix(".composition_review.json")
-        if destination_report.is_file():
-            report_payload = json.loads(destination_report.read_text(encoding="utf-8"))
-            if isinstance(report_payload, dict):
-                report_payload["video_signature"] = final_signature
-                report_payload["video_sha256"] = final_hash
-                write_report(destination_report, report_payload)
+    publish_artifacts([(candidate, final), (source_report, destination_report)],
+                      finalize=finish, description="composed video")
     return published_review
 
 
@@ -544,20 +527,18 @@ def compose_final_video_task(
             review_report_path=final_path.parent / "reviews" / "composition_attempts" / f"{task_id}-{uuid4().hex}.json",
         )
         task_model = _claim_task_completion(db, project_id, task_id)
+        def commit_composition():
+            project.final_video_path = final_video_path
+            project.status = ProjectStatus.COMPLETED
+            task_model.progress = 100.0
+            task_model.current_step = task_model.total_steps
+            task_model.result_path = final_video_path
+            db.commit()
+
         composition_review = _publish_composition_candidate(
-            composition_candidate_path,
-            final_video_path,
-            composition_review,
+            composition_candidate_path, final_video_path, composition_review, finalize=commit_composition,
         )
-        
-        # 更新项目状态
-        project.final_video_path = final_video_path
-        project.status = ProjectStatus.COMPLETED
-        task_model.progress = 100.0
-        task_model.current_step = task_model.total_steps
-        task_model.result_path = final_video_path
-        db.commit()
-        
+
         logger.info(f"视频合成成功: project_id={project_id}, path={final_video_path}")
         
         result = {

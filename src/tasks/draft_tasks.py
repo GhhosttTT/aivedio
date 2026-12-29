@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from src.database.database import get_db
 from src.database.models import Project, ProjectStatus, Scene, Task
 from src.services.generation_review import file_hash, write_report
 from src.tasks.celery_app import celery_app, _claim_task_completion
+from src.utils.media_publication import publish_artifacts, remove_temporary_file
 from src.utils.storage import storage_manager
 
 
@@ -66,14 +68,18 @@ def finalize_draft_generation_task(self, project_id: int, task_id: int):
 
         report_path = storage_manager.get_project_path(project_id) / "reviews" / "draft_generation.json"
         task = _claim_task_completion(db, project_id, task_id)
-        write_report(report_path, report)
         project.final_video_path = None
         project.status = ProjectStatus.SCRIPT_GENERATED
         task.progress = 100.0
         task.current_step = task.total_steps
         task.result_path = str(report_path)
         task.error_message = None
-        db.commit()
+        staged = report_path.with_name(f".draft-{uuid4().hex}.json")
+        try:
+            write_report(staged, report)
+            publish_artifacts([(staged, report_path)], finalize=db.commit, description="draft report")
+        finally:
+            remove_temporary_file(staged)
         return {"project_id": project_id, "task_id": task_id, "status": "draft_ready", "report_path": str(report_path)}
     except Exception:
         db.rollback()

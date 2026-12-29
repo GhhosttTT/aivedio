@@ -428,3 +428,71 @@ def test_composition_really_gates_rendered_subtitles_before_publication(finaliza
     frame = Path(report["frames"][0]["path"])
     assert frame.read_bytes() == b"retained review frame"
     assert composition_tasks.file_hash(frame) == report["frames"][0]["sha256"]
+
+
+def _fail_first_database_commit(case):
+    def reject_commit(_session):
+        raise RuntimeError("simulated database commit failure")
+
+    event.listen(case.sessions, "before_commit", reject_commit, once=True)
+
+
+@pytest.mark.parametrize("kind", ["final", "draft"])
+def test_database_failure_restores_prior_master_and_report(finalization_case, monkeypatch, kind):
+    case = finalization_case
+    final_report = case.final.with_suffix(".composition_review.json")
+    prior = b'{"status":"previous"}'
+    final_report.write_bytes(prior)
+    draft_report = case.root / "reviews" / "draft_generation.json"
+    draft_report.parent.mkdir(parents=True, exist_ok=True)
+    draft_report.write_bytes(prior)
+
+    def review(_project, _scenes, path, **kwargs):
+        report = {"status": "passed", "path": str(kwargs["review_report_path"]),
+                  "video_sha256": composition_tasks.file_hash(Path(path))}
+        composition_tasks.write_report(Path(report["path"]), report)
+        return report
+
+    monkeypatch.setattr(composition_tasks, "_review_final_composed_video", review)
+    _fail_first_database_commit(case)
+    task = composition_tasks.compose_final_video_task if kind == "final" else draft_tasks.finalize_draft_generation_task
+    with pytest.raises(RuntimeError, match="simulated database commit failure"):
+        task.run(case.project_id, case.task_id)
+    assert case.final.read_bytes() == b"previous approved master"
+    assert final_report.read_bytes() == prior
+    assert draft_report.read_bytes() == prior
+    assert not list(case.root.rglob("*.bak"))
+    with case.sessions() as db:
+        assert db.get(Task, case.task_id).status != TaskStatus.COMPLETED
+        assert db.get(Project, case.project_id).final_video_path == str(case.final)
+
+
+def test_new_unreviewed_master_cannot_inherit_old_success_report(finalization_case):
+    case = finalization_case
+    previous = case.final.with_suffix(".composition_review.json")
+    previous.write_text('{"status":"passed","video_sha256":"old"}')
+    result = composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
+    assert result["status"] == "completed"
+    assert case.final.read_bytes() == b"new reviewed master"
+    assert not previous.exists()
+
+
+@pytest.mark.parametrize("problem", ["missing", "wrong_video", "rejected", "malformed"])
+def test_invalid_review_cannot_replace_prior_master_and_report(finalization_case, problem):
+    case = finalization_case
+    previous = case.final.with_suffix(".composition_review.json")
+    previous.write_bytes(b"prior report")
+    candidate = case.root / "one-attempt.mp4"
+    candidate.write_bytes(b"new video")
+    path = candidate.with_suffix(".composition_review.json")
+    review = {"status": "passed", "path": str(path), "video_sha256": composition_tasks.file_hash(candidate)}
+    if problem == "malformed":
+        path.write_text("[]")
+    if problem == "wrong_video":
+        path.write_text(json.dumps({**review, "video_sha256": "a" * 64}))
+    if problem == "rejected":
+        path.write_text(json.dumps({**review, "status": "needs_review"}))
+    with pytest.raises(ValueError, match="review"):
+        case.publisher(candidate, case.final, review)
+    assert case.final.read_bytes() == b"previous approved master"
+    assert previous.read_bytes() == b"prior report"

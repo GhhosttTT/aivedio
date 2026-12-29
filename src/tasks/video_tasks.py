@@ -72,6 +72,7 @@ from src.services.sequence_timeline_audit import SequenceTimelineAuditService
 from src.tasks.celery_app import celery_app, _broadcast_task_event
 from src.utils.atomic_json import json_update_lock
 from src.utils.logger import get_logger
+from src.utils.media_publication import publish_artifacts, remove_temporary_file
 from src.utils.storage import get_scene_video_path, is_diagnostic_media
 
 logger = get_logger(__name__)
@@ -2299,43 +2300,7 @@ def _replace_video_artifacts(
                     raise ValueError(f"Invalid staged sequence sidecar: {source}") from exc
             pairs.append((source, destination))
 
-    backups: list[tuple[Path | None, Path]] = []
-    try:
-        for source, destination in pairs:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            backup = None
-            if destination.exists():
-                backup = destination.with_name(f".{destination.name}.{uuid4().hex}.bak")
-                destination.replace(backup)
-            backups.append((backup, destination))
-            if source is not None:
-                source.replace(destination)
-        if finalize is not None:
-            finalize()
-    except Exception as exc:
-        failures = []
-        for backup, destination in reversed(backups):
-            try:
-                if backup is not None:
-                    backup.replace(destination)
-                else:
-                    destination.unlink(missing_ok=True)
-            except OSError as restore_error:
-                # Preserve any un-restored backup for manual recovery, and
-                # continue restoring the other shots and their sidecars.
-                failures.append(f"{destination} ({restore_error})")
-        detail = f" Rollback incomplete: {', '.join(failures)}" if failures else ""
-        raise RuntimeError(f"Could not publish the complete sequence batch: {exc}.{detail}") from exc
-    for backup, _ in backups:
-        if backup is not None:
-            _remove_temporary_video_file(backup)
-
-
-def _remove_temporary_video_file(path: Path) -> None:
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        logger.warning("Could not remove temporary video artifact {}: {}", path, exc)
+    publish_artifacts(pairs, finalize=finalize, description="complete sequence batch")
 
 
 def _review_score_from_batch(batch: dict, key: str) -> float | None:
@@ -4564,8 +4529,8 @@ def generate_video_task(
                 raise ReviewError(f"Cannot publish the reviewed video and sidecars: {exc}") from exc
             result_path = video_path
             if staged != staging:
-                _remove_temporary_video_file(staging)
-                _remove_temporary_video_file(staging.with_suffix(".quality.json"))
+                remove_temporary_file(staging)
+                remove_temporary_file(staging.with_suffix(".quality.json"))
             logger.info("Published reviewed video for scene {} at {}", scene_id, video_path)
         except Exception as exc:
             if (selected or source_scene_ids or ltx_union.independent_scene(scene)
@@ -4589,7 +4554,7 @@ def generate_video_task(
                 _publish_sequence_artifacts_atomically([draft], [published], finalize=commit_shot)
                 result_path = video_path
             finally:
-                _remove_temporary_video_file(draft)
+                remove_temporary_file(draft)
 
         logger.info("Video generation completed: scene_id={}, path={}", scene_id, result_path)
         return {"scene_id": scene_id, "video_path": result_path, "status": "completed"}
@@ -4889,5 +4854,5 @@ def generate_sequence_video_task(
             cleanup.extend([temporary_source, temporary_source.with_suffix(".last_frame.png"),
                             _continuity_metadata_path(temporary_source)])
         for artifact in cleanup:
-            _remove_temporary_video_file(artifact)
+            remove_temporary_file(artifact)
         db.close()
