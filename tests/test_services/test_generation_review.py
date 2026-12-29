@@ -189,6 +189,52 @@ def test_temporal_windows_include_boundary_context_without_scoring_it(tmp_path, 
     assert first_payload["temporal_window"]["context_indices"] == [3]
     assert second_payload["temporal_window"]["context_indices"] == [2]
     assert second_payload["frames"][-1]["index"] == 4
+    for call, expected, first in zip(reviewer.evaluate.call_args_list, ([0, 1, 2, 3], [2, 3, 4]), (0, 1)):
+        payload, images = call.args[1], call.args[3]
+        assert images == [frames[i]["path"] for i in expected]
+        assert payload["first_frame_image_position"] == first
+        for item in payload["frames"] + payload["temporal_context_frames"]:
+            assert images[item["image_position"]] == item["path"]
+    assert all("image_position" not in item for item in result["frames"])
+
+
+def test_local_windows_bind_each_cast_reference_to_its_actual_image(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    frames = [{"index": i, "timestamp": float(i), "path": str(tmp_path / f"{i}.jpg")} for i in range(4)]
+    monkeypatch.setattr(GenerationReviewService, "sample_frames", lambda *args: frames)
+    alice, bob = [str(tmp_path / f"{name}.jpg") for name in ("alice", "bob")]
+    scene = {"scene_number": 1, "character_sheet_references": [
+        {"name": "Alice", "path": alice}, {"name": "Bob", "path": bob},
+    ]}
+    data = {key: {"score": 5, "evidence": "Both actors stay visible and keep their clothes"} for key in (
+        "story_match", "composition", "aesthetic_quality", "visual_integrity", "facial_identity",
+        "identity_consistency", "temporal_consistency")}
+
+    def compare(_instruction, payload, _schema, images):
+        scores = dict(data)
+        if images[0] == bob and payload["frames"][-1]["index"] == 3:
+            scores["facial_identity"] = {"score": 1, "evidence": "Bob has a different face in the final frame"}
+        return FrameReview(**scores, reviewed_frames=payload["temporal_window"]["sample_indices"], issues=[])
+
+    reviewer = LlamaCppReviewer()
+    reviewer.evaluate = Mock(side_effect=compare)
+    report = GenerationReviewService(reviewer).review_video(str(video), scene, tmp_path / "review.json", alice)
+    assert report["status"] == "needs_review"
+    seen = []
+    for call, batch in zip(reviewer.evaluate.call_args_list, report["batches"]):
+        payload, images = call.args[1], call.args[3]
+        names = ["primary reference", "Alice"] if images[0] == alice else ["Bob"]
+        assert [item["name"] for item in payload["reference_images"]] == names
+        assert {item["image_position"] for item in payload["reference_images"]} == {0}
+        assert payload["first_frame_image_position"] == 1
+        assert len(images) == 3
+        assert [item["image_position"] for item in payload["frames"]] == [1, 2]
+        assert images[1:] == [item["path"] for item in payload["frames"]]
+        assert batch["reference_images"] == payload["reference_images"]
+        seen.append((images[0], payload["temporal_window"]["sample_indices"]))
+    assert seen == [(alice, [0, 1]), (bob, [0, 1]), (alice, [2, 3]), (bob, [2, 3])]
+    assert report["batches"][-1]["status"] == "needs_review"
 
 
 def test_local_video_review_includes_final_frame_in_two_frame_window(tmp_path, monkeypatch):

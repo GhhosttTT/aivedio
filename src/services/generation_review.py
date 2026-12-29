@@ -623,6 +623,45 @@ def review_reference_images(scene: dict, primary: str | None = None) -> tuple[li
     return paths, metadata
 
 
+def _video_review_windows(frames: list[dict], scene: dict, reference: str | None, local: bool):
+    """Yield chronological images with positions scoped to a single reviewer request."""
+    paths, labels = review_reference_images(scene, reference)
+    groups = [(paths, labels)]
+    if local and len(paths) > 1:
+        # Keep every alias for a shared image. A second identity gets a separate
+        # comparison with the same samples, within the three-image context limit.
+        groups = [
+            ([path], [{**label, "image_position": 0} for label in labels if label["image_position"] == i])
+            for i, path in enumerate(paths)
+        ]
+    size = 2 if local else 3
+    for start in range(0, len(frames), size):
+        end = min(start + size, len(frames))
+        if local and end - start == 1 and start:
+            # A single ending frame cannot show a transition.
+            start -= 1
+        left = start if local else max(0, start - 1)
+        right = end if local else min(end + 1, len(frames))
+        for refs, metadata in groups:
+            samples = [
+                {**frame, "image_position": i}
+                for i, frame in enumerate(frames[left:right], start=len(refs))
+            ]
+            batch = samples[start - left:end - left]
+            context = samples[:start - left] + samples[end - left:]
+            yield False, batch, context, metadata, refs + [item["path"] for item in samples]
+
+    # Compare only the action's opening and closing states once, outside scoring.
+    contract = scene.get("story_contract")
+    if local and len(frames) > 2 and isinstance(contract, dict) and all(
+        isinstance(contract.get(k), str) and contract[k].strip()
+        for k in ("precondition", "single_action", "result_state")
+    ):
+        refs, metadata = groups[0]
+        pair = [{**frame, "image_position": i} for i, frame in enumerate((frames[0], frames[-1]), start=len(refs))]
+        yield True, pair, [], metadata, refs + [item["path"] for item in pair]
+
+
 class LocalReviewer:
     """Legacy Ollama reviewer. Prefer LlamaCppReviewer for current local VLM review."""
 
@@ -908,6 +947,7 @@ class LlamaCppReviewer:
             # the schema; keep only the actionable visual criteria here.
             instruction = (
                 "Review the supplied chronological video frames against the reference and scene. "
+                "image_position is zero-based. Only compare identity to the reference_images named in this window. "
                 "Compare the visible changes with story_contract for this time window. Name the relevant "
                 "prop, eye direction and action in story_match evidence. Head motion is not hand action. "
                 "Only require precondition at clip opening and result_state at clip ending. "
@@ -1361,39 +1401,9 @@ class GenerationReviewService:
             # the wider window for mock/cloud integrations, but make the real
             # local reviewer use a bounded visual window.
             local_vlm = isinstance(self.reviewer, LlamaCppReviewer)
-            review_window_size = 2 if local_vlm else 3
             contract = scene.get("story_contract")
-            windows = [(i, frames[i:i + review_window_size]) for i in range(0, len(frames), review_window_size)]
-            # An action may complete between local windows. Compare its states together
-            # without fitting extra images into the local context or averaging frames twice.
-            if local_vlm and len(frames) > 2 and isinstance(contract, dict) and all(
-                isinstance(contract.get(k), str) and contract[k].strip()
-                for k in ("precondition", "single_action", "result_state")
-            ):
-                windows.append((None, [frames[0], frames[-1]]))
-            for start, batch in windows:
-                endpoints = start is None
-                start = start or 0
-                if local_vlm and len(batch) == 1 and start > 0:
-                    # A one-frame final window repeatedly causes the small VLM
-                    # to invent frame indices and cannot show a transition.
-                    # Include the preceding sample; never omit the ending.
-                    batch = frames[start - 1:start + 1]
-                reference_paths, reference_metadata = review_reference_images(scene, reference)
-                # Give each VLM window one adjacent frame on either side when
-                # available. The context frames are not scored as part of this
-                # batch, but expose face/wardrobe/camera discontinuities exactly
-                # where independent windows would otherwise hide them.
-                context_frames = []
-                if start > 0 and not local_vlm:
-                    context_frames.append(frames[start - 1])
-                if start + len(batch) < len(frames) and not local_vlm:
-                    context_frames.append(frames[start + len(batch)])
-                images = (
-                    (reference_paths[:1] if local_vlm else reference_paths)
-                    + [frame["path"] for frame in context_frames]
-                    + [frame["path"] for frame in batch]
-                )
+            windows = _video_review_windows(frames, scene, reference, local_vlm)
+            for endpoints, batch, context_frames, reference_metadata, images in windows:
                 review_scene = scene
                 if local_vlm:
                     # Persist the complete scene contract in the report, but
@@ -1496,8 +1506,9 @@ class GenerationReviewService:
                          "chronological": True,
                      },
                      "temporal_context_frames": context_frames,
-                     "has_reference": bool(reference_paths),
-                     "reference_images": reference_metadata, "first_frame_image_position": len(reference_paths)}, FrameReview, images,
+                     "has_reference": bool(reference_metadata),
+                     "reference_images": reference_metadata,
+                     "first_frame_image_position": batch[0]["image_position"]}, FrameReview, images,
                 )
                 if sorted(review.reviewed_frames) != [frame["index"] for frame in batch]:
                     raise ReviewError("Frame review omitted or duplicated samples")
@@ -1510,7 +1521,8 @@ class GenerationReviewService:
                     continue
                 status, average = decision(review)
                 dumped = review.model_dump()
-                batch = {"status": status, "average": average, "review": dumped}
+                batch = {"status": status, "average": average, "review": dumped,
+                         "reference_images": reference_metadata}
                 if scene.get("story_contract") and review.story_match.score < 4:
                     # 3 means visible problems requiring editing, even for a polished portrait.
                     batch["status"] = "needs_review"
