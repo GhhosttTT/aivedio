@@ -44,6 +44,10 @@ logger = get_logger(__name__)
 
 
 def _turnaround_view_for_scene(scene: Scene | None, prompt: str = "") -> str:
+    from src.services.storyboard_skill import scene_binding
+    people = scene_binding(scene).get("people", [])
+    if not prompt and len(people) == 1 and people[0].get("album_view") not in (None, "front"):
+        return people[0]["album_view"]
     text = " ".join(filter(None, [
         prompt,
         getattr(scene, "image_prompt", "") if scene else "",
@@ -416,7 +420,10 @@ def _prepare_prompt(scene: Scene, project_id: int, prompt: str, db, compiler=Non
         appearance_with_layout = ". ".join(appearance_parts)
     else:
         appearance_with_layout = " ".join(layout_parts)
+    from src.services.storyboard_skill import binding_prompt
     prompt_with_layout = f"{prompt}\n" + "\n".join(layout_parts)
+    if bound := binding_prompt(scene):
+        prompt_with_layout += "\nContinuity: " + bound
     specification_source = ""
     if specification:
         specification_source = json.dumps(specification.model_dump(), ensure_ascii=False, sort_keys=True)

@@ -1,21 +1,72 @@
-"""Local adapter for the pinned shuohao novel-storyboard module."""
+"""Local adapter for the pinned shuohao production modules."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
 
 
-def audit_storyboard(scenes: list[dict]) -> dict:
+def _signature(scene):
+    fields = ("scene_number", "characters", "description", "speaker", "dialogue", "camera",
+              "environment", "lighting", "blocking", "location_id", "shot_spec", "single_action", "emotion")
+    return hashlib.sha256(json.dumps([scene.get(k) for k in fields], sort_keys=True).encode()).hexdigest()
+
+
+def scene_binding(scene):
+    raw = getattr(getattr(scene, "project", None), "script", None)
+    if not isinstance(raw, str):
+        return {}
+    try:
+        script = json.loads(raw)
+        items = script["scenes"]
+        plan = script["storyboard_audit"]["production"]
+        if len(items) != len(plan["bindings"]):
+            return {}
+        if any(b["source"] != _signature(s) for s, b in zip(items, plan["bindings"])):
+            return {}  # Another shot may supply the shared location anchor.
+        for item, binding in zip(items, plan["bindings"]):
+            if item["scene_number"] != scene.scene_number:
+                continue
+            if (binding["number"] != scene.scene_number
+                    or item.get("description") != scene.visual_description
+                    or (item.get("dialogue") or "") != (scene.dialogue or "")):
+                return {}
+            return binding
+    except (KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return {}
+
+
+def binding_prompt(scene, *, ending=False):
+    bound = scene_binding(scene)
+    if not bound:
+        return ""
+    parts = []
+    for label, field in (("Location", "location"), ("Lighting", "lighting"), ("Blocking", "blocking")):
+        text = bound.get(field)
+        if text and text not in ("无", bound["location_id"]):
+            parts.append(f"{label}: {text[:120]}")
+    for person in bound["people"]:
+        state = person.get("end" if ending else "start")
+        if state:
+            parts.append(f"{person['name']}: {state[:90]}")
+    return ". ".join(parts)[:500]
+
+
+def audit_storyboard(scenes: list[dict], *, roster=None) -> dict:
     node = shutil.which("node")
     if not node:
         return {"status": "unavailable", "error": "分镜检查需要 Node.js 18 或以上版本"}
     adapter = Path(__file__).resolve().parents[2] / "scripts" / "audit_local_storyboard.mjs"
     try:
         proc = subprocess.run(
-            [node, str(adapter)], input=json.dumps({"scenes": scenes}, ensure_ascii=False),
+            [node, str(adapter)], input=json.dumps({"scenes": scenes, "roster": roster or []}, ensure_ascii=False),
             encoding="utf-8", capture_output=True, timeout=12, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return json.loads(proc.stdout)
+        board = json.loads(proc.stdout)
+        for scene, binding in zip(scenes, board["production"]["bindings"], strict=True):
+            binding["source"] = _signature(scene)
+        return board
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"status": "unavailable", "error": f"分镜检查执行失败：{type(exc).__name__}"}

@@ -1,21 +1,47 @@
 import { readFileSync } from 'node:fs';
 import { gateReport, computeStats } from '../third_party/shuohao/novel-storyboard.mjs';
 
-const { scenes } = JSON.parse(readFileSync(0, 'utf8'));
+import { createHash } from 'node:crypto';
+import { computeAssets } from '../third_party/shuohao/novel-outline.mjs';
+import { seedFromOutline as castSeed } from '../third_party/shuohao/novel-characters.mjs';
+import { seedFromOutline as artSeed } from '../third_party/shuohao/novel-art.mjs';
+import { sceneSeconds } from '../third_party/shuohao/novel-script.mjs';
+import { seedFromScript as stageSeed } from '../third_party/shuohao/novel-staging.mjs';
+import { VIEWS } from '../third_party/shuohao/character-refs/core.mjs';
+
+const { scenes, roster = [] } = JSON.parse(readFileSync(0, 'utf8'));
+const key = (kind, name) => kind + '-' + createHash('sha256').update(name.trim()).digest('hex').slice(0, 12);
+const places = new Map(), propsById = new Map(), actors = new Map();
+const unique = values => [...new Set(values.filter(Boolean))];
+const names = roster.map(c => typeof c === 'string' ? c : c?.name).filter(Boolean);
+const problems = [];
 if (!Array.isArray(scenes) || !scenes.length) throw Error('Empty storyboard');
 const scriptScenes = [], segments = [], estimated = [];
 for (const [i, scene] of scenes.entries()) {
     const number = scene.scene_number;
     const id = 'E01-' + String(number).padStart(2, '0');
     const spec = scene.shot_spec ?? {};
-    const line = String(scene.dialogue ?? '').trim();
-    const characters = Array.isArray(scene.characters) ? scene.characters : [];
+    const rawLine = String(scene.dialogue ?? '').trim();
+    const line = ['无', '无对白', 'none'].includes(rawLine.toLowerCase()) ? '' : rawLine;
+    const visible = unique(Array.isArray(scene.characters) ? scene.characters : [scene.characters]);
+    const characters = visible.map(name => key('C', name));
+    for (const name of unique([...visible, line && scene.speaker])) {
+        if (names.length && !names.includes(name)) problems.push(id + ' 未登记角色：' + name);
+        const actorId = key('C', name);
+        if (!actors.has(actorId)) actors.set(actorId, {id: actorId, name, shots: []});
+        actors.get(actorId).shots.push(number);
+    }
     const props = (spec.continuity_assets ?? []).filter(a => a.kind === 'prop').map(a => a.asset_id);
     const flow = [{action: scene.single_action || scene.description}];
-    if (line && !['无', '无对白', 'none'].includes(line.toLowerCase())) {
+    if (line) {
         flow.push({line, speaker: scene.speaker, delivery: scene.emotion});
     }
-    scriptScenes.push({sceneId: scene.environment || id, lighting: scene.lighting, characters, props, flow});
+    const location = scene.location_id || spec.continuity_assets?.find(a => a.kind === 'environment')?.asset_id;
+    const sceneId = location || key('L', scene.environment || id);
+    if (!places.has(sceneId)) places.set(sceneId, {id: sceneId, name: scene.environment || sceneId, shots: []});
+    places.get(sceneId).shots.push(number);
+    for (const prop of props) propsById.set(prop, {id: prop, name: prop});
+    scriptScenes.push({sceneId, lighting: scene.lighting, characters, props, flow});
     if (spec.duration_seconds == null) estimated.push(number);
     segments.push({id, sceneIndex: i + 1, cuts: [{
         seconds: spec.duration_seconds ?? 5, beats: [1, flow.length], characters, props,
@@ -23,6 +49,41 @@ for (const [i, scene] of scenes.entries()) {
     }]});
 }
 const script = {episodes: [{ep: 1, scenes: scriptScenes}]};
+const outline = {
+    episodes: [{ep: 1, sceneIds: [...places.keys()], characterIds: [...actors.keys()], propIds: [...propsById.keys()]}],
+    characters: [...actors.values()].map(c => ({...c, tier: c.shots.length > scenes.length/2 ? 'lead' : c.shots.length > 1 ? 'support' : 'functional'})),
+    scenes: [...places.values()].map(s => ({...s, primary: s.shots.length > 1})),
+    props: [...propsById.values()],
+    beats: scenes.map(s => ({episode: 1, type: s.shot_spec?.shot_role || 'unspecified'})),
+};
+const assets = computeAssets(outline);
+const cast = castSeed(outline).characters;
+const art = artSeed(outline);
+const staging = stageSeed(script, {art, outline});
+const bindings = staging.scenes.map((stage, i) => {
+    const scene = scenes[i], spec = scene.shot_spec || {};
+    const angle = scene.camera || scene.description || '';
+    const view = /背面|背影|背对|back view/i.test(angle) ? 'back-full'
+        : /45|three.quarter/i.test(angle) ? 'face-45'
+        : /侧面|侧脸|侧身|profile/i.test(angle) ? 'side-full'
+        : /全身|full body/i.test(angle) ? 'front-full' : 'face-front';
+    const location = art.scenes.find(s => s.id === stage.sceneId);
+    const people = stage.cast.map(c => {
+        const state = spec.character_states?.find(s => s.character_name === c.name);
+        const albumView = view === 'face-45' ? (/右|right/i.test(angle) ? 'three_quarter_right' : 'three_quarter_left')
+            : {'back-full':'back','side-full':'side','front-full':'full_body','face-front':'front'}[view];
+        return {...c, view, album_view: albumView, anchors: VIEWS[view].refs, start: state?.start_state, end: state?.end_state};
+    });
+    return {number: scene.scene_number, location_id: stage.sceneId, location: location.name,
+        lighting: stage.lighting, people, speaker: scriptScenes[i].flow[1]?.speaker || null,
+        timing: sceneSeconds(scriptScenes[i]), props: scriptScenes[i].props,
+        blocking: scene.blocking || '', seconds: segments[i].cuts[0].seconds};
+});
+const production = {
+    cast: cast.map(c => ({id: c.id, name: c.name, importance: c.importance, shots: actors.get(c.id).shots})),
+    locations: assets.scenes.map(s => ({id: s.id, name: s.name, shots: places.get(s.id).shots})),
+    props: art.props.map(p => p.id), beats: assets.beatsByType, bindings,
+};
 const board = {aspectRatio: '9:16', episodes: [{ep: 1, segments}]};
 // Coverage and refs are derived from the same input, so they are not independent evidence.
 const applicable = new Set(['segment-id', 'segment-cap', 'cut-length', 'dialogue-fit', 'crowd']);
@@ -30,7 +91,9 @@ const all = gateReport(board, {script});
 const gates = all.filter(g => applicable.has(g.id));
 if (gates.length !== applicable.size) throw Error('Missing upstream gates');
 const stats = computeStats(board, script);
+if (names.length) gates.push({id: 'cast-binding', ok: !problems.length, detail: problems.join('；')});
 process.stdout.write(JSON.stringify({
+    production,
     skill: 'novel-storyboard', version: '2.2.0',
     status: gates.some(g => !g.ok) ? 'needs_review' : estimated.length ? 'estimated' : 'passed',
     gates, skipped: all.filter(g => !applicable.has(g.id)).map(g => g.id),

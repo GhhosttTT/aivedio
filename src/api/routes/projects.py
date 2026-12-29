@@ -2823,6 +2823,7 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             if any(state.get("character_name") not in visible_characters for state in states):
                 raise HTTPException(422, "可见角色已改变，请同时更新或清空镜头规格")
 
+    original_description = scene.visual_description.strip()
     same_scene = (
         scene.visual_description.strip() == request.visual_description.strip()
         and (scene.character_name or None) == speaker
@@ -2886,6 +2887,14 @@ def update_scene(project_id: int, scene_number: int, request: SceneUpdate, db_se
             script_item["motion_track_opening_sha256"] = opening_hash
         else:
             script_item.pop("motion_track_opening_sha256", None)
+        if "storyboard_audit" in script:
+            from src.services.storyboard_skill import audit_storyboard
+            if scene.visual_description != original_description:
+                for key in ("camera", "location_id", "environment", "lighting", "blocking"):
+                    script_item.pop(key, None)
+            elif existing_visible != visible_characters:
+                script_item.pop("blocking", None)
+            script["storyboard_audit"] = audit_storyboard(script_items, roster=script.get("characters"))
         # Compare the whole script atomically so two concurrent edits to different
         # shots cannot overwrite one another after the per-track check above.
         with db_session.no_autoflush:

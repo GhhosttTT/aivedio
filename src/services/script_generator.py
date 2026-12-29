@@ -67,7 +67,7 @@ class ScriptParseError(Exception):
 
 
 def _review_storyboard(reviewer, script, path):
-    board = audit_storyboard(script["scenes"])
+    board = audit_storyboard(script["scenes"], roster=script.get("characters") or [])
     script["storyboard_audit"] = board
     if board["status"] == "unavailable":
         logger.warning("{}", board["error"])
@@ -496,6 +496,8 @@ class ScriptGenerator:
             if before.get(int(scene.get("scene_number") or 0)) != execution_contract(scene)
         ]
         changed = sorted(number for number in set(changed) if number > 0)
+        if changed and "storyboard_audit" in payload:
+            payload["storyboard_audit"] = audit_storyboard(scenes, roster=payload.get("characters"))
         project.script = json.dumps(payload, ensure_ascii=False)
         if changed:
             for scene in self.db.query(Scene).filter(
@@ -1386,6 +1388,8 @@ Output only this parser-compatible format:
 【分镜】
 分镜1：
 - 故事节点：本镜头推进什么情节，20字以内
+- 场景编号：同一物理地点复用同一编号，例如 L01，换机位不换编号
+- 人物站位：按角色姓名给出左右、朝向、视线落点，空镜填无
 - 环境描述：一个地点，必要道具，30字以内
 - 人物描述：可见人物和一个动作或静态表情，30字以内
 - 镜头描述：一个景别、一个角度、视觉焦点，20字以内
@@ -1506,6 +1510,7 @@ Continue through 分镜{expected_scenes}. Do not include markdown fences or comm
     def _parse_scene_fields(self, scene_content: str) -> Dict:
         # Parse fields only. Prompt compilation happens once before rendering.
         labels = {
+            "场景编号": "location_id", "人物站位": "blocking",
             "场景描述": "description", "环境描述": "environment",
             "人物描述": "character_description", "镜头描述": "camera",
             "光线描述": "lighting", "氛围描述": "atmosphere",
@@ -1760,6 +1765,10 @@ English identity anchor:"""
         from src.services.atomic_scene_splitter import apply_atomic_split_to_script
 
         updated_script, report = apply_atomic_split_to_script(script, scene_number)
+        if "storyboard_audit" in updated_script:
+            updated_script["storyboard_audit"] = audit_storyboard(
+                updated_script["scenes"], roster=updated_script.get("characters")
+            )
         affected = self.db.query(Scene).filter(
             Scene.project_id == project_id,
             Scene.scene_number >= scene_number,
@@ -1855,10 +1864,28 @@ English identity anchor:"""
             scene.audio_path = scene.subtitle_path = None
             project.final_video_path = None
             project.status = ProjectStatus.SCRIPT_GENERATED
-            if new_scene_data.get("dialogue"):
+            if "dialogue" in new_scene_data:
                 scene.dialogue = new_scene_data.get("dialogue")
-            if new_scene_data.get("speaker"):
+            if "speaker" in new_scene_data:
                 scene.character_name = new_scene_data.get("speaker")
+            if isinstance(project.script, str) and project.script and '"storyboard_audit"' in project.script:
+                payload = json.loads(project.script)
+                items = payload.get("scenes", [])
+                for item in items:
+                    if item.get("scene_number") == scene_number:
+                        if item.get("description") != scene.visual_description:
+                            for key in ("camera", "location_id", "environment", "lighting", "blocking",
+                                        "shot_spec", "single_action", "precondition", "trigger", "obstacle",
+                                        "result_state", "motion_track_opening_sha256", "image_prompt"):
+                                item.pop(key, None)
+                        for key in ("characters", "environment", "camera", "lighting", "blocking"):
+                            if key in new_scene_data:
+                                item[key] = new_scene_data[key]
+                        item.update(description=scene.visual_description, dialogue=scene.dialogue,
+                                    speaker=scene.character_name)
+                        payload["storyboard_audit"] = audit_storyboard(items, roster=payload.get("characters"))
+                        project.script = json.dumps(payload, ensure_ascii=False)
+                        break
             
             self.db.commit()
             
@@ -1881,6 +1908,8 @@ English identity anchor:"""
 
     def _parse_regenerated_scene_fields(self, scene_content: str) -> Dict:
         labels = {
+            "环境描述": "environment", "人物站位": "blocking",
+            "镜头描述": "camera", "光线描述": "lighting",
             "场景描述": "description",
             "对话": "dialogue",
             "说话人": "speaker",
@@ -1891,7 +1920,10 @@ English identity anchor:"""
         for label, key in labels.items():
             match = re.search(r"-\s*" + label + r"[：:]([^\n\r]*)", scene_content)
             if match:
-                scene_data[key] = match.group(1)
+                scene_data[key] = match.group(1).strip()
+        visible = re.search(r"-\s*出现角色[：:]\s*\[([^\]]*)\]", scene_content)
+        if visible:
+            scene_data["characters"] = [name.strip() for name in re.split("[,，、]", visible[1]) if name.strip()]
         for key in ("dialogue", "speaker"):
             if scene_data.get(key, "").strip() in {"无", "无对白", "None", "none"}:
                 scene_data[key] = None
@@ -1933,7 +1965,12 @@ English identity anchor:"""
 请按照以下格式输出：
 
 - 对话：xxx
-- 说话人：角色名
+- 说话人：角色名，画外音保留姓名，无对白填无
+- 出现角色：[画内角色姓名，逗号分隔]，空镜填 []
+- 人物站位：角色左右、朝向和视线，空镜填无
+- 环境描述：固定地点和道具
+- 镜头描述：景别和机位角度
+- 光线描述：主光方向
 - 情感：情感描述
 
 要求：

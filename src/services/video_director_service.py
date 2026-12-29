@@ -245,6 +245,11 @@ class VideoDirectorService:
             value = story.get(key)
             return value.strip()[:500] if isinstance(value, str) else ""
 
+        from src.services.storyboard_skill import binding_prompt
+        if bound := binding_prompt(scene):
+            director_prompt = self._append_sentence(director_prompt, bound)
+        if ending_bound := binding_prompt(scene, ending=True):
+            end_frame_prompt = self._append_sentence(end_frame_prompt, ending_bound)
         action = story_value("single_action")
         start = story_value("precondition")
         ending = story_value("result_state")
