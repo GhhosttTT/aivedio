@@ -8,7 +8,6 @@ import io
 import json
 import math
 import os
-import subprocess
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -1318,51 +1317,13 @@ class GenerationReviewService:
 
     @staticmethod
     def sample_frames(video: Path, output_dir: Path) -> list[dict]:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=r_frame_rate", "-of", "json", str(video)],
-            capture_output=True, text=True, check=True, timeout=60,
-        )
-        probe_data = json.loads(probe.stdout)
-        duration = float(probe_data["format"]["duration"])
-        frame_rate = 0.0
-        rate_text = (probe_data.get("streams") or [{}])[0].get("r_frame_rate", "")
-        if "/" in rate_text:
-            numerator, denominator = rate_text.split("/", 1)
-            if float(denominator):
-                frame_rate = float(numerator) / float(denominator)
-        if not math.isfinite(duration) or duration <= 0:
-            raise ReviewError("Video has no valid duration")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        frames = []
-        # Uniform, time-distributed sampling. Keep a small inset from exact codec
-        # boundaries: the first/last decoded packet can be a transition or duplicate
-        # frame, while 2%/98% still gives evidence from both ends.
-        count = max(3, math.ceil(duration / 1.0) + 1)
-        if count > 60:
-            raise ReviewError("Clip exceeds 59 seconds; split it for complete bounded review")
-        for index in range(count):
-            relative_time = 0.02 + 0.96 * index / (count - 1)
-            # Avoid asking ffmpeg for a packet beyond the last decodable frame on
-            # short VFR/H.264 clips whose container duration is slightly rounded up.
-            decode_margin = (1.0 / frame_rate + 0.01) if frame_rate > 0 else 0.05
-            timestamp = min(duration * relative_time, max(0.01, duration - decode_margin))
-            path = output_dir / f"frame_{index:03d}.jpg"
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-ss", str(timestamp), "-i", str(video),
-                 "-frames:v", "1", "-vf", "scale=768:768:force_original_aspect_ratio=decrease", str(path)],
-                capture_output=True, check=True, timeout=60,
-            )
-            from PIL import Image
-            with Image.open(path) as image:
-                image.verify()
-            frames.append({
-                "index": index,
-                "timestamp": timestamp,
-                "relative_time": round(relative_time, 6),
-                "position": "opening" if index == 0 else "ending" if index == count - 1 else "middle",
-                "path": str(path),
-                "sha256": file_hash(path),
-            })
+        from src.services.review_frame_sampling import SamplingError, sample_video_frames
+        try:
+            frames = sample_video_frames(video, output_dir)
+        except SamplingError as exc:
+            raise ReviewError(str(exc)) from exc
+        for frame in frames:
+            frame["sha256"] = file_hash(Path(frame["path"]))
         return frames
 
     def review_video(self, video: str, scene: dict, report_path: Path, reference: str = None) -> dict:
@@ -1392,18 +1353,20 @@ class GenerationReviewService:
                         raise ReviewError("Sample timestamp is outside the requested sequence timeline")
                     frame["scene_number"] = shot["scene_number"]
             report["frames"] = frames
+            duration = frames[-1].get("duration_seconds")
+            if duration is None and frames[-1]["relative_time"]:
+                duration = round(frames[-1]["timestamp"] / frames[-1]["relative_time"], 3)
+            covers_ending = frames[-1]["relative_time"] >= 0.98
+            if frames[-1].get("source_frame_count"):
+                covers_ending = frames[-1].get("source_frame_index") == frames[-1]["source_frame_count"] - 1
             report["sampling_contract"] = {
                 "strategy": "uniform_time_distributed",
-                "duration_seconds": round(
-                    frames[-1]["timestamp"] / frames[-1]["relative_time"], 3
-                ) if frames[-1]["relative_time"] else None,
+                "duration_seconds": duration,
                 "sample_count": len(frames),
                 "frame_indices_source": "sampler",
                 "first_relative_time": frames[0]["relative_time"],
                 "last_relative_time": frames[-1]["relative_time"],
-                "complete_clip_evidence": len(frames) >= 3
-                and frames[0]["relative_time"] <= 0.02
-                and frames[-1]["relative_time"] >= 0.98,
+                "complete_clip_evidence": len(frames) >= 3 and frames[0]["relative_time"] <= 0.02 and covers_ending,
             }
             batches = []
             report["batches"] = batches
@@ -1558,6 +1521,8 @@ class GenerationReviewService:
                 attach_final_composition_finishing_gate(batch, scene)
                 batches.append(batch)
             report["batches"] = batches
+            if file_hash(path) != report["video_sha256"]:
+                raise ReviewError("Video changed during sampled review")
             transition_ok = report.get("action_transition", {}).get("status", "passed") == "passed"
             report["status"] = "passed" if transition_ok and all(b["status"] == "passed" for b in batches) else "needs_review"
             report["average"] = round(sum(b["average"] for b in batches) / len(batches), 2)
