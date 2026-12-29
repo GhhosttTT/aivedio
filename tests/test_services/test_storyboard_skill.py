@@ -226,3 +226,15 @@ def test_blocking_uses_resolved_locations_when_ids_are_implicit():
     assert report["continuity"]["conflicts"] == 1
     assert "1 到 3" in report["gates"][-1]["detail"]
     assert all("location_id" not in shot for shot in shots)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_blank_location_ids_do_not_leak_lighting_across_sets():
+    shots = [
+        dict(scene_number=1, location_id="  ", environment="屋顶", lighting="冷光"),
+        dict(scene_number=2, location_id="  ", environment="室内"),
+        dict(scene_number=3, location_id=" A ", lighting="暖光"),
+        dict(scene_number=4, location_id="A"),
+    ]
+    bindings = audit_storyboard(shots)["production"]["bindings"]
+    assert [b.get("lighting") for b in bindings] == ["冷光", None, "暖光", "暖光"]

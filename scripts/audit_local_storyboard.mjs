@@ -12,6 +12,8 @@ import { VIEWS } from '../third_party/shuohao/character-refs/core.mjs';
 import { direct } from './shot_direction.mjs';
 const { scenes, roster = [], source } = JSON.parse(readFileSync(0, 'utf8'));
 const key = (kind, name) => kind + '-' + createHash('sha256').update(name.trim()).digest('hex').slice(0, 12);
+const locationKey = value => typeof value === 'string' ? value.trim()
+    : Number.isSafeInteger(value) ? String(value) : '';
 const places = new Map(), propsById = new Map(), actors = new Map();
 const unique = values => [...new Set(values.filter(Boolean))];
 const names = roster.map(c => typeof c === 'string' ? c : c?.name).filter(Boolean);
@@ -37,8 +39,9 @@ for (const [i, scene] of scenes.entries()) {
     if (line) {
         flow.push({line, speaker: scene.speaker, delivery: scene.emotion});
     }
-    const location = scene.location_id || spec.continuity_assets?.find(a => a.kind === 'environment')?.asset_id;
-    const sceneId = location || key('L', scene.environment || id);
+    const location = locationKey(scene.location_id)
+        || locationKey(spec.continuity_assets?.find(a => a.kind === 'environment')?.asset_id);
+    const sceneId = location || key('L', scene.environment?.trim() || id);
     if (!places.has(sceneId)) places.set(sceneId, {id: sceneId, name: scene.environment || sceneId, shots: []});
     places.get(sceneId).shots.push(number);
     for (const prop of props) propsById.set(prop, {id: prop, name: prop});
