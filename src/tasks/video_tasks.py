@@ -3706,8 +3706,7 @@ def _generate_quality_video_candidates(
     }
     candidates = []
     from src.services.svd_service import cleanup_svd_service
-    current_motion = motion_bucket_id
-    current_noise = noise_aug_strength
+    pass_motion, pass_noise = motion_bucket_id, noise_aug_strength
     pass_index = 0
     next_candidate_index = 1
     total_generation_attempts = 0
@@ -3730,11 +3729,14 @@ def _generate_quality_video_candidates(
             "repair_action": current_repair_action,
             "quality_pipeline": quality_pipeline.as_dict(),
         }
-        pass_motion, pass_noise = _apply_video_repair_action(
-            current_motion,
-            current_noise,
-            current_repair_action,
-        )
+        # A targeted pass works from the planned settings. Applying the generic
+        # damping first would make an increase-motion retry *less* animated.
+        if current_repair_action:
+            pass_motion, pass_noise = _apply_video_repair_action(
+                motion_bucket_id, noise_aug_strength, current_repair_action,
+            )
+        elif pass_index:
+            pass_motion, pass_noise = _refined_video_base_params(pass_motion, pass_noise)
         if hasattr(svd_service, "with_repair_action"):
             svd_service.with_repair_action(current_repair_action)
         try:
@@ -4022,7 +4024,6 @@ def _generate_quality_video_candidates(
             next_repair_action = repair_action or _video_repair_action_from_candidates(candidates)
             if next_repair_action:
                 max_refinement_passes = pass_index + 1
-        current_motion, current_noise = _refined_video_base_params(pass_motion, pass_noise)
         pass_index += 1
     engine_diversity = _local_engine_diversity_summary(svd_service, candidates)
     return _select_best_video_candidate(
@@ -4114,11 +4115,6 @@ def generate_video_task(
             motion_bucket_id = kwargs.get("motion_bucket_id", shot_plan.motion_bucket_id)
             noise_aug_strength = kwargs.get("noise_aug_strength", shot_plan.noise_aug_strength)
             repair_action = kwargs.get("repair_action")
-            motion_bucket_id, noise_aug_strength = _apply_video_repair_action(
-                motion_bucket_id,
-                noise_aug_strength,
-                repair_action,
-            )
             end_image = None
             middle_keyframes: list[dict] = []
             sequence_level_requested = _sequence_level_multi_shot_enabled(provider_name, kwargs)

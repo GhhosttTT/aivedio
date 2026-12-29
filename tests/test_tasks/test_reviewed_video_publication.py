@@ -9,6 +9,7 @@ from src.config import settings
 from src.services.atomic_video_motion_audit import AtomicVideoMotionAuditService
 from src.services.generation_review import file_hash, ReviewError
 from src.tasks import composition_tasks, video_tasks as tasks
+from src.tasks.video_tasks import _generate_quality_video_candidates as real_candidate_search
 
 
 @pytest.mark.parametrize("source", ["endpoints", "adjacent"])
@@ -163,3 +164,38 @@ def test_skipped_candidates_cannot_replace_prior_video_or_trigger_a_repair(tmp_p
     assert failed["generation_run_evidence"]["selected_path"] is None
     assert "promoted_path" not in failed
     assert previous.read_bytes() == b"approved"
+
+
+@pytest.mark.parametrize("explicit, expected", [
+    ("lower_motion_and_regenerate_video", [(87, .036)]),
+    ("increase_motion_and_regenerate_video", [(183, .092), (183, .092)]),
+    (None, [(150, .08), (183, .092)]),
+])
+def test_motion_repair_reaches_generator_once_per_pass(shot, monkeypatch, explicit, expected):
+    from src.services.generation_quality_policy import QualityBudget
+
+    _, output = shot
+    calls = []
+
+    def generate(**kwargs):
+        calls.append((kwargs["motion_bucket_id"], kwargs["noise_aug_strength"]))
+        Path(kwargs["output_path"]).write_bytes(b"candidate")
+        return kwargs["output_path"]
+
+    def metrics(_path):
+        if len(calls) < len(expected):
+            return {"status": "available", "technical_score": 2, "motion_energy": .1}
+        return {"status": "available", "technical_score": 5, "motion_energy": 9}
+
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    monkeypatch.setattr(tasks, "_generate_quality_video_candidates", real_candidate_search)
+    monkeypatch.setattr(tasks, "_build_video_generator", lambda *_a, **_kw: SimpleNamespace(generate_video=generate))
+    monkeypatch.setattr(tasks, "_scene_review_payload", lambda *_: {"scene_number": 1})
+    monkeypatch.setattr(tasks, "video_candidate_metrics", metrics)
+    monkeypatch.setattr(tasks, "video_start_frame_reference_metrics", lambda *_: {})
+    monkeypatch.setattr(tasks, "video_quality_budget", lambda *_: QualityBudget(1, 0, 1, "test"))
+    monkeypatch.setattr(tasks, "GenerationReviewService", lambda: SimpleNamespace(
+        review_video=lambda *_: {"status": "passed", "average": 5}))
+    tasks.generate_video_task.run(3, 4, 7, provider="svd", output_path=str(output),
+                                  motion_bucket_id=150, noise_aug_strength=.08, repair_action=explicit)
+    assert calls == expected
