@@ -183,6 +183,12 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
                 continue
             if not take.get("trim_warning"):
                 record["versions"] += 1
+            else:
+                suggestion = stored.get("trim_frames")
+                if (isinstance(suggestion, list) and len(suggestion) == 2
+                        and all(type(n) is int for n in suggestion)
+                        and 0 <= suggestion[0] <= suggestion[1] - 10 <= 740):
+                    take["trim_frames"] = suggestion
             line = (by_id[sid].dialogue or "").strip()
             take["line"] = "" if line.lower() in {"无", "无对白", "没有对白", "none", "null", "-", "n/a"} else line
             speaker = getattr(by_id[sid], "character_name", None) or ""
@@ -217,32 +223,49 @@ class TrialVideoRejected(ValueError):
 
 class TrialChromaRejected(TrialVideoRejected):
     """Manual trims may use clean intervals after revalidation."""
+    trim_frames: tuple[int, int] | None = None
 
 
-def _flash_sample(rgb):
+def _flash_samples(rgb):
     """Locate repeated chroma jumps in the same tile, ignoring global cuts."""
     import numpy as np
 
     if len(rgb) < 3:
-        return None
+        return []
     samples = rgb[:, ::2, ::2].astype(np.float32)
     chroma = samples - samples.mean(axis=-1, keepdims=True)
     jumps = np.abs(np.diff(chroma, axis=0)).max(axis=-1)
     frames, height, width = jumps.shape
     h, w = height // 16, width // 16
     if not h or not w:
-        return None
+        return []
     tiles = jumps[:, :h*16, :w*16].reshape(frames, h, 16, w, 16).mean(axis=(2, 4))
     high = (tiles > 55) & (tiles > 3 * jumps.mean(axis=(1, 2), keepdims=True))
     repeated = high[:-1] & high[1:] & (tiles[1:] > 72)
     if frames >= 3:
         repeated[:-1] |= high[:-2] & high[1:-1] & high[2:]
     hits = np.flatnonzero(repeated.any(axis=(1, 2)))
-    return int(hits[0]) + 1 if hits.size else None
+    return (hits + 1).tolist()
+
+
+def _suggest_trim(hits, samples):
+    """Keep two 8 Hz samples clear of each flash. Round inward on the 25 fps edit grid."""
+    if not hits:
+        return None
+    start = 0
+    best = None
+    # The last sample may represent a partial interval at the end of the source.
+    for hit in [*hits, samples + 1]:
+        left = (start * 25 + 7) // 8
+        right = (hit - 2) * 25 // 8
+        if right - left >= 10 and (best is None or right - left > best[1] - best[0]):
+            best = (left, right)
+        start = hit + 3
+    return best
 
 
 def chroma_flashes(rgb) -> bool:
-    return _flash_sample(rgb) is not None
+    return bool(_flash_samples(rgb))
 
 
 def validate_trial_video(path: Path, *, start: float = 0, seconds: float | None = None):
@@ -262,8 +285,11 @@ def validate_trial_video(path: Path, *, start: float = 0, seconds: float | None 
     rgb = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 288, 160, 3)
     if seconds is not None and len(rgb) < int(seconds * 8) - 1:
         raise TrialVideoRejected("素材提前结束，请缩短选取区间")
-    sample = _flash_sample(rgb)
-    if sample is not None:
-        raise TrialChromaRejected(f"素材约 {start + sample/8:.2f} 秒处出现连续异常色块，请调整裁剪区间或重新试拍")
+    hits = _flash_samples(rgb)
+    if hits:
+        error = TrialChromaRejected(f"素材约 {start + hits[0]/8:.2f} 秒处出现连续异常色块，请调整裁剪区间或重新试拍")
+        if start == 0 and seconds is None:
+            error.trim_frames = _suggest_trim(hits, len(rgb))
+        raise error
     if horizontal_tearing(rgb.mean(axis=-1, dtype=np.float32)):
         raise TrialVideoRejected("画面疑似横向撕裂，请调整裁剪区间或重新试拍")

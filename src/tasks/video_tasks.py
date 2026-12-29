@@ -1503,6 +1503,7 @@ def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signatu
         except TrialChromaRejected as exc:
             write_json_atomic(destination.with_suffix(".source.json"), {
                 "rejected": str(exc), "trim_signature": scene_signature,
+                "trim_frames": exc.trim_frames,
             })
             raise
         except ValueError as exc:

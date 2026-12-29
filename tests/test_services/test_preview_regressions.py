@@ -16,6 +16,13 @@ from src.services.screen_direction import screen_preview_motion
 
 
 class PreviewTests(unittest.TestCase):
+    def test_trim_avoids_all_flashes_and_rejects_short_gaps(self):
+        from src.services.local_previews import _suggest_trim
+        self.assertEqual(_suggest_trim([2, 3, 19, 20], 24), (19, 53))
+        self.assertEqual(_suggest_trim([2], 16), (16, 46))
+        self.assertIsNone(_suggest_trim([2, 5, 8], 10))
+        self.assertIsNone(_suggest_trim([], 10))
+
     def test_pointing_at_metric(self):
         visual = "陈默指向公式里的首日点击事件，过肩近景，电脑屏幕居中"
         self.assertIn("points", screen_preview_motion(visual, 1)[0])
@@ -37,13 +44,14 @@ class PreviewTests(unittest.TestCase):
             clips = [{"path": str(path), "title": "第二镜"}]
             for signature in (None, "old", "current"):
                 path.with_suffix(".source.json").write_text(json.dumps({
-                    "rejected": "flash", "trim_signature": signature
+                    "rejected": "flash", "trim_signature": signature, "trim_frames": [5, 25]
                 }), encoding="utf8")
                 self.assertFalse(service.scene_inventory(root, [scene], clips)[0])
                 takes, rows = service.scene_inventory(root, [scene], clips, allow_trimming=True)
                 self.assertEqual(rows[0]["versions"], 0)
                 self.assertEqual(bool(takes), signature == "current")
             self.assertEqual(takes[0]["trim_warning"], "flash")
+            self.assertEqual(takes[0]["trim_frames"], [5, 25])
 
     def test_alternate_piper_package(self):
         voice = Mock()
@@ -77,6 +85,15 @@ class RenderTests(unittest.TestCase):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                         "-s", "160x288", "-r", "25", "-i", "-", "-c:v", "libx264",
                         "-pix_fmt", "yuv420p", str(self.path)], input=frames.tobytes(), check=True)
+
+    def test_suggested_interval_passes_real_export(self):
+        from src.services.local_previews import TrialChromaRejected
+        with self.assertRaises(TrialChromaRejected) as rejected:
+            validate_trial_video(self.path)
+        start, end = rejected.exception.trim_frames
+        self.assertTrue(end <= 25 or start >= 50)
+        cut = Cut(title="恢复", shots=[Beat(take=self.take, start=start/25, seconds=(end-start)/25)])
+        self.assertTrue(Path(render(self.root, self.rows, cut)).is_file())
 
     def test_reject_before_voice(self):
         with self.assertRaisesRegex(TrialVideoRejected, "色块"):

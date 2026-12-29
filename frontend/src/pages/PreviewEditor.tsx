@@ -1,15 +1,33 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiClient, errorText } from '../api/client';
 import { useMediaUrl } from '../components/ProjectMedia';
 
-export type Take = {trim_warning?: string; take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
+export type Take = {trim_warning?: string; trim_frames?: [number, number]; take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
 type Beat = {take: string; line: string; voice: string; start?: number; seconds?: number | null};
 export type Cut = {title: string; shots: Beat[]};
 
-function TakeVideo({id, path}: {id: number; path: string}) {
+function TakeVideo({id, path, shot}: {id: number; path: string; shot: Beat}) {
     const {url, error} = useMediaUrl(id, path);
+    const ref = useRef<HTMLVideoElement>(null);
+    const start = shot.start ?? 0;
+    const end = shot.seconds ? start + shot.seconds : Infinity;
+    useEffect(()=>{
+        const player = ref.current;
+        if (player && player.readyState) {
+            player.pause();
+            player.currentTime = start;
+        }
+    }, [start, end]);
     if (error) return <p role="alert">{error}</p>;
-    return url ? <video src={url} aria-label="当前镜头" controls playsInline className="wb-video"/> : null;
+    return url ? <video ref={ref} src={url} aria-label="当前镜头" controls playsInline className="wb-video"
+        onLoadedMetadata={e=>{e.currentTarget.currentTime = start;}}
+        onPlay={e=>{
+            const player = e.currentTarget;
+            if (player.currentTime < start || player.currentTime >= end) player.currentTime = start;
+        }}
+        onTimeUpdate={e=>{
+            if (!e.currentTarget.paused && e.currentTarget.currentTime >= end) e.currentTarget.pause();
+        }}/> : null;
 }
 
 export default function PreviewEditor({id, takes, initial, close}: {
@@ -52,7 +70,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
         } catch(e) {setError(errorText(e)); setBusy(false);}
     }
     return <div className="cut-layout">
-        <aside className="local-preview-screen">{video && <TakeVideo key={video.path} id={id} path={video.path}/>}</aside>
+        <aside className="local-preview-screen">{video && <TakeVideo key={video.path} id={id} path={video.path} shot={shots[current]}/>}</aside>
         <section>
             <fieldset disabled={busy}>
                 <div className="wb-row wb-between"><h2>剪辑试拍 · {shots.length} 镜</h2>
@@ -60,6 +78,10 @@ export default function PreviewEditor({id, takes, initial, close}: {
                 <input value={title} maxLength={50} aria-label="片名" placeholder="输入片名" onChange={e=>setTitle(e.target.value)}/>
                 <p className="wb-muted">点击镜号预览。导出竖屏副本，原声替换为画外配音，空白台词保持静音。</p>
                 {video?.trim_warning && <p className="wb-alert" role="alert">{video.trim_warning}</p>}
+                {video?.trim_frames && <button className="wb-button" onClick={()=>{
+                    const [start,end] = video.trim_frames!;
+                    update(current,{start:start/25, seconds:(end-start)/25});
+                }}>采用建议区间 {video.trim_frames[0]/25} 至 {video.trim_frames[1]/25} 秒</button>}
                 <div className="cut-list">
                     {shots.map((s,i)=><div className="cut-row" key={i} data-active={current===i}>
                         <button className="wb-button" aria-label={`预览第${i+1}镜`} onClick={()=>select(i)}>{String(i+1).padStart(2,'0')}</button>
@@ -84,9 +106,9 @@ export default function PreviewEditor({id, takes, initial, close}: {
                         </div>
                         <details className="cut-trim" open={takes.some(t=>t.take===s.take && t.trim_warning) || undefined}>
                             <summary>{s.start || s.seconds ? `${s.start || 0} 秒起 · ${s.seconds ? s.seconds + ' 秒' : '至结尾'}` : '裁剪'}</summary>
-                            <label>起点（秒）<input aria-label={`第${i+1}镜起点`} type="number" min={0} step={0.1} max={30}
+                            <label>起点（秒）<input aria-label={`第${i+1}镜起点`} type="number" min={0} step={0.04} max={30}
                                 value={s.start ?? ''} placeholder="0" onChange={e=>update(i,{start:e.target.value===''?undefined:Number(e.target.value)})}/></label>
-                            <label>保留（秒）<input aria-label={`第${i+1}镜时长`} type="number" min={0.4} step={0.1} max={30}
+                            <label>保留（秒）<input aria-label={`第${i+1}镜时长`} type="number" min={0.4} step={0.04} max={30}
                                 value={s.seconds ?? ''} placeholder="至结尾" onChange={e=>update(i,{seconds:e.target.value===''?null:Number(e.target.value)})}/></label>
                         </details>
                         <input aria-label={`第${i+1}镜台词`} placeholder="台词（可留空）" value={s.line} maxLength={48}
