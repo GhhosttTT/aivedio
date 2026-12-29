@@ -163,6 +163,24 @@ def allocate_durations(weights: list[int], budget: int, floors: list[int], ceili
     return result
 
 
+def fallback_sequence_ranges(shots: list[dict], duration_seconds: float) -> list[tuple[int, int]]:
+    """Build a provider timeline in integer milliseconds when no cuts were authored."""
+    budget = _milliseconds(duration_seconds, "sequence duration", ROUND_FLOOR)
+    weights = []
+    for shot in shots:
+        if not isinstance(shot, dict):
+            raise ValueError("Sequence shots must be objects")
+        value = shot.get("duration_seconds")
+        weights.append(_milliseconds(1 if value is None else value, "shot duration"))
+    durations = allocate_durations(weights, budget, [1000] * len(weights), [budget] * len(weights))
+    cursor = 0
+    ranges = []
+    for duration in durations:
+        ranges.append((cursor, cursor + duration))
+        cursor += duration
+    return ranges
+
+
 def build_sequence_timeline(
     scenes: Iterable[object],
     *,

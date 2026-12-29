@@ -34,6 +34,8 @@ from src.config import settings
 from src.utils.logger import get_logger
 from src.services.video_quality_metrics import temporal_sample_evidence_error, video_candidate_metrics
 from src.services.seedance_callback_store import claim_early_callback
+from src.services.sequence_plan import fallback_sequence_ranges
+from src.services.video_output_contract import validate_sequence_request_plan
 
 logger = get_logger(__name__)
 
@@ -1673,6 +1675,8 @@ class SeedanceApiProvider(ApiVideoProvider):
         self.last_result_metadata["requested_model"] = _seedance_model(model=request.model)
         self._validate_reference_limits(request)
         prompt = _seedance_prompt(request)
+        duration = _seedance_duration(request.duration_seconds)
+        _require_sequence_duration(request, duration)
         image_paths = _unique_media_paths(request.reference_images or [])
         if not image_paths and request.reference_image:
             image_paths = [request.reference_image]
@@ -1701,7 +1705,7 @@ class SeedanceApiProvider(ApiVideoProvider):
             "audio_urls": [
                 _file_data_url(path) for path in audio_paths if path
             ],
-            "duration": _seedance_duration(request.duration_seconds),
+            "duration": duration,
             "resolution": request.resolution or _provider_setting("SEEDANCE_RESOLUTION", "720p"),
             "aspect_ratio": request.aspect_ratio,
             "generate_audio": request.generate_audio,
@@ -1979,6 +1983,7 @@ class SeedanceApiProvider(ApiVideoProvider):
         if (task_type in {"edit", "extend"} and is_25) or auto_video_task:
             duration = -1
             ratio = "adaptive"
+        _require_sequence_duration(request, duration)
         output_format = ((request.output_format or _provider_setting("SEEDANCE_OUTPUT_FORMAT", "mp4")).strip().lower() or "mp4")
         if output_format not in {"mp4", "mov"}:
             raise GenerationProviderError("SEEDANCE_OUTPUT_FORMAT must be mp4 or mov")
@@ -2361,6 +2366,33 @@ def _spatial_prompt_directive(shot_plan: dict | None) -> str:
     return "Spatial blocking contract: " + "; ".join(parts) if parts else ""
 
 
+def _require_sequence_duration(request: VideoGenerationRequest, submitted: int | str) -> None:
+    """A preplanned cut must never rely on model-selected or clamped duration."""
+    plan = request.shot_plan if isinstance(request.shot_plan, dict) else {}
+    if not (plan.get("sequence_level") or "sequence_timeline" in plan):
+        return
+    if submitted == "auto" or submitted != float(request.duration_seconds) or submitted <= 0:
+        raise GenerationProviderError(
+            f"Fixed sequence duration {request.duration_seconds}s cannot be submitted as {submitted}. "
+            "Select a supported whole-second duration before generating."
+        )
+
+
+def _sequence_ranges(request: VideoGenerationRequest, plan: dict) -> list[tuple[str, str]]:
+    shots = plan.get("shots")
+    try:
+        if "sequence_timeline" in plan:
+            if plan["sequence_timeline"] is None:
+                raise ValueError("missing sequence_timeline")
+            validate_sequence_request_plan(plan, sequence_level=True, expected_duration_seconds=request.duration_seconds)
+            return [(f"{float(item['start_seconds']):.3f}", f"{float(item['end_seconds']):.3f}")
+                    for item in plan["sequence_timeline"]]
+        ranges = fallback_sequence_ranges(shots, request.duration_seconds)
+        return [(f"{start / 1000:g}", f"{end / 1000:g}") for start, end in ranges]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GenerationProviderError(f"Invalid sequence duration or timeline: {exc}") from exc
+
+
 def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = None) -> str:
     """Bind internal director metadata to the provider's documented prompt field."""
     prompt = str(request.prompt or "").strip()
@@ -2421,67 +2453,26 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
     if sequence_parts:
         prompt = f"{prompt}. Bounded sequence context: {'; '.join(sequence_parts)}."
     shots = plan.get("shots") if isinstance(plan.get("shots"), list) else []
+    if "sequence_timeline" in plan and (not request.multi_shot or not shots):
+        raise GenerationProviderError("A sequence timeline requires a multi-shot request with shots")
     if request.multi_shot and shots:
-        total_duration = max(1, int(round(float(request.duration_seconds or 0))))
-        default_duration = max(1, total_duration // len(shots))
-        raw_durations = []
-        for shot in shots:
-            try:
-                raw_durations.append(max(1, float(shot.get("duration_seconds") or 0)) if isinstance(shot, dict) else 0)
-            except (TypeError, ValueError):
-                raw_durations.append(0)
-        raw_total = sum(raw_durations)
         timeline = []
-        provided_timeline = plan.get("sequence_timeline") if isinstance(plan.get("sequence_timeline"), list) else []
-        if len(provided_timeline) >= len(shots):
-            for index, shot in enumerate(shots, start=1):
-                item = provided_timeline[index - 1]
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    start = float(item.get("start_seconds"))
-                    end = float(item.get("end_seconds"))
-                except (TypeError, ValueError):
-                    continue
-                if end <= start:
-                    continue
-                visual = str(shot.get("visual") or shot.get("visual_summary") or "").strip()[:220]
-                character = str(shot.get("character") or shot.get("character_name") or "").strip()[:80]
-                dialogue = str(shot.get("dialogue") or "").strip()[:120]
-                details = [f"visual={visual}" if visual else ""]
-                if character:
-                    details.append(f"character={character}")
-                if dialogue:
-                    details.append(f"dialogue={dialogue}")
-                timeline.append(
-                    f"Shot {index} [{start:.3f}s-{end:.3f}s]: {', '.join(item for item in details if item)}"
-                )
-        if not timeline:
-            cursor = 0
-            for index, shot in enumerate(shots, start=1):
-                if not isinstance(shot, dict):
-                    continue
-                if raw_total:
-                    shot_duration = max(1, int(round(raw_durations[index - 1] / raw_total * total_duration)))
-                else:
-                    shot_duration = default_duration
-                start = cursor
-                end = total_duration if index == len(shots) else min(total_duration, cursor + shot_duration)
-                cursor = end
-                visual = str(shot.get("visual") or shot.get("visual_summary") or "").strip()[:220]
-                character = str(shot.get("character") or shot.get("character_name") or "").strip()[:80]
-                dialogue = str(shot.get("dialogue") or "").strip()[:120]
-                details = [f"visual={visual}" if visual else ""]
-                if character:
-                    details.append(f"character={character}")
-                if dialogue:
-                    details.append(f"dialogue={dialogue}")
-                timeline.append(f"Shot {index} [{start}s-{end}s]: {', '.join(item for item in details if item)}")
-        if timeline:
-            prompt = (
-                f"{prompt}. Multi-shot timeline (follow these integer-second ranges and cut only at the marked boundaries): "
-                f"{' | '.join(timeline)}. Keep motion continuous across each cut."
-            )
+        for index, (shot, (start, end)) in enumerate(zip(shots, _sequence_ranges(request, plan)), start=1):
+            visual = str(shot.get("visual") or shot.get("visual_summary") or "").strip()[:220]
+            character = str(shot.get("character") or shot.get("character_name") or "").strip()[:80]
+            dialogue = str(shot.get("dialogue") or "").strip()[:120]
+            details = []
+            if visual:
+                details.append(f"visual={visual}")
+            if character:
+                details.append(f"character={character}")
+            if dialogue:
+                details.append(f"dialogue={dialogue}")
+            timeline.append(f"Shot {index} [{start}s-{end}s]: {', '.join(details)}")
+        prompt = (
+            f"{prompt}. Multi-shot timeline (follow these exact ranges and cut only at the marked boundaries): "
+            f"{' | '.join(timeline)}. Keep motion continuous across each cut."
+        )
     bindings = []
     base_image_paths = _unique_media_paths(request.reference_images or [])
     if not base_image_paths and request.reference_image:

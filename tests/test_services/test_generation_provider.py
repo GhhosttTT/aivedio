@@ -4316,3 +4316,57 @@ def test_atomic_write_video_rejects_empty_payload(tmp_path):
 
     assert not target.exists()
     assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.parametrize(("api_format", "secs", "model"), [
+    ("legacy", 18, None), ("ark_v3", 16, "doubao-seedance-2-0-260128"),
+    ("ark_v3", 5.7, "doubao-seedance-2-5-260628"),
+    ("ark_v3", 3, "doubao-seedance-2-0-260128"),
+])
+def test_fixed_sequence_duration_cannot_be_silently_changed_by_the_provider(monkeypatch, api_format, secs, model):
+    monkeypatch.setenv("SEEDANCE_API_FORMAT", api_format)
+    provider = SeedanceApiProvider(endpoint="https://example.invalid/tasks", api_key="test-only")
+    request = VideoGenerationRequest(
+        prompt="Dialogue, then reaction", output_path="out.mp4", model=model, duration_seconds=secs,
+        multi_shot=True, request_mode="multi_shot",
+        shot_plan={"sequence_level": True, "shots": [{"scene_number": 1}, {"scene_number": 2}],
+                   "sequence_timeline": [{"scene_number": 1, "start_seconds": 0, "end_seconds": 1},
+                                         {"scene_number": 2, "start_seconds": 1, "end_seconds": secs}]},
+    )
+    with pytest.raises(GenerationProviderError, match="sequence duration"):
+        provider._video_payload(request)
+
+
+def test_multi_shot_fallback_never_spends_all_time_on_the_first_shot():
+    request = VideoGenerationRequest(
+        prompt="establishing, reaction and insert", multi_shot=True, duration_seconds=5, output_path="out.mp4",
+        shot_plan={"shots": [{"scene_number": i, "duration_seconds": t}
+                             for i, t in enumerate([80, 1, 1], 1)]},
+    )
+    prompt = _seedance_prompt(request)
+    assert "Shot 1 [0s-3s]" in prompt
+    assert "Shot 2 [3s-4s]" in prompt
+    assert "Shot 3 [4s-5s]" in prompt
+    request.duration_seconds = 2
+    with pytest.raises(GenerationProviderError, match="sequence duration"):
+        _seedance_prompt(request)
+
+
+@pytest.mark.parametrize("broken", ["gap", "missing", "invalid", "empty"])
+def test_provider_cannot_rewrite_a_partial_explicit_timeline_as_an_implicit_one(broken):
+    timeline = [{"scene_number": 1, "start_seconds": 0, "end_seconds": 2},
+                {"scene_number": 2, "start_seconds": 2, "end_seconds": 5}]
+    if broken == "gap":
+        timeline[1]["start_seconds"] = 2.1
+    elif broken == "missing":
+        timeline.pop()
+    elif broken == "invalid":
+        timeline[1] = None
+    else:
+        timeline.clear()
+    request = VideoGenerationRequest(
+        prompt="sequence", multi_shot=True, duration_seconds=5, output_path="out.mp4",
+        shot_plan={"shots": [{"scene_number": 1}, {"scene_number": 2}], "sequence_timeline": timeline},
+    )
+    with pytest.raises(GenerationProviderError, match="timeline"):
+        _seedance_prompt(request)
