@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 from PIL import Image
@@ -111,7 +112,10 @@ class CharacterTurnaroundAlbumService:
             raise ValueError("turnaround image must belong to the current character")
         return path
 
-    def _pixel_hash(self, path: Path) -> str:
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _pixel_hash(path: Path, content_hash: str) -> str:
+        """Decode once per file digest across readiness and review requests."""
         with Image.open(path) as image:
             rgb = image.convert("RGB")
             return hashlib.sha256(f"{rgb.width}x{rgb.height}:".encode() + rgb.tobytes()).hexdigest()
@@ -123,6 +127,8 @@ class CharacterTurnaroundAlbumService:
             path = self._owned_image(root, reference_path)
             hashes = manifest.get("reference_hashes") or {}
             if (manifest.get("status") != "frozen" or manifest.get("identity_spec_hash") != identity_hash
+                    or manifest.get("project_id", character.project_id) != character.project_id
+                    or manifest.get("character_id", character.id) != character.id
                     or (manifest.get("distinctiveness") or {}).get("status") != "passed"
                     or not any(Path(item).resolve() == path for item in manifest.get("reference_paths", []))
                     or self._file_hash(path) != reference_hash or not any(
@@ -143,8 +149,11 @@ class CharacterTurnaroundAlbumService:
                     or report.get("turnaround_view") != view or gate.get("status") != "passed"
                     or Path(report.get("final_path") or "").resolve() != path):
                 raise ValueError
+            best = report.get("best_index")
+            if type(best) is not int or best < 1:
+                raise ValueError
             matches = [item for item in report.get("candidates", []) if isinstance(item, dict)
-                       and item.get("index") == report.get("best_index")]
+                       and type(item.get("index")) is int and item["index"] == best]
             if len(matches) != 1:
                 raise ValueError
             candidate = matches[0]; request = candidate.get("request") or {}
@@ -158,7 +167,7 @@ class CharacterTurnaroundAlbumService:
                 raise ValueError
             self._current_master(character, identity_hash, request.get("reference_image"), request["reference_sha256"])
             return {"report_path": str(report_path), "report_sha256": self._file_hash(report_path),
-                    "reference_sha256": request["reference_sha256"], "pixel_sha256": self._pixel_hash(path)}
+                    "reference_sha256": request["reference_sha256"], "pixel_sha256": self._pixel_hash(path, selected_hash)}
         except (OSError, ValueError, TypeError, AttributeError):
             raise ValueError(f"{view}: current identity/view/hash review evidence missing or not passed") from None
 
@@ -174,6 +183,9 @@ class CharacterTurnaroundAlbumService:
             return {"status": "invalid", "missing": required, "verified_views": [], "manifest": manifest}
         missing, stale, verified, issues = [], [], [], {}
         identity_hash = self._json_hash(identity_spec)
+        if (manifest.get("project_id") != character.project_id or manifest.get("character_id") != character.id
+                or manifest.get("character_name") != character.name):
+            stale.append("owner")
         if manifest.get("identity_spec_hash") != identity_hash:
             stale.append("identity_spec")
         if manifest.get("appearance_hash") and manifest["appearance_hash"] != self._json_hash(character.appearance or ""):
@@ -187,6 +199,11 @@ class CharacterTurnaroundAlbumService:
             if not isinstance(item, dict) or not item.get("path"):
                 missing.append(view);continue
             try:
+                if (item.get("control_prompt") != self._view_control_prompt(view, identity_spec)
+                        or item.get("expected_features") != turnaround_expected_features(view, identity_spec)):
+                    stale.append(view)
+                    issues[view] = "current view controls differ from the frozen identity"
+                    continue
                 path = self._owned_image(root, item["path"])
                 if item.get("sha256") != self._file_hash(path):
                     stale.append(view);continue
@@ -204,7 +221,7 @@ class CharacterTurnaroundAlbumService:
                 stale.append(view);issues[view] = "current view review evidence missing or not passed"
         if len(masters) > 1:
             stale.append("identity_reference")
-        if {"identity_reference", "identity_spec", "appearance"}.intersection(stale):
+        if {"owner", "identity_reference", "identity_spec", "appearance"}.intersection(stale):
             verified.clear()
         return {"status": "valid" if not missing and not stale else "stale", "missing": missing,
                 "revision": manifest.get("revision"), "history": manifest.get("history", []),
@@ -242,8 +259,6 @@ class CharacterTurnaroundAlbumService:
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _file_hash(self, path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        return digest.hexdigest()
+        from src.services.generation_review import file_hash
+
+        return file_hash(path)

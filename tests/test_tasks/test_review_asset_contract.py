@@ -137,7 +137,8 @@ def test_draft_smoke_review_is_not_production_evidence(assets):
     assert "not production review evidence" in evidence["reason"]
 
 
-def test_project_reviewer_receives_the_complete_scene_cast(assets, monkeypatch, tmp_path):
+@pytest.mark.parametrize("change", [None, "file", "actor"])
+def test_project_reviewer_receives_the_complete_scene_cast(assets, monkeypatch, tmp_path, change):
     project, scene = assets
     db = Mock()
     db.query.side_effect = lambda model: (
@@ -164,6 +165,19 @@ def test_project_reviewer_receives_the_complete_scene_cast(assets, monkeypatch, 
     monkeypatch.setattr("src.tasks.image_tasks._visual_character", lambda *_args: None)
     builder = Mock(return_value=payload)
     monkeypatch.setattr("src.tasks.video_tasks._scene_review_payload", builder)
+    if change:
+        def change_inputs():
+            if change == "file":
+                Path(scene.video_path).write_bytes(b"late replacement")
+            else:
+                scene.character_name = "Bob"
+
+        db.expire_all.side_effect = change_inputs
+        with pytest.raises(review_tasks.ReviewError, match="changed during review"):
+            review_tasks.review_generation_task.run(project.id, 3)
+        saved = json.loads((tmp_path / "reviews" / "generation.json").read_text())
+        assert saved["status"] == "error"
+        return
     result = review_tasks.review_generation_task.run(project.id, 3)
     assert result["status"] == "passed"
     builder.assert_called_once_with(scene, project.id, db)
@@ -172,3 +186,103 @@ def test_project_reviewer_receives_the_complete_scene_cast(assets, monkeypatch, 
     assert received["character_sheet_references"] == payload["character_sheet_references"]
     assert received["identity_contrast_matrix"] == payload["identity_contrast_matrix"]
     db.close.assert_called_once()
+
+
+@pytest.fixture
+def frozen_cast(assets, tmp_path, monkeypatch):
+    from src.database.models import Character
+    from src.services.character_identity_service import CharacterIdentityService
+    from src.services.character_turnaround_album import CharacterTurnaroundAlbumService
+    from src.utils.storage import storage_manager
+    from tests.turnaround_fixture import reviewed_views
+
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
+    monkeypatch.setattr("src.services.character_service._character_manager", None)
+    project, scene = assets
+    spec = CharacterIdentityService().build_identity_spec("Alice", "lead", project_id=project.id)
+    actor = Character(id=7, project_id=project.id, name="Alice", description="lead", personality="calm",
+                      appearance=spec["identity_anchor"], visual_description=json.dumps(spec))
+    project.characters = [actor]
+    scene.project, scene.project_id = project, project.id
+    views = reviewed_views(actor)
+    service = CharacterTurnaroundAlbumService()
+    service.freeze_album(actor, views)
+    assert service.validate_album(actor)["status"] == "valid"
+    return project, scene, Path(views["side"]), service
+
+
+def _review_signatures(project, scene):
+    from src.tasks.composition_tasks import composition_input_signature
+
+    return (review_tasks.generation_signature(project, [scene]), composition_input_signature(project, [scene]))
+
+
+@pytest.mark.parametrize("file", ["selected.png", "candidate_01.png", "quality.json"])
+def test_live_turnaround_files_invalidate_both_reviews_until_restored(frozen_cast, file):
+    project, scene, side, service = frozen_cast
+    before = _review_signatures(project, scene)
+    path = side.with_name("turnaround_side_" + file)
+    original = path.read_bytes()
+    path.write_bytes(b"replaced on disk")
+    assert service.validate_album(project.characters[0])["regenerate_views"] == ["side"]
+    assert all(a != b for a, b in zip(before, _review_signatures(project, scene)))
+    path.unlink()
+    assert all(a != b for a, b in zip(before, _review_signatures(project, scene)))
+    path.write_bytes(original)
+    assert _review_signatures(project, scene) == before
+
+
+@pytest.mark.parametrize("field", ["project_id", "character_id", "character_name", "control_prompt",
+                                    "expected_features", "master_owner"])
+def test_turnaround_contract_must_match_current_character(frozen_cast, field):
+    project, scene, side, service = frozen_cast
+    actor = project.characters[0]
+    before = _review_signatures(project, scene)
+    root = side.parents[2]
+    path = root / ("asset_pack.json" if field == "master_owner" else "turnaround_album.json")
+    manifest = json.loads(path.read_text())
+    if field in {"control_prompt", "expected_features"}:
+        manifest["views"]["side"][field] = "wrong"
+    else:
+        manifest["character_id" if field == "master_owner" else field] = 999
+    path.write_text(json.dumps(manifest))
+    result = service.validate_album(actor)
+    assert result["status"] == "stale"
+    if field in {"control_prompt", "expected_features"}:
+        assert result["regenerate_views"] == ["side"]
+    else:
+        assert not result["verified_views"]
+    assert all(a != b for a, b in zip(before, _review_signatures(project, scene)))
+
+
+@pytest.mark.parametrize("field", ["visual_description", "personality"])
+def test_live_cast_changes_invalidate_both_reviews_even_without_album(frozen_cast, field):
+    project, scene, side, _ = frozen_cast
+    actor = project.characters[0]
+    (side.parents[2] / "turnaround_album.json").unlink()
+    before = _review_signatures(project, scene)
+    spec = json.loads(actor.visual_description)
+    actor.visual_description = json.dumps(spec, sort_keys=True, indent=2)
+    assert _review_signatures(project, scene) == before
+    setattr(actor, field, json.dumps(dict(spec, hair="blue")) if field == "visual_description" else "furious")
+    assert all(a != b for a, b in zip(before, _review_signatures(project, scene)))
+
+
+@pytest.mark.parametrize("kind", ["deleted_candidate", "invalid_master", "current_identity", "no_identity"])
+def test_stale_cast_cannot_be_reapproved(frozen_cast, kind):
+    project, scene, side, _ = frozen_cast
+    actor = project.characters[0]
+    signature = review_tasks.generation_signature
+    assert signature(project, [scene], require_current_assets=True) == signature(project, [scene])
+    if kind == "deleted_candidate":
+        side.with_name("turnaround_side_candidate_01.png").unlink()
+    else:
+        (side.parents[2] / "turnaround_album.json").unlink()
+        if kind == "invalid_master":
+            (side.parents[2] / "reference_1.png").write_bytes(b"changed")
+        elif kind == "current_identity":
+            actor.visual_description = json.dumps(dict(json.loads(actor.visual_description), eyes="green"))
+        else:
+            actor.visual_description = None
+    with pytest.raises(review_tasks.ReviewError, match="Alice"):
+        signature(project, [scene], require_current_assets=True)

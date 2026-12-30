@@ -86,7 +86,7 @@ class CharacterManager:
             return []
         
         references = sorted(char_dir.glob("reference_*.png"))
-        return [str(ref) for ref in references]
+        return [str(ref) for ref in references if not ref.is_symlink() and ref.is_file()]
 
     def freeze_character_asset_pack(
         self,
@@ -154,7 +154,8 @@ class CharacterManager:
         if not path.is_file():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) and value else {"status": "invalid", "path": str(path)}
         except (OSError, ValueError):
             return {"status": "invalid", "path": str(path)}
 
@@ -173,6 +174,9 @@ class CharacterManager:
             return {"status": "invalid", "missing": ["frozen_status"], "manifest": manifest}
         missing = []
         stale = []
+        if (manifest.get("project_id", project_id) != project_id
+                or manifest.get("character_id", character_id) != character_id):
+            stale.append("owner")
         distinctiveness = manifest.get("distinctiveness") if isinstance(manifest.get("distinctiveness"), dict) else {}
         if distinctiveness.get("status") != "passed":
             stale.append("distinctiveness")
@@ -181,15 +185,21 @@ class CharacterManager:
         if "personality" in manifest and manifest.get("personality", "") != str(personality or "").strip():
             stale.append("personality")
         manifest_paths = manifest.get("reference_paths") if isinstance(manifest.get("reference_paths"), list) else []
-        if sorted(manifest_paths) != sorted(references):
+        paths = {path for path in manifest_paths if isinstance(path, str) and path}
+        owned = set(references)
+        if not owned or len(paths) != len(manifest_paths) or paths != owned:
             stale.append("reference_set")
         hashes = manifest.get("reference_hashes") if isinstance(manifest.get("reference_hashes"), dict) else {}
-        for path in manifest_paths:
-            ref = Path(path)
-            if not ref.is_file():
+        if set(hashes) != paths:
+            stale.append("reference_hashes")
+        # Only hash discovered files belonging to this actor, never arbitrary manifest paths.
+        missing.extend(sorted(paths - owned))
+        for path in sorted(paths & owned):
+            try:
+                if hashes.get(path) != self._file_hash(Path(path)):
+                    stale.append(path)
+            except OSError:
                 missing.append(path)
-            elif hashes.get(path) != self._file_hash(ref):
-                stale.append(path)
         status = "valid" if not missing and not stale else "stale"
         return {
             "status": status,
@@ -218,11 +228,9 @@ class CharacterManager:
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _file_hash(self, path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        return digest.hexdigest()
+        from src.services.generation_review import file_hash
+
+        return file_hash(path)
 
 
 # 全局角色管理器实例

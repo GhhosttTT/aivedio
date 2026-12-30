@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+from src.services.character_identity_service import load_identity_spec
 from src.services.scene_context import current_item, index_scenes, script_payload
 from src.database.database import get_db
 from src.database.models import Project, Scene, Task, TaskStatus
@@ -53,7 +54,15 @@ def current_story(project, scenes):
     }
 
 
-def generation_signature(project, scenes):
+def generation_signature(project, scenes, *, require_current_assets=False):
+    characters = _character_asset_evidence(project)
+    if require_current_assets:
+        for actor in characters:
+            for key, label in (("asset_pack", "角色参考图"), ("turnaround_album", "角色画册")):
+                asset = actor[key]
+                if asset and (asset.get("status") != "frozen" or asset.get("invalid")):
+                    issues = ", ".join(asset.get("invalid") or ["manifest"])
+                    raise ReviewError(f"{actor['name']} 的{label}已失效（{issues}），请先核对并重新冻结")
     return fingerprint({"story": current_story(project, scenes), "assets": [
         {"scene": s.scene_number, "video": file_hash(Path(s.video_path)),
          "image": file_hash(Path(s.image_path)) if s.image_path else None,
@@ -61,7 +70,7 @@ def generation_signature(project, scenes):
          "subtitle": _optional_asset_hash(getattr(s, "subtitle_path", None)),
          "audio_duration": getattr(s, "audio_duration", None) if isinstance(getattr(s, "audio_duration", None), (int, float)) else None}
         for s in scenes
-    ], "character_assets": _character_asset_evidence(project),
+    ], "character_assets": characters,
         "generation_contracts": _generation_contract_evidence(scenes),
         "motion_evidence": controlled_video_review.input_evidence(scenes),
         "image_generation_contracts": _image_generation_contract_evidence(scenes)})
@@ -171,6 +180,13 @@ def _character_asset_evidence(project) -> list[dict]:
             "reference_hashes": {},
             "turnaround_album": None,
         }
+        description = getattr(character, "visual_description", None)
+        identity = load_identity_spec(description) if isinstance(description, str) else None
+        personality = getattr(character, "personality", None)
+        if isinstance(personality, str) and personality.strip():
+            item["personality"] = personality.strip()
+        if manager is None or turnaround_service is None:
+            item["asset_pack"] = {"status": "unavailable"}
         if manager is not None:
             try:
                 pack = manager.get_character_asset_pack(character.id, project.id)
@@ -186,12 +202,25 @@ def _character_asset_evidence(project) -> list[dict]:
                         "reference_paths": sorted(pack.get("reference_paths") or []),
                         "reference_hashes": dict(sorted((pack.get("reference_hashes") or {}).items())),
                     }
+                    if getattr(character, "project_id", None) == project.id:
+                        check = manager.validate_character_asset_pack(
+                            character.id, project.id, identity or {}, personality=personality,
+                        )
+                        if check["status"] != "valid" or check.get("manifest") != pack or not identity:
+                            item["asset_pack"]["invalid"] = sorted({
+                                Path(issue).name for issue in check.get("stale", []) + check.get("missing", [])
+                            }) or ["identity_spec" if not identity else "manifest"]
                 references = manager.get_character_references(character.id, project.id)
                 item["reference_hashes"] = {
                     str(path): _optional_asset_hash(path) for path in sorted(references or [])
                 }
-            except (OSError, TypeError, ValueError):
+            except (OSError, TypeError, ValueError, AttributeError):
                 item["asset_pack"] = {"status": "unavailable"}
+        # Reuse matching frozen identity hashes so a formatting-only edit is a no-op.
+        if isinstance(description, str) and description.strip():
+            current_hash = fingerprint(identity or description.strip())
+            if current_hash != (item["asset_pack"] or {}).get("identity_spec_hash"):
+                item["live_identity_hash"] = current_hash
         if turnaround_service is not None:
             try:
                 album = turnaround_service.get_album(project.id, character.id)
@@ -210,7 +239,14 @@ def _character_asset_evidence(project) -> list[dict]:
                             if isinstance(value, dict)
                         },
                     }
-            except (OSError, TypeError, ValueError):
+                    # The manifest describes the approved files, not what is on disk now.
+                    if getattr(character, "project_id", None) == project.id:
+                        check = turnaround_service.validate_album(character)
+                        if check["status"] != "valid" or check.get("manifest") != album:
+                            item["turnaround_album"]["invalid"] = sorted(
+                                set(check.get("stale", []) + check.get("missing", []))
+                            ) or ["manifest"]
+            except (OSError, TypeError, ValueError, RuntimeError, AttributeError):
                 item["turnaround_album"] = {"status": "unavailable"}
         evidence.append(item)
     return evidence
@@ -394,7 +430,7 @@ def require_generation_review(project, scenes):
             f"missing={coverage['missing']}, duplicate={coverage['duplicate']}, "
             f"unexpected={coverage['unexpected']}, not_passed={coverage['not_passed']}"
         )
-    if report.get("input_hash") != generation_signature(project, scenes):
+    if report.get("input_hash") != generation_signature(project, scenes, require_current_assets=True):
         raise ReviewError("Story or media changed after review; rerun sampled-frame review")
     evidence = validate_generation_review_evidence(report, scenes)
     if not evidence["passed"]:
@@ -442,7 +478,7 @@ def review_generation_task(self, project_id: int, task_id: int):
             error = controlled_video_review.scene_error(scene)
             if error:
                 raise ReviewError(f"镜头 {scene.scene_number} {error}")
-        report["input_hash"] = generation_signature(project, scenes)
+        report["input_hash"] = generation_signature(project, scenes, require_current_assets=True)
         production_options = load_production_video_options(project_id, task_id) or {}
         explicit_draft_run = bool(production_options.get("draft"))
         if len(scenes) == 1 and explicit_draft_run and os.getenv("ENABLE_DRAFT_MEDIA_FALLBACK", "false").lower() in {"1", "true", "yes", "on"}:
@@ -466,6 +502,10 @@ def review_generation_task(self, project_id: int, task_id: int):
             report["scenes"].append({"scene_id": scene.id, "scene_number": scene.scene_number,
                                      "status": result["status"], "average": result.get("average"),
                                      "report": str(root / f"scene_{scene.id}.json")})
+        # Refresh ORM fields as well as file digests after a long sampled-frame review.
+        db.expire_all()
+        if report["input_hash"] != generation_signature(project, scenes, require_current_assets=True):
+            raise ReviewError("Story or media changed during review; rerun sampled-frame review")
         report["status"] = "passed" if all(s["status"] == "passed" for s in report["scenes"]) else "needs_review"
         write_report(root / "generation.json", report)
         require_passed(report)

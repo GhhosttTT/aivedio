@@ -64,3 +64,46 @@ def test_character_asset_pack_requires_distinctiveness_pass(tmp_path):
 
     with pytest.raises(ValueError, match="distinctiveness"):
         manager.freeze_character_asset_pack(10, 1, spec, {"status": "needs_revision"})
+
+
+@pytest.mark.parametrize("damage", ["wrong_project", "wrong_character", "blank", "outside", "mixed",
+                                     "array", "symlink", "missing_hash", "extra_hash"])
+def test_pack_validation_rejects_broken_or_unowned_references(tmp_path, monkeypatch, damage):
+    import json
+
+    manager = CharacterManager(base_dir=str(tmp_path / "characters"))
+    spec = CharacterIdentityService().build_identity_spec("Alice", "lead", project_id=1)
+    outside = tmp_path / "outside.png"
+    Image.new("RGB", (32, 32), "blue").save(outside)
+    ref = Path(manager.save_character_reference(10, 1, str(outside)))
+    pack = manager.freeze_character_asset_pack(10, 1, spec, {"status": "passed"})
+    if damage == "wrong_project":
+        pack["project_id"] = 2
+    elif damage == "wrong_character":
+        pack["character_id"] = 12
+    elif damage == "blank":
+        ref.unlink()
+        pack.update(reference_paths=[], reference_hashes={})
+    elif damage == "outside":
+        pack["reference_paths"].append(str(outside))
+    elif damage == "mixed":
+        pack["reference_paths"].append(None)
+    elif damage == "array":
+        pack = ["malformed"]
+    elif damage == "symlink":
+        ref.unlink()
+        ref.symlink_to(outside)
+        assert not manager.get_character_references(10, 1)
+    elif damage == "missing_hash":
+        pack["reference_hashes"] = {}
+    else:
+        pack["reference_hashes"]["unexpected"] = "stale"
+    (ref.parent / "asset_pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    original_hash = manager._file_hash
+
+    def owned_hash(path):
+        assert path.resolve() != outside
+        return original_hash(path)
+
+    monkeypatch.setattr(manager, "_file_hash", owned_hash)
+    assert manager.validate_character_asset_pack(10, 1, spec)["status"] in {"invalid", "stale"}
