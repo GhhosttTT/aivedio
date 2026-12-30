@@ -188,3 +188,43 @@ def test_subtitle_final_publication_checks_both_files_and_current_scene(take, mo
         assert db.get(Scene, ids[0]).subtitle_path == str(expected)
     assert set(previous.parent.iterdir()) == {previous, subtitle_quality_report_path(previous), other}
     assert other.read_text() == "newer subtitle"
+
+
+@pytest.mark.parametrize("action", ["success", "audio_changed", "task_changed", "stale_voice"])
+def test_regenerating_captions_keeps_the_dialogue_repair_binding(take, monkeypatch, action):
+    from src.services.dialogue_repair import repaired_dialogue_selected
+    from src.utils.media_quality_paths import audio_quality_report_path
+
+    Session, ids, previous, audio = take
+    report_path = audio_quality_report_path(audio)
+    audio_report = {
+        "repair_task_id": 42, "status": "passed", "speaker": "甲",
+        "dialogue_fingerprint": hashlib.sha256("明天再见。".encode()).hexdigest(),
+        "audio_sha256": hashlib.sha256(audio.read_bytes()).hexdigest(),
+        "audio_profile": {"profile": "short_drama_repair"}, "dialogue_audio_quality_gate": {"status": "passed"},
+    }
+    if action == "audio_changed":
+        audio_report["audio_sha256"] = "0" * 64
+    elif action == "stale_voice":
+        audio_report["speaker"] = "乙"
+    report_path.write_text(json.dumps(audio_report))
+    if action == "task_changed":
+        prepare = subtitle_tasks.prepare_dialogue_subtitle
+
+        def swapped(*args, **kwargs):
+            result = prepare(*args, **kwargs)
+            report_path.write_text(json.dumps({**audio_report, "repair_task_id": 43}))
+            return result
+
+        monkeypatch.setattr(subtitle_tasks, "prepare_dialogue_subtitle", swapped)
+    if action != "success":
+        with pytest.raises(ValueError, match="repair"):
+            subtitle_tasks.generate_subtitle_task.run(*ids)
+        unchanged(take)
+        return
+    result = subtitle_tasks.generate_subtitle_task.run(*ids)
+    current = Path(result["subtitle_path"])
+    assert current != previous
+    assert json.loads(subtitle_quality_report_path(current).read_text())["repair_task_id"] == 42
+    with Session() as db:
+        assert repaired_dialogue_selected(db.get(Scene, ids[0]))

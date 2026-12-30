@@ -12,6 +12,7 @@ from sqlalchemy.exc import MultipleResultsFound
 from src.database.database import get_db
 from src.database.models import Character, Scene
 from src.services.draft_media_service import draft_fallback_enabled, get_draft_media_service
+from src.services.dialogue_voice_binding import speaker_shot_cue, speaker_shot_emotion
 from src.services.dialogue_repair import (
     already_published, dialogue_snapshot, lock_dialogue_scene, prepare_repair_subtitle,
     require_current_dialogue, verify_dialogue_subtitle,
@@ -55,39 +56,6 @@ def has_spoken_dialogue(text: str | None) -> bool:
     return text.strip().lower() not in NO_DIALOGUE_MARKERS
 
 
-def _speaker_shot_cue(shot_spec: object, speaker: str | None) -> str | None:
-    """Read only the named speaker's unique state; never another actor or global mood."""
-    if not isinstance(shot_spec, dict) or not isinstance(speaker, str) or not speaker.strip():
-        return None
-    states = shot_spec.get("character_states")
-    if not isinstance(states, list):
-        return None
-    matched = [state for state in states if isinstance(state, dict)
-               and state.get("character_name") == speaker.strip()]
-    if len(matched) != 1:
-        return None
-    value = matched[0].get("emotion")
-    if not isinstance(value, str) or not value.strip() or len(value) > 200:
-        return None
-    return value.strip()
-
-
-def _speaker_shot_emotion(shot_spec: object, speaker: str | None) -> str | None:
-    value = _speaker_shot_cue(shot_spec, speaker)
-    if value is None:
-        return None
-    # Reuse only emotion values the existing adapter already requests.
-    mapping = {
-        "angry": "angry", "愤怒": "angry", "生气": "angry",
-        "sad": "sad", "悲伤": "sad", "失落": "sad",
-        "fearful": "fearful", "恐惧": "fearful", "害怕": "fearful",
-        "surprised": "surprised", "惊讶": "surprised", "震惊": "surprised",
-        "happy": "happy", "开心": "happy", "喜悦": "happy",
-        "neutral": "neutral", "平静": "neutral",
-    }
-    return mapping.get(value.strip().lower())
-
-
 def dialogue_audio_profile(
     text: str | None,
     repair_action: str | None = None,
@@ -106,7 +74,7 @@ def dialogue_audio_profile(
             emotion = candidate
             reason = f"keyword_{candidate}"
             break
-    directed_emotion = _speaker_shot_emotion(shot_spec, speaker)
+    directed_emotion = speaker_shot_emotion(shot_spec, speaker)
     if directed_emotion is not None:
         emotion = directed_emotion
         reason = "shot_character_emotion"
@@ -354,7 +322,9 @@ def generate_audio_task(
         # the previously reviewed bytes. The TTS adapter requests MP3; draft
         # silence is separately written as PCM WAV.
         base_audio_path = Path(get_scene_audio_path(project_id, scene_id))
-        versioned_audio = base_audio_path.with_name(f"{base_audio_path.stem}_{uuid4().hex}")
+        # Preserve repair intent if both companion reports are later lost.
+        marker = "_repair" if repair else ""
+        versioned_audio = base_audio_path.with_name(f"{base_audio_path.stem}{marker}_{uuid4().hex}")
         mp3 = versioned_audio.with_suffix(".mp3")
         # Only remove versions reserved by this attempt. An adapter can return
         # an unexpected path, which may be an existing project asset.
@@ -397,7 +367,7 @@ def generate_audio_task(
             # Do not send a conflicting old shot direction when the caller
             # explicitly supplies an emotion or speed override.
             if official_requested and "emotion" not in kwargs and "speed" not in kwargs:
-                director_cue = _speaker_shot_cue(getattr(scene, "shot_spec", None), speaker)
+                director_cue = speaker_shot_cue(getattr(scene, "shot_spec", None), speaker)
             generated = service.generate_speech(
                 text=text,
                 output_path=audio_path,

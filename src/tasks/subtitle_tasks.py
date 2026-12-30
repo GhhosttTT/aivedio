@@ -7,7 +7,7 @@ from src.database.database import get_db
 from src.database.models import Scene
 from src.services.dialogue_repair import (
     dialogue_snapshot, lock_dialogue_scene, prepare_dialogue_subtitle,
-    require_current_dialogue, verify_dialogue_subtitle,
+    require_current_dialogue, subtitle_repair_origin, verify_dialogue_subtitle,
 )
 from src.services.generation_review import file_hash
 from src.services.subtitle_generator import get_subtitle_generator
@@ -40,14 +40,19 @@ def generate_subtitle_task(self, scene_id: int, project_id: int, task_id: int, *
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "生成 SRT"})
         generator = get_subtitle_generator()
         audio_hash = file_hash(Path(scene.audio_path))
+        origin = subtitle_repair_origin(scene, audio_hash)
         duration = generator._get_audio_duration(scene.audio_path)
         base = Path(get_scene_subtitle_path(project_id, scene_id))
         destination = base.with_name(f"{base.stem}_{uuid4().hex}.srt")
         if destination.exists() or subtitle_quality_report_path(destination).exists():
             raise FileExistsError("Subtitle version already exists")
         try:
-            path, report = prepare_dialogue_subtitle(scene, generator, destination, duration, audio_hash)
+            path, report = prepare_dialogue_subtitle(
+                scene, generator, destination, duration, audio_hash, repair_task_id=origin,
+            )
             scene = lock_dialogue_scene(db, project_id, scene_id, task_id, expected)
+            if subtitle_repair_origin(scene, audio_hash) != origin:
+                raise ValueError("Dialogue repair changed during subtitle generation")
             verify_dialogue_subtitle(path, report, scene.audio_path)
             scene.subtitle_path = path
             db.commit()

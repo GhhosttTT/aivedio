@@ -2,14 +2,19 @@
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 from celery.exceptions import Ignore
 from src.database.models import Scene, Task, TaskStatus
-from src.services.generation_review import write_report
+from src.services.generation_review import file_hash, write_report
+from src.services.dialogue_voice_binding import delivery_evidence_error, direction_error, voice_binding_error
 from src.services.subtitle_generator import get_subtitle_generator
 from src.services.subtitle_quality_service import assess_subtitle_timeline
-from src.utils.media_quality_paths import audio_quality_report_path, subtitle_quality_report_path
+from src.utils.media_quality_paths import (
+    audio_quality_report_path, existing_audio_quality_report_path,
+    existing_subtitle_quality_report_path, subtitle_quality_report_path,
+)
 from src.utils.storage import get_scene_subtitle_path
 
 
@@ -33,6 +38,79 @@ def require_current_dialogue(db, project_id, task_id):
         raise Ignore("Dialogue task is no longer current")
 
 
+def _optional_report(media_path, report_path):
+    if not isinstance(media_path, (str, Path)) or not media_path:
+        return {}
+    try:
+        value = json.loads(report_path(media_path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def repair_pair_error(audio, subtitle):
+    """Either marker proves repair intent. A partial repair must never select native audio."""
+    audio, subtitle = audio or {}, subtitle or {}
+    if "repair_task_id" not in audio and "repair_task_id" not in subtitle:
+        return None
+    task_id = audio.get("repair_task_id")
+    profile = audio.get("audio_profile")
+    if (type(task_id) is not int or task_id <= 0 or type(subtitle.get("repair_task_id")) is not int
+            or task_id != subtitle["repair_task_id"] or not isinstance(profile, dict)
+            or profile.get("profile") != "short_drama_repair"
+            or audio.get("status") != "passed" or subtitle.get("status") != "passed"
+            or not audio.get("audio_sha256") or audio["audio_sha256"] != subtitle.get("source_audio_sha256")):
+        return "dialogue repair audio and subtitle evidence is missing or inconsistent"
+    return None
+
+
+def _requires_repair_evidence(scene):
+    if not isinstance(scene.audio_path, (str, Path)):
+        return False
+    stem = Path(scene.audio_path).stem
+    # Before the explicit marker, joint repairs used the same unique version
+    # for both files. Normal subtitle attempts always have their own version.
+    return bool(re.search(r"_repair_[0-9a-f]{32}$", stem) or (
+        re.search(r"_[0-9a-f]{32}$", stem) and isinstance(getattr(scene, "subtitle_path", None), (str, Path))
+        and Path(scene.subtitle_path).stem == stem
+    ))
+
+
+def repaired_dialogue_selected(scene):
+    audio = _optional_report(scene.audio_path, existing_audio_quality_report_path)
+    subtitle = _optional_report(getattr(scene, "subtitle_path", None), existing_subtitle_quality_report_path)
+    error = repair_pair_error(audio, subtitle)
+    if _requires_repair_evidence(scene) and "repair_task_id" not in audio:
+        error = "dialogue repair evidence is missing"
+    if error:
+        raise ValueError(f"Scene {scene.scene_number}: {error}")
+    if "repair_task_id" in audio:
+        path = Path(scene.subtitle_path)
+        if not path.is_file() or file_hash(path) != subtitle.get("subtitle_sha256"):
+            raise ValueError(f"Scene {scene.scene_number}: dialogue repair subtitle changed")
+    profile = audio.get("audio_profile")
+    # Older projects selected repaired audio by profile before paired task IDs existed.
+    return isinstance(profile, dict) and profile.get("profile") == "short_drama_repair"
+
+
+def subtitle_repair_origin(scene, audio_hash):
+    """Carry the approved repair through a subtitle-only regeneration."""
+    audio = _optional_report(scene.audio_path, existing_audio_quality_report_path)
+    subtitle = _optional_report(scene.subtitle_path, existing_subtitle_quality_report_path)
+    if ("repair_task_id" not in audio and "repair_task_id" not in subtitle
+            and not _requires_repair_evidence(scene)):
+        return None
+    task_id = audio.get("repair_task_id")
+    profile = audio.get("audio_profile")
+    if (type(task_id) is not int or task_id <= 0 or not isinstance(profile, dict)
+            or profile.get("profile") != "short_drama_repair" or audio.get("audio_sha256") != audio_hash
+            or audio.get("status") != "passed" or delivery_evidence_error(audio) or voice_binding_error(scene, audio)
+            or audio.get("dialogue_fingerprint") != hashlib.sha256(
+                " ".join((scene.dialogue or "").split()).encode("utf-8")).hexdigest()):
+        raise ValueError("Cannot retime subtitles against a stale dialogue repair")
+    return task_id
+
+
 def already_published(scene, task_id):
     if not scene.audio_path or not scene.subtitle_path:
         return False
@@ -40,7 +118,10 @@ def already_published(scene, task_id):
         audio = json.loads(audio_quality_report_path(scene.audio_path).read_text(encoding="utf-8"))
         subtitle = json.loads(subtitle_quality_report_path(scene.subtitle_path).read_text(encoding="utf-8"))
         return (
-            audio.get("repair_task_id") == task_id == subtitle.get("repair_task_id")
+            isinstance(audio, dict) and isinstance(subtitle, dict)
+            and not repair_pair_error(audio, subtitle)
+            and not delivery_evidence_error(audio) and not direction_error(scene, audio)
+            and audio.get("repair_task_id") == task_id == subtitle.get("repair_task_id")
             and audio.get("status") == subtitle.get("status") == "passed"
             and audio.get("audio_sha256") == _hash(scene.audio_path) == subtitle.get("source_audio_sha256")
             and subtitle.get("subtitle_sha256") == _hash(scene.subtitle_path)

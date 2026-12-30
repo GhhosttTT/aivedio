@@ -4,22 +4,17 @@ from __future__ import annotations
 
 import json
 import hashlib
-import re
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from src.services.dialogue_voice_binding import voice_binding_error
+from src.services.dialogue_voice_binding import delivery_evidence_error, voice_binding_error
+from src.services.dialogue_repair import repair_pair_error
+from src.services.subtitle_quality_service import matches_dialogue, parse_srt
 from src.tasks.audio_tasks import has_spoken_dialogue
 from src.utils.media_quality_paths import (
     existing_audio_quality_report_path,
     existing_subtitle_quality_report_path,
-)
-
-
-_TIMECODE = re.compile(
-    r"(?P<start>\d{1,2}):(?P<minutes>\d{2}):(?P<seconds>\d{2})[,.](?P<millis>\d{3})"
-    r"\s+-->\s+"
-    r"(?P<end>\d{1,2}):(?P<end_minutes>\d{2}):(?P<end_seconds>\d{2})[,.](?P<end_millis>\d{3})"
 )
 
 
@@ -164,7 +159,20 @@ class DialogueDeliveryAuditService:
                     "missing_subtitle_quality_evidence",
                     "Subtitle is present but its quality sidecar is missing or invalid.",
                 ))
-            cues = self._parse_srt(subtitle_path)
+            error = repair_pair_error(voice_report, subtitle_quality)
+            if error:
+                issues.append(self._issue(number, "incomplete_dialogue_repair", error))
+            try:
+                content = subtitle_path.read_bytes()
+                subtitle_hash = hashlib.sha256(content).hexdigest()
+                parsed, problems = parse_srt(content.decode("utf-8"))
+            except (OSError, UnicodeError):
+                subtitle_hash, parsed, problems = None, [], []
+            if any(problem["code"] != "overlap" for problem in problems):
+                issues.append(self._issue(number, "invalid_subtitles", "Subtitle timeline has invalid entries."))
+            if parsed and not matches_dialogue(parsed, scene.dialogue):
+                issues.append(self._issue(number, "wrong_subtitle_text", "Subtitle text differs from the spoken line."))
+            cues = [{"start": cue.start_ms / 1000, "end": cue.end_ms / 1000} for cue in parsed]
             report["subtitle_cues"] = len(cues)
             cues_count += len(cues)
             if subtitle_quality is not None:
@@ -172,23 +180,19 @@ class DialogueDeliveryAuditService:
                     not voice_report or subtitle_quality["source_audio_sha256"] != voice_report.get("audio_sha256")
                 ):
                     issues.append(self._issue(number, "stale_subtitle_audio", "Subtitle timing belongs to different dialogue audio."))
-                if subtitle_quality.get("status") != "passed":
+                if subtitle_quality.get("status") != "passed" or subtitle_quality.get("issues", []) != []:
                     issues.append(self._issue(
                         number,
                         "subtitle_quality_gate_failed",
                         "Subtitle quality gate did not pass.",
                     ))
                 expected_text = subtitle_quality.get("expected_text")
-                if not isinstance(expected_text, str) or self._normalize_text(expected_text) != self._normalize_text(scene.dialogue):
+                if not isinstance(expected_text, str) or not matches_dialogue(parsed, expected_text):
                     issues.append(self._issue(
                         number,
                         "stale_subtitle_dialogue_evidence",
                         "Subtitle quality evidence is bound to different dialogue text.",
                     ))
-                try:
-                    subtitle_hash = hashlib.sha256(subtitle_path.read_bytes()).hexdigest()
-                except OSError:
-                    subtitle_hash = None
                 if subtitle_quality.get("subtitle_sha256") != subtitle_hash:
                     issues.append(self._issue(
                         number,
@@ -292,12 +296,12 @@ class DialogueDeliveryAuditService:
         report: dict[str, Any],
         issues: list[dict[str, Any]],
     ) -> None:
-        gate = report.get("dialogue_audio_quality_gate")
-        if not isinstance(gate, dict) or gate.get("status") != "passed":
+        error = delivery_evidence_error(report)
+        if error:
             issues.append(self._issue(
                 scene_number,
                 "dialogue_audio_quality_gate_failed",
-                "Dialogue audio quality gate is missing or did not pass.",
+                error,
             ))
         expected_fingerprint = hashlib.sha256(
             " ".join(str(dialogue or "").split()).encode("utf-8")
@@ -333,52 +337,12 @@ class DialogueDeliveryAuditService:
                 f"Scene audio duration {audio_duration:.2f}s disagrees with measured report duration {measured_duration:.2f}s.",
             ))
 
-    def _parse_srt(self, path: Path) -> list[dict[str, Any]]:
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError):
-            return []
-        cues = []
-        for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
-            lines = [line.strip() for line in block.split("\n") if line.strip()]
-            match = next(
-                (candidate for line in lines if (candidate := _TIMECODE.search(line))),
-                None,
-            )
-            if not match:
-                continue
-            try:
-                start = self._seconds(match, "start")
-                end = self._seconds(match, "end")
-            except ValueError:
-                continue
-            cues.append({"start": start, "end": end})
-        return sorted((cue for cue in cues if cue["end"] >= cue["start"]), key=lambda cue: cue["start"])
-
-    def _seconds(self, match, prefix: str) -> float:
-        if prefix == "start":
-            hours = int(match.group("start"))
-            minutes = int(match.group("minutes"))
-            seconds = int(match.group("seconds"))
-            millis = int(match.group("millis"))
-        else:
-            hours = int(match.group("end"))
-            minutes = int(match.group("end_minutes"))
-            seconds = int(match.group("end_seconds"))
-            millis = int(match.group("end_millis"))
-        if hours < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
-            raise ValueError("invalid SRT timecode range")
-        return hours * 3600 + minutes * 60 + seconds + millis / 1000
-
     def _positive_float(self, value) -> float | None:
         try:
             result = float(value)
         except (TypeError, ValueError):
             return None
-        return result if result > 0 else None
-
-    def _normalize_text(self, value: str) -> str:
-        return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(value or "").lower())
+        return result if result > 0 and math.isfinite(result) and not isinstance(value, bool) else None
 
     def _issue(self, scene_number: int, code: str, message: str, *, severity: str = "high") -> dict[str, Any]:
         return {

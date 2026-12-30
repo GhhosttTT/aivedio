@@ -251,7 +251,6 @@ def test_frozen_voice_overrides_mapping_and_signature_tracks_current_binding(tmp
 
 def test_mixed_export_uses_one_track_per_shot_and_retains_verified_native(tmp_path,monkeypatch):
     from pathlib import Path
-    from src.tasks import composition_tasks
     monkeypatch.setattr(settings,"GENERATION_WIDTH",160)
     monkeypatch.setattr(settings,"GENERATION_HEIGHT",96)
     monkeypatch.setattr(settings,"GENERATION_VIDEO_OUTPUT_FPS",12)
@@ -294,3 +293,145 @@ def test_paired_subtitle_must_match_current_audio_version(tmp_path):
     _require_scene_subtitles([scene])
     audio.write_bytes(b"different audio same dialogue")
     with pytest.raises(ValueError,match="different dialogue audio"):_require_scene_subtitles([scene])
+
+
+def _approved_pair(tmp_path):
+    from pathlib import Path
+    from src.utils.media_quality_paths import subtitle_quality_report_path
+
+    scene = _scene(tmp_path, 1)
+    scene.audio_duration = 1.0
+    scene.video_path = None
+    _approve(scene)
+    audio_path = Path(scene.audio_path).with_suffix(".quality.json")
+    audio = json.loads(audio_path.read_text())
+    audio.update(repair_task_id=7, audio_signal={"audio_signal_status": "usable"})
+    audio_path.write_text(json.dumps(audio))
+    srt = tmp_path / "shot.srt"
+    scene.subtitle_path = str(srt)
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nWait")
+    subtitle_path = subtitle_quality_report_path(srt)
+    subtitle = {"status": "passed", "expected_text": scene.dialogue, "repair_task_id": 7,
+                "source_audio_sha256": audio["audio_sha256"], "subtitle_sha256": hashlib.sha256(srt.read_bytes()).hexdigest()}
+    subtitle_path.write_text(json.dumps(subtitle))
+    return scene, audio_path, subtitle_path
+
+
+@pytest.mark.parametrize("fault", ["missing_audio_report", "bad_audio_json", "missing_audio", "missing_subtitle",
+                                   "bad_subtitle_json", "other_task", "bool_id", "missing_binding", "wrong_profile"])
+@pytest.mark.parametrize("native", [True, False])
+def test_incomplete_repair_cannot_revert_to_old_soundtrack(tmp_path, fault, native):
+    scene, audio_path, subtitle_path = _approved_pair(tmp_path)
+    scene.video_path = str(tmp_path / "1.mp4")
+    composer = Mock()
+    composer.has_audio_stream.return_value = True
+    composer._get_duration.return_value = 1.0
+    assert _composition_audio_plan([scene], composer, native) == (False, [(scene.audio_path, 1.0)])
+    if fault == "missing_audio_report":
+        audio_path.unlink()
+    elif fault == "bad_audio_json":
+        audio_path.write_text("[]")
+    elif fault == "missing_audio":
+        scene.audio_path = None
+    elif fault == "missing_subtitle":
+        subtitle_path.unlink()
+    elif fault == "bad_subtitle_json":
+        subtitle_path.write_text("corrupt")
+    elif fault == "wrong_profile":
+        audio = json.loads(audio_path.read_text())
+        audio["audio_profile"]["profile"] = "short_drama_default"
+        audio_path.write_text(json.dumps(audio))
+    else:
+        subtitle = json.loads(subtitle_path.read_text())
+        if fault == "missing_binding":
+            subtitle.pop("source_audio_sha256")
+        else:
+            subtitle["repair_task_id"] = True if fault == "bool_id" else 99
+        subtitle_path.write_text(json.dumps(subtitle))
+    with pytest.raises(ValueError):
+        _composition_audio_plan([scene], composer, native)
+
+
+@pytest.mark.parametrize("fault", ["gate_low", "gate_missing", "near_silent", "clipped", "draft", "failed_report"])
+def test_composer_and_audit_reject_self_contradictory_dialogue_evidence(tmp_path, fault):
+    from src.services.dialogue_delivery_audit import DialogueDeliveryAuditService
+    from src.tasks.composition_tasks import _require_passed_scene_audio
+
+    scene, audio_path, _ = _approved_pair(tmp_path)
+    audit = DialogueDeliveryAuditService()
+    assert audit.audit([scene]).status == "passed"
+    _require_passed_scene_audio([scene])
+    report = json.loads(audio_path.read_text())
+    if fault.startswith("gate_"):
+        report["dialogue_audio_quality_gate"][fault[5:]] = ["voice_delivery"]
+    elif fault == "draft":
+        report["audio_profile"]["is_draft"] = True
+    elif fault == "near_silent":
+        report["audio_signal"]["audio_signal_status"] = fault
+    elif fault == "failed_report":
+        report["status"] = "failed"
+    else:
+        report["audio_signal"]["audio_clipping_status"] = "clipped"
+    audio_path.write_text(json.dumps(report))
+    with pytest.raises(ValueError):
+        _require_passed_scene_audio([scene])
+    assert audit.audit([scene]).status == "needs_review"
+
+
+@pytest.mark.parametrize("direction", ["悲伤", None, "克制"])
+def test_reused_audio_must_follow_current_speaker_direction_only(tmp_path, direction):
+    from src.services.dialogue_delivery_audit import DialogueDeliveryAuditService
+    from src.tasks.composition_tasks import _require_passed_scene_audio
+
+    scene, audio_path, _ = _approved_pair(tmp_path)
+    scene.shot_spec = {"character_states": [{"character_name": "hero", "emotion": "愤怒"},
+                                            {"character_name": "other", "emotion": "悲伤"}]}
+    report = json.loads(audio_path.read_text())
+    profile = report["audio_profile"]
+    profile.update(emotion="angry", reason="shot_character_emotion",
+                   delivery_control_source={"emotion": "inferred", "speed": "inferred"})
+    audio_path.write_text(json.dumps(report))
+    _require_passed_scene_audio([scene])
+    original = composition_input_signature(SimpleNamespace(id=1), [scene])
+    scene.shot_spec["character_states"][1]["emotion"] = "开心"
+    _require_passed_scene_audio([scene])
+    scene.shot_spec["character_states"][0]["emotion"] = direction
+    assert composition_input_signature(SimpleNamespace(id=1), [scene]) != original
+    with pytest.raises(ValueError, match="direction"):
+        _require_passed_scene_audio([scene])
+    assert DialogueDeliveryAuditService().audit([scene]).status == "needs_review"
+    profile["delivery_control_source"]["emotion"] = "explicit_request"
+    audio_path.write_text(json.dumps(report))
+    _require_passed_scene_audio([scene])
+    assert DialogueDeliveryAuditService().audit([scene]).status == "passed"
+
+
+def test_unmapped_provider_cue_is_rechecked_when_it_was_sent(tmp_path):
+    from src.tasks.composition_tasks import _require_passed_scene_audio
+
+    scene, audio_path, _ = _approved_pair(tmp_path)
+    scene.shot_spec = {"character_states": [{"character_name": "hero", "emotion": "强忍悲伤"}]}
+    report = json.loads(audio_path.read_text())
+    report["audio_profile"].update(emotion="neutral", speed=1.0, provider_receipt={
+        "director_cue": "强忍悲伤", "voice_id": "hero", "audio_sha256": report["audio_sha256"],
+        "requested_emotion": "neutral", "requested_speed": 1.0,
+    })
+    audio_path.write_text(json.dumps(report))
+    _require_passed_scene_audio([scene])
+    scene.shot_spec["character_states"][0]["emotion"] = "轻声呢喃"
+    with pytest.raises(ValueError, match="direction"):
+        _require_passed_scene_audio([scene])
+
+
+@pytest.mark.parametrize("text", ["Wrong", "Wait\n\n2\ninvalid"])
+def test_delivery_audit_checks_actual_subtitles_even_if_hash_was_updated(tmp_path, text):
+    from pathlib import Path
+    from src.services.dialogue_delivery_audit import DialogueDeliveryAuditService
+
+    scene, _, subtitle_report = _approved_pair(tmp_path)
+    srt = Path(scene.subtitle_path)
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n" + text)
+    quality = json.loads(subtitle_report.read_text())
+    quality["subtitle_sha256"] = hashlib.sha256(srt.read_bytes()).hexdigest()
+    subtitle_report.write_text(json.dumps(quality))
+    assert DialogueDeliveryAuditService().audit([scene]).status == "needs_review"

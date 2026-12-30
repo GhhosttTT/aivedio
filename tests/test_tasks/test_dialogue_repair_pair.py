@@ -331,3 +331,23 @@ def test_normal_audio_detaches_both_files_only_after_confirmed_silence(repair_ca
         scene = db.get(Scene, sid)
         assert (scene.audio_path, scene.audio_duration, scene.subtitle_path) == (None, 0, None)
     assert old_audio.is_file() and old_srt.is_file()
+
+
+def test_lost_repair_reports_cannot_turn_a_repair_into_a_native_take(repair_case):
+    from src.services.dialogue_repair import repaired_dialogue_selected, subtitle_repair_origin
+    from src.services.generation_review import file_hash
+    from src.utils.media_quality_paths import audio_quality_report_path, subtitle_quality_report_path
+
+    run(repair_case)
+    Session, (sid, _, _), *_ = repair_case
+    with Session() as db:
+        scene = db.get(Scene, sid)
+        assert repaired_dialogue_selected(scene)
+        audio_quality_report_path(scene.audio_path).unlink()
+        subtitle_quality_report_path(scene.subtitle_path).unlink()
+        for subtitle in (scene.subtitle_path, None):
+            scene.subtitle_path = subtitle
+            with pytest.raises(ValueError, match="repair"):
+                repaired_dialogue_selected(scene)
+            with pytest.raises(ValueError, match="repair"):
+                subtitle_repair_origin(scene, file_hash(Path(scene.audio_path)))

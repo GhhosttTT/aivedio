@@ -39,7 +39,10 @@ from src.services.subtitle_quality_service import (
     assess_subtitle_timeline, matches_dialogue, parse_srt, reading_units_per_second,
 )
 from src.tasks.audio_tasks import has_spoken_dialogue
-from src.services.dialogue_voice_binding import expected_voice_binding, voice_binding_error
+from src.services.dialogue_repair import repaired_dialogue_selected
+from src.services.dialogue_voice_binding import (
+    delivery_evidence_error, expected_voice_binding, speaker_shot_cue, voice_binding_error,
+)
 from src.tasks.video_tasks import _apply_audio_quality_contract
 from src.utils.storage import get_project_final_video_path
 from src.utils.storage import storage_manager, is_diagnostic_media
@@ -106,6 +109,9 @@ def _scene_composition_inputs(scene: Scene) -> dict:
     )}
     if isinstance(values["dialogue"], str) and has_spoken_dialogue(values["dialogue"]):
         values["speaker_binding"] = expected_voice_binding(scene)
+        cue = speaker_shot_cue(getattr(scene, "shot_spec", None), values["character_name"])
+        if cue:
+            values["speaker_direction"] = cue
     return {**values, **{key: _composition_source(path) for key, path in files.items()}}
 
 
@@ -204,6 +210,7 @@ def _native_audio_is_ready_for_video_paths(video_paths: list[str], video_compose
 
 def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native: bool, durations=None):
     """Choose validated audio per shot, honoring explicitly repaired dialogue."""
+    repaired = [scene for scene in scenes if has_spoken_dialogue(scene.dialogue) and repaired_dialogue_selected(scene)]
     if not preserve_native:
         _require_passed_scene_audio(scenes)
         segments = _require_audio_video_duration_alignment(scenes, video_composer, durations=durations)
@@ -223,17 +230,6 @@ def _composition_audio_plan(scenes: list[Scene], video_composer, preserve_native
             except (OSError, ValueError, TypeError):
                 logger.warning("Non-dialogue original audio verification unavailable: scene={}", scene.scene_number)
         return False, segments
-    repaired = []
-    for scene in scenes:
-        if not scene.audio_path or not has_spoken_dialogue(scene.dialogue):
-            continue
-        try:
-            report = json.loads(existing_audio_quality_report_path(scene.audio_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        profile = report.get("audio_profile") if isinstance(report, dict) else None
-        if isinstance(profile, dict) and profile.get("profile") == "short_drama_repair":
-            repaired.append(scene)
     if not repaired:
         _require_native_scene_audio(scenes, video_composer)
         return True, None
@@ -740,12 +736,9 @@ def _require_passed_scene_audio(scenes: list[Scene]) -> None:
         if not isinstance(reported_hash, str) or reported_hash.strip().lower() != current_hash:
             failed.append(f"{scene.scene_number}: audio quality report is stale for current file")
             continue
-        gate = report.get("dialogue_audio_quality_gate")
-        if not isinstance(gate, dict):
-            failed.append(f"{scene.scene_number}: missing dialogue audio quality gate")
-            continue
-        if gate.get("status") != "passed":
-            failed.append(f"{scene.scene_number}: dialogue audio quality gate failed")
+        error = delivery_evidence_error(report)
+        if error:
+            failed.append(f"{scene.scene_number}: {error}")
     if missing:
         raise ValueError("Missing generated audio for spoken-dialogue scenes: " + ", ".join(missing))
     if failed:
