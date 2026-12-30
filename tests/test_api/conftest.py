@@ -32,10 +32,6 @@ def override_get_db():
         db.close()
 
 
-# 覆盖依赖
-app.dependency_overrides[get_db_session] = override_get_db
-
-
 @pytest.fixture(autouse=True)
 def reset_rate_limiters():
     """Keep in-memory rate limits isolated between API tests."""
@@ -65,10 +61,11 @@ def db_session() -> Session:
 
 
 @pytest.fixture(scope="function")
-def client(db_session) -> TestClient:
+def client(db_session, monkeypatch) -> TestClient:
     """
     提供 FastAPI 测试客户端 fixture
 
     依赖于 db_session fixture，确保每个测试都有干净的数据库
     """
+    monkeypatch.setitem(app.dependency_overrides, get_db_session, override_get_db)
     return TestClient(app)

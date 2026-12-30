@@ -1587,7 +1587,10 @@ def stable_quality_profile(monkeypatch):
 
 @pytest.fixture
 def project_data(tmp_path, monkeypatch):
+    from src.utils.storage import storage_manager
+
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)

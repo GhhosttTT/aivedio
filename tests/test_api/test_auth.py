@@ -48,16 +48,14 @@ def override_get_db():
         db.close()
 
 
-# 覆盖依赖
-app.dependency_overrides[get_db_session] = override_get_db
-
 # 创建测试客户端
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def setup_database():
-    """每个测试前创建表，测试后删除表"""
+def setup_database(monkeypatch):
+    """Use the authentication database only for the lifetime of this test."""
+    monkeypatch.setitem(app.dependency_overrides, get_db_session, override_get_db)
     Base.metadata.create_all(bind=test_engine)
     yield
     Base.metadata.drop_all(bind=test_engine)
