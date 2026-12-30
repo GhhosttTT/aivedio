@@ -309,13 +309,13 @@ class TrialChromaRejected(TrialVideoRejected):
     trim_frames: tuple[int, int] | None = None
 
 
-def _flash_samples(rgb):
+def _flash_samples(rgb, *, stride=2, max_hold=1):
     """Locate repeated chroma jumps in the same tile, ignoring global cuts."""
     import numpy as np
 
     if len(rgb) < 3:
         return []
-    samples = rgb[:, ::2, ::2].astype(np.float32)
+    samples = rgb[:, ::stride, ::stride].astype(np.float32)
     chroma = samples - samples.mean(axis=-1, keepdims=True)
     jumps = np.abs(np.diff(chroma, axis=0)).max(axis=-1)
     frames, height, width = jumps.shape
@@ -327,20 +327,31 @@ def _flash_samples(rgb):
     repeated = high[:-1] & high[1:] & (tiles[1:] > 72)
     if frames >= 3:
         repeated[:-1] |= high[:-2] & high[1:-1] & high[2:]
-    hits = np.flatnonzero(repeated.any(axis=(1, 2)))
-    return (hits + 1).tolist()
+    hits = set((np.flatnonzero(repeated.any(axis=(1, 2))) + 1).tolist())
+    if max_hold > 1:
+        # A localized glitch may hold for a few frames. Require opposite
+        # transitions back to the same color so a single cut stays valid.
+        colors = chroma[:, :h*16, :w*16].reshape(frames+1, h, 16, w, 16, 3).mean(axis=(2, 4))
+        for hold in range(2, min(max_hold + 1, frames)):
+            pair = high[:-hold] & high[hold:] & (tiles[hold:] > 72)
+            if not pair.any():
+                continue
+            returned = np.abs(colors[hold+1:] - colors[:-hold-1]).max(axis=-1) < 30
+            for index in np.flatnonzero((pair & returned).any(axis=(1, 2))):
+                hits.update(range(int(index)+1, int(index)+1+hold))
+    return sorted(hits)
 
 
-def _suggest_trim(hits, samples):
-    """Keep two 8 Hz samples clear of each flash. Round inward on the 25 fps edit grid."""
+def _suggest_trim(hits, samples, *, rate=8):
+    """Round safe ranges inward on the editor's 25 fps grid."""
     if not hits:
         return None
     start = 0
     best = None
     # The last sample may represent a partial interval at the end of the source.
     for hit in [*hits, samples + 1]:
-        left = (start * 25 + 7) // 8
-        right = (hit - 2) * 25 // 8
+        left = (start * 25 + rate - 1) // rate
+        right = (hit - 2) * 25 // rate
         if right - left >= 10 and (best is None or right - left > best[1] - best[0]):
             best = (left, right)
         start = hit + 3
@@ -351,28 +362,56 @@ def chroma_flashes(rgb) -> bool:
     return bool(_flash_samples(rgb))
 
 
+def _edit_grid_flashes(rgb):
+    """Check one-frame flashes and slower oscillation with bounded working arrays."""
+    import numpy as np
+
+    hits = set()
+    for offset in range(0, len(rgb), 48):
+        # Overlap by the longest hold plus its return to the baseline.
+        block = rgb[offset:offset+55]
+        hits.update(offset + i for i in _flash_samples(block, stride=1, max_hold=6))
+    # At 25 fps a flash that persists for multiple frames has non-adjacent
+    # transitions. Keep the earlier 8 Hz check without decoding the clip twice.
+    indices = np.arange(round(len(rgb) * 8 / 25))
+    indices = ((indices * 2 + 1) * 25 // 16).clip(max=len(rgb)-1)
+    sparse = rgb[indices]
+    for offset in range(0, len(sparse), 48):
+        for i in _flash_samples(sparse[offset:offset+51], stride=1):
+            index = int(indices[offset+i])
+            if not hits.intersection(range(index - 2, index + 3)):
+                hits.add(index)
+    return sorted(hits), sparse
+
+
 def validate_trial_video(path: Path, *, start: float = 0, seconds: float | None = None):
     import subprocess
     import numpy as np
 
-    if not 0 <= start < 30 or (seconds is not None and not 0 < seconds <= 30 - start + 1e-6):
+    if (type(start) not in (int, float) or not 0 <= start < 30
+            or (seconds is not None and (type(seconds) not in (int, float)
+                                        or not 0 < seconds <= 30 - start + 1e-6))):
         raise ValueError("试拍检查区间无效")
-    limit = seconds if seconds is not None else 30 - start
+    # Include one sentinel frame for overlong sources. Match the editor's
+    # seek, trim and fps filters, inspecting every frame the viewer will see.
+    limit = seconds if seconds is not None else 30.08 - start
     result = subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-ss", str(start), "-t", str(limit),
-        "-i", str(path), "-map", "0:v:0", "-vf", "fps=8,scale=160:288",
+        "-i", str(path), "-map", "0:v:0", "-vf", "fps=25,scale=80:144", "-frames:v", "751",
         "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
     ], capture_output=True, timeout=40, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode or not result.stdout or len(result.stdout) % (160 * 288 * 3):
+    if result.returncode or not result.stdout or len(result.stdout) % (80 * 144 * 3):
         raise TrialVideoRejected("试拍视频无法完整解码，请重新试拍")
-    rgb = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 288, 160, 3)
-    if seconds is not None and len(rgb) < int(seconds * 8) - 1:
+    rgb = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 144, 80, 3)
+    if len(rgb) > round((30 - start) * 25):
+        raise TrialVideoRejected("试拍素材超过 30 秒，请拆分后重新检查")
+    if seconds is not None and len(rgb) < round(seconds * 25) - 1:
         raise TrialVideoRejected("素材提前结束，请缩短选取区间")
-    hits = _flash_samples(rgb)
+    hits, sparse = _edit_grid_flashes(rgb)
     if hits:
-        error = TrialChromaRejected(f"素材约 {start + hits[0]/8:.2f} 秒处出现连续异常色块，请调整裁剪区间或重新试拍")
+        error = TrialChromaRejected(f"素材约 {start + hits[0]/25:.2f} 秒处出现异常色块，请调整裁剪区间或重新试拍")
         if start == 0 and seconds is None:
-            error.trim_frames = _suggest_trim(hits, len(rgb))
+            error.trim_frames = _suggest_trim(hits, len(rgb), rate=25)
         raise error
-    if horizontal_tearing(rgb.mean(axis=-1, dtype=np.float32)):
+    if horizontal_tearing(sparse.mean(axis=-1, dtype=np.float32)):
         raise TrialVideoRejected("画面疑似横向撕裂，请调整裁剪区间或重新试拍")

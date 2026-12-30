@@ -114,3 +114,76 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(int(streams["video"]["nb_frames"]), 40)
         for kind in ("audio", "video"):
             self.assertAlmostEqual(float(streams[kind]["duration"]), 1.6, delta=.04)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+class EditGridQualityTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "beat.mp4"
+
+    def encode(self, flashes=(), *, count=50, global_change=False):
+        frames = np.full((count, 288, 160, 3), 120, dtype=np.uint8)
+        for index in flashes:
+            if global_change:
+                frames[index] = [30, 230, 20]
+            else:
+                frames[index, 64:128, 32:96] = [0, 255, 0]
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                        "-s", "160x288", "-r", "25", "-i", "-", "-c:v", "libx264",
+                        "-pix_fmt", "yuv420p", str(self.path)], input=frames.tobytes(), check=True)
+
+    def test_single_frame_chroma_defects_are_found_on_the_actual_edit_grid(self):
+        from src.services.local_previews import TrialChromaRejected
+        for frame in (2, 9, 17, 29, 42, 47):
+            with self.subTest(frame=frame):
+                self.encode([frame])
+                with self.assertRaises(TrialChromaRejected) as rejected:
+                    validate_trial_video(self.path)
+                self.assertIn(f"{frame/25:.2f}", str(rejected.exception))
+                start, end = rejected.exception.trim_frames
+                self.assertFalse(start <= frame < end)
+                validate_trial_video(self.path, start=start/25, seconds=(end-start)/25)
+
+    def test_subrange_reports_time_relative_to_the_source(self):
+        self.encode([27])
+        validate_trial_video(self.path, seconds=1)
+        with self.assertRaisesRegex(TrialVideoRejected, r"1\.08 秒"):
+            validate_trial_video(self.path, start=0.8, seconds=0.8)
+
+    def test_global_changes_and_hard_cuts_are_still_permitted(self):
+        self.encode([12, 13, 14, 27, 31], global_change=True)
+        validate_trial_video(self.path)
+        self.encode(range(13, 50))
+        validate_trial_video(self.path)
+
+    def test_70ms_or_more_of_missing_footage_cannot_be_hidden_by_downsampling(self):
+        self.encode(count=23)
+        with self.assertRaisesRegex(TrialVideoRejected, "提前结束"):
+            validate_trial_video(self.path, seconds=1)
+
+    def test_refuse_source_that_was_only_checked_for_its_first_thirty_seconds(self):
+        self.encode(count=755)
+        with self.assertRaisesRegex(TrialVideoRejected, "30 秒"):
+            validate_trial_video(self.path)
+
+
+class LocalFlashWindowTests(unittest.TestCase):
+    def test_reversible_glitches_do_not_depend_on_sampling_phase_or_buffer_boundary(self):
+        from src.services.local_previews import _edit_grid_flashes
+        for length in range(1, 7):
+            for before in (3, 4, 5, 45, 46, 47, 48, 49):
+                with self.subTest(length=length, before=before):
+                    frames = np.full((62, 48, 48, 3), 120, dtype=np.uint8)
+                    frames[before:before+length, 16:32, 16:32] = [0, 255, 0]
+                    hits, _ = _edit_grid_flashes(frames)
+                    self.assertIn(before, hits)
+                    self.assertIn(before+length-1, hits)
+
+    def test_ordinary_light_change_and_a_stable_new_object_are_not_flashes(self):
+        from src.services.local_previews import _edit_grid_flashes
+        rgb = np.full((80, 144, 80, 3), 120, dtype=np.uint8)
+        rgb[8:15] = 230
+        rgb[45:, 16:48, 16:48] = [0, 255, 0]
+        self.assertFalse(_edit_grid_flashes(rgb)[0])
