@@ -424,7 +424,7 @@ def compose_final_video_task(
         for scene in scenes:
             if scene.video_path:
                 video_paths.append(scene.video_path)
-            if scene.subtitle_path:
+            if scene.subtitle_path and has_spoken_dialogue(scene.dialogue):
                 subtitle_paths.append(scene.subtitle_path)
         
         if not video_paths:
@@ -975,7 +975,7 @@ def _project_final_review_payload(project: Project, scenes: list[Scene]) -> dict
             **shot.staging(),
             "dialogue": scene.dialogue if shot.dialogue else "",
             "has_audio": _scene_audio_expected(scene),
-            "has_subtitle": bool(scene.subtitle_path),
+            "has_subtitle": bool(shot.dialogue and scene.subtitle_path),
         })
         sequence_contexts.append(context.as_dict())
         if shot.dialogue:

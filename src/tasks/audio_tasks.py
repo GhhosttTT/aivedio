@@ -18,6 +18,7 @@ from src.services.generation_review import write_report
 from celery.exceptions import Ignore
 from src.services.character_service import get_character_manager
 from src.services.repair_queue import attach_repair_queue
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 from src.services.tts_service import get_tts_service, resolve_speaker_id
 from src.services import mimo_tts
 from src.services.video_quality_metrics import _audio_signal_metrics
@@ -48,8 +49,7 @@ PERSONALITY_CUES = (
 def has_spoken_dialogue(text: str | None) -> bool:
     if not text:
         return False
-    normalized = text.strip().lower()
-    return bool(normalized) and normalized not in {"无", "无对白", "none", "null", "n/a", "na", "-", "没有对白"}
+    return text.strip().lower() not in NO_DIALOGUE_MARKERS
 
 
 def _speaker_shot_cue(shot_spec: object, speaker: str | None) -> str | None:

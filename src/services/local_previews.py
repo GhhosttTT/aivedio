@@ -233,6 +233,7 @@ def preview_state(record: dict) -> str:
 
 def scene_inventory(root, scenes, clips, *, allow_trimming=False):
     from src.services.launch_story import trial_prompt
+    from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
     from src.services.preview_editor import sources
     from src.services.generation_review import file_hash
 
@@ -293,7 +294,7 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
                     continue
                 take["trim_warning"] = reason
             line = (by_id[sid].dialogue or "").strip()
-            take["line"] = "" if line.lower() in {"无", "无对白", "没有对白", "none", "null", "-", "n/a"} else line
+            take["line"] = "" if line.lower() in NO_DIALOGUE_MARKERS else line
             speaker = getattr(by_id[sid], "character_name", None) or ""
             take["speaker"] = speaker if take["line"] else ""
             take["voice"] = "low" if re.search(r"岁男|男性", str(cast.get(speaker, ""))) else "natural"

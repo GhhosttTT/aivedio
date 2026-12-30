@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from src.services.composition_timeline import SceneTiming, build_composition_timeline
+from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -40,6 +41,11 @@ def merge_subtitles(
         raise ValueError("Timeline must contain one entry per subtitle scene")
 
     for scene_index, scene in enumerate(scenes):
+        # Standalone timelines can omit dialogue entirely. A production
+        # scene explicitly marked silent must never borrow an old caption.
+        line = getattr(scene, "dialogue", ...)
+        if line is None or (isinstance(line, str) and line.strip().lower() in NO_DIALOGUE_MARKERS):
+            continue
         current_time_offset = timeline[scene_index].audio_start
         subtitle_path = _scene_subtitle_path(scene)
         if not subtitle_path and not use_scene_subtitle_paths:

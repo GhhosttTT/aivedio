@@ -109,3 +109,19 @@ def test_subtitle_offsets_use_the_renderers_clamped_crossfade(tmp_path):
     )
     entries = assess_subtitle_timeline(output.read_text(encoding="utf-8"))["entries"]
     assert entries[1]["start"] == 1.95
+
+
+@pytest.mark.parametrize("marker", [None, "", "无对白", "无", " N/A ", "NA", "-"])
+def test_silent_shot_cannot_burn_an_old_unreviewed_line(tmp_path, marker):
+    stale = tmp_path / "old.srt"
+    stale.write_text("1\n00:00:00,000 --> 00:00:01,000\n删掉的对白\n", encoding="utf-8")
+    current = tmp_path / "new.srt"
+    current.write_text("1\n00:00:00,000 --> 00:00:01,000\n留在这里\n", encoding="utf-8")
+    scenes = [
+        SimpleNamespace(dialogue=marker, audio_duration=2.0, subtitle_path=stale),
+        SimpleNamespace(dialogue="留在这里", audio_duration=1.0, subtitle_path=current),
+    ]
+    output = tmp_path / "merged.srt"
+    _merge_subtitles([stale, current], str(output), scenes)
+    assert output.read_text(encoding="utf-8") == "1\n00:00:02,000 --> 00:00:03,000\n留在这里"
+    assert "删掉的对白" in stale.read_text(encoding="utf-8")
