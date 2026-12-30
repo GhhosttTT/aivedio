@@ -851,7 +851,7 @@ def test_omni_summary_requires_matching_worker_output_and_reviews(tmp_path, monk
     assert not validator.summarize_validation(tmp_path)["checks"]["video_workflow_ready"]
 
 
-def test_validation_summary_accepts_seed_dance_candidate(tmp_path):
+def write_sample_reports(tmp_path):
     write_json(tmp_path / "preflight.json", {"status": "ready_for_live_test"})
     write_json(tmp_path / "video_workflow_preflight.json", {"status": "ready_for_live_test"})
     write_json(tmp_path / "render.json", rendered_cases(*PRODUCTION_CASE_IDS))
@@ -860,6 +860,9 @@ def test_validation_summary_accepts_seed_dance_candidate(tmp_path):
     write_json(tmp_path / "seed_dance_baseline_comparison.json", passed_seed_dance_baseline(tmp_path))
     write_json(tmp_path / "manual_review.json", passed_manual_review(*PRODUCTION_CASE_IDS))
 
+
+def test_validation_summary_accepts_seed_dance_candidate(tmp_path):
+    write_sample_reports(tmp_path)
     report = validator.summarize_validation(tmp_path)
 
     assert report["status"] == "ready_for_seed_dance_candidate"
@@ -2269,3 +2272,54 @@ def test_quality_loop_package_surfaces_setup_required_without_auto_actions(tmp_p
     assert package["status"] == "setup_required"
     assert package["plan"]["setup_required"][0]["action"] == "regenerate_turnaround_album"
     assert package["plan"]["selected"] == []
+
+
+def test_standalone_review_and_production_evidence_remain_distinct(tmp_path):
+    # Directly reviewed clips do not have a normalized export. A production
+    # sidecar must never be ignored once written, even when truncated.
+    write_sample_reports(tmp_path)
+    summary = validator.summarize_validation(tmp_path)
+    assert summary["checks"]["final_normalized_video_review_count"] == 0
+    assert not summary["checks"]["final_normalized_video_review_required"]
+    assert not validator._final_video_reviews_passed([])
+    sidecar = tmp_path / "candidate.quality.json"
+    digest = hashlib.sha256((tmp_path / "candidate.mp4").read_bytes()).hexdigest()
+    good = {"status": "passed", "video_sha256": digest,
+            "final_video_review": {**passed_final_video_review(None), "video_sha256": digest}}
+    write_json(sidecar, good)
+    summary = validator.summarize_validation(tmp_path)
+    assert summary["checks"]["final_normalized_video_review_required"]
+    assert summary["checks"]["final_normalized_video_review_passed"]
+    for raw in ("{", "null", "{}", '{"status":"passed"}', json.dumps({**good, "status": "failed"}),
+                json.dumps({**good, "video_sha256": "wrong"}), json.dumps({**good, "final_video_review": None})):
+        sidecar.write_text(raw)
+        summary = validator.summarize_validation(tmp_path)
+        assert summary["status"] == "partial_needs_review", raw
+        assert not summary["checks"]["final_normalized_video_review_passed"]
+    write_json(sidecar, good)
+    (tmp_path / "candidate.mp4").write_bytes(b"replacement")
+    assert not validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]
+
+
+def test_damaged_episode_review_cannot_disappear_from_validation(tmp_path):
+    (tmp_path / "final.composition_review.json").write_text("{")
+    checks = validator.summarize_validation(tmp_path)["checks"]
+    assert checks["composition_review_count"] == 1 and not checks["composition_review_passed"]
+
+
+def test_source_selection_requires_its_own_normalized_clip(tmp_path):
+    write_sample_reports(tmp_path)
+    source = tmp_path / "omni-shot"
+    source.mkdir()
+    (source / "source.mp4").write_bytes(b"raw")
+    write_json(source / "source.quality.json", {"kind": "video_candidate_selection", "status": "passed"})
+    write_json(tmp_path / "unrelated.quality.json", {"final_video_review": passed_final_video_review(None)})
+    assert not validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]
+    clip = source / "clip.mp4"
+    clip.write_bytes(b"normalised")
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    write_json(source / "clip.quality.json", {"status": "passed", "video_sha256": digest,
+                                            "final_video_review": {**passed_final_video_review(None), "video_sha256": digest}})
+    assert validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]
+    clip.unlink()
+    assert not validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]

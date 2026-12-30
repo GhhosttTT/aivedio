@@ -826,37 +826,67 @@ def _render_reviewed_sample(sample, director, plan, scene, generator, *, preserv
     return {"status": final["status"], "video": str(clip), "video_sha256": final["video_sha256"]}
 
 
-def _quality_reports(output: Path) -> dict[str, dict]:
+def _review_sidecars(output: Path, pattern: str) -> dict[str, dict]:
+    """Keep damaged reports visible so they cannot silently turn into an empty set."""
     reports = {}
-    for path in sorted(output.rglob("*.quality.json")):
+    for path in sorted(output.rglob(pattern)):
         try:
             payload = _read_json(path)
         except (OSError, ValueError):
-            continue
-        if isinstance(payload, dict):
-            reports[path.relative_to(output).as_posix()] = payload
+            payload = None
+        reports[path.relative_to(output).as_posix()] = payload if isinstance(payload, dict) and payload else {
+            "status": "error", "error": "Missing or unreadable review sidecar",
+        }
     return reports
+
+
+def _quality_reports(output: Path) -> dict[str, dict]:
+    return _review_sidecars(output, "*.quality.json")
 
 
 def _composition_review_reports(output: Path) -> dict[str, dict]:
-    reports = {}
-    for path in sorted(output.rglob("*.composition_review.json")):
-        try:
-            payload = _read_json(path)
-        except (OSError, ValueError):
-            continue
-        if isinstance(payload, dict):
-            reports[path.relative_to(output).as_posix()] = payload
-    return reports
+    return _review_sidecars(output, "*.composition_review.json")
 
 
 def _final_video_reviews(quality_reports: dict[str, dict]) -> list[dict]:
     reviews = []
     for source, report in quality_reports.items():
+        if "final_video_review" not in report and "video_sha256" not in report:
+            continue
         review = report.get("final_video_review")
-        if isinstance(review, dict):
-            reviews.append({"source_report": source, **review})
+        if not isinstance(review, dict):
+            review = {"status": "error", "error": "Missing final video review"}
+        if report.get("status", "passed") != "passed" or report.get("error"):
+            review = {**review, "status": "error", "error": "Source quality report failed"}
+        if "video_sha256" in report and (
+                not report["video_sha256"] or report["video_sha256"] != review.get("video_sha256")):
+            review = {**review, "status": "error", "error": "Normalized clip and review disagree"}
+        reviews.append({**review, "source_report": source})
     return reviews
+
+
+def _normalized_reviews_ok(output: Path, reports: dict[str, dict], reviews: list[dict]) -> bool:
+    # Standalone review-video runs score an existing clip directly and do
+    # not run production normalization. A production sidecar is authoritative
+    # when present, including a malformed or incomplete one.
+    selection_sources = set()
+    for name, report in reports.items():
+        if report.get("error"):
+            return False
+        clip = (output / name).with_suffix("").with_suffix(".mp4")
+        if report.get("kind") == "video_candidate_selection" and "final_video_review" not in report:
+            # render-omni-sample saves both the unnormalised source selection
+            # and a separate clip.quality.json after postprocessing.
+            if report.get("status") != "passed":
+                return False
+            selection_sources.add(clip.parent)
+            continue
+        if clip.is_file() and not isinstance(report.get("final_video_review"), dict):
+            return False
+        if "video_sha256" in report and (not clip.is_file() or _sha256(clip) != report["video_sha256"]):
+            return False
+    reviewed_dirs = {(output / review["source_report"]).parent for review in reviews}
+    return selection_sources.issubset(reviewed_dirs) and (not reviews or _final_video_reviews_passed(reviews))
 
 
 def _omni_clip_matches(report, model, digest):
@@ -1596,7 +1626,10 @@ def summarize_validation(output: Path):
     checks["video_character_distinctiveness_gate_passed"] = _video_character_distinctiveness_gates_passed(video_review_report)
     checks["video_performance_gate_passed"] = _video_performance_gates_passed(video_review_report)
     checks["final_normalized_video_review_count"] = len(final_video_reviews)
-    checks["final_normalized_video_review_passed"] = _final_video_reviews_passed(final_video_reviews)
+    checks["final_normalized_video_review_passed"] = _normalized_reviews_ok(output, quality_reports, final_video_reviews)
+    checks["final_normalized_video_review_required"] = (
+        bool(final_video_reviews) or not checks["final_normalized_video_review_passed"]
+    )
     if omni:
         checks["local_engine_sample_coverage"] = _omni_sample_coverage(
             model, quality_reports, video_review_report, baseline_comparison_report, manual_review, output,
