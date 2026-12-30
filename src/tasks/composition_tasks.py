@@ -73,6 +73,41 @@ def _video_version_signature(path: str | Path) -> str | None:
     return f"{media_path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
 
 
+def _composition_source(path: str | Path | None) -> dict | None:
+    """Do not accept a same-size source replacement with restored timestamps."""
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        return None
+    source = Path(path)
+    if not source.is_file():
+        return {"missing": str(source.resolve())}
+    return {"version": _video_version_signature(source), "sha256": file_hash(source)}
+
+
+def _scene_composition_inputs(scene: Scene) -> dict:
+    video = getattr(scene, "video_path", None)
+    audio = getattr(scene, "audio_path", None)
+    subtitle = getattr(scene, "subtitle_path", None)
+    files = {
+        "image": getattr(scene, "image_path", None), "video": video, "audio": audio, "subtitle": subtitle,
+    }
+    if isinstance(video, (str, Path)) and str(video).strip():
+        files.update({
+            "provider": Path(video).with_suffix(".provider.json"),
+            "video_quality": Path(video).with_suffix(".quality.json"),
+            "video_review": Path(video).with_suffix(".final_review.json"),
+        })
+    if isinstance(audio, (str, Path)) and str(audio).strip():
+        files["audio_quality"] = existing_audio_quality_report_path(audio)
+    if isinstance(subtitle, (str, Path)) and str(subtitle).strip():
+        files["subtitle_quality"] = existing_subtitle_quality_report_path(subtitle)
+    values = {key: getattr(scene, key, None) for key in (
+        "id", "scene_number", "character_name", "visual_description", "image_prompt", "dialogue", "audio_duration",
+    )}
+    if isinstance(values["dialogue"], str) and has_spoken_dialogue(values["dialogue"]):
+        values["speaker_binding"] = expected_voice_binding(scene)
+    return {**values, **{key: _composition_source(path) for key, path in files.items()}}
+
+
 def composition_input_signature(
     project: Project,
     scenes: list[Scene],
@@ -93,14 +128,14 @@ def composition_input_signature(
         "script": getattr(project, "script", None),
         "outline": getattr(project, "outline", None),
         "edit": {
-            "version": 2,
+            "version": 3,
             "fps": settings.GENERATION_VIDEO_OUTPUT_FPS,
             "dialogue_pre_lap_seconds": settings.GENERATION_VIDEO_DIALOGUE_PRELAP_SECONDS,
             "prefer_native": settings.GENERATION_PREFER_NATIVE_VIDEO_AUDIO,
         },
         "audio_mix": {
             "add_bgm": bool(add_bgm),
-            "bgm_path": _video_version_signature(bgm_path) if bgm_path else None,
+            "bgm_path": _composition_source(bgm_path) if add_bgm else None,
             "bgm_volume": round(float(bgm_volume), 4),
         },
         # Final composition review depends on the identity assets that shaped
@@ -111,21 +146,7 @@ def composition_input_signature(
         "production_controls": _production_control_asset_evidence(project),
         "motion_evidence": controlled_video_review.input_evidence(scenes),
         "scenes": [
-            {
-                "scene_number": getattr(scene, "scene_number", None),
-                "dialogue": getattr(scene, "dialogue", None),
-                "speaker_binding": expected_voice_binding(scene)
-                if isinstance(getattr(scene, "dialogue", None), str) and has_spoken_dialogue(scene.dialogue) else None,
-                "image": _video_version_signature(getattr(scene, "image_path", "")) if isinstance(getattr(scene, "image_path", None), (str, Path)) else None,
-                "video": _video_version_signature(getattr(scene, "video_path", "")) if isinstance(getattr(scene, "video_path", None), (str, Path)) else None,
-                "provider": _video_version_signature(Path(scene.video_path).with_suffix(".provider.json"))
-                if isinstance(getattr(scene, "video_path", None), (str, Path)) and scene.video_path else None,
-                "audio": _video_version_signature(getattr(scene, "audio_path", "")) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
-                "audio_quality": _video_version_signature(existing_audio_quality_report_path(scene.audio_path)) if isinstance(getattr(scene, "audio_path", None), (str, Path)) else None,
-                "subtitle": _video_version_signature(getattr(scene, "subtitle_path", "")) if isinstance(getattr(scene, "subtitle_path", None), (str, Path)) else None,
-                "subtitle_quality": _video_version_signature(existing_subtitle_quality_report_path(scene.subtitle_path))
-                if isinstance(getattr(scene, "subtitle_path", None), (str, Path)) and scene.subtitle_path else None,
-            }
+            _scene_composition_inputs(scene)
             for scene in sorted(scenes, key=lambda item: int(getattr(item, "scene_number", 0) or 0))
         ],
     }
@@ -380,6 +401,8 @@ def compose_final_video_task(
         
         if not scenes:
             raise ValueError(f"项目没有分镜: {project_id}")
+        mix_options = {"add_bgm": add_bgm, "bgm_path": bgm_path, "bgm_volume": bgm_volume}
+        source_signature = composition_input_signature(project, scenes, **mix_options)
         from src.tasks.review_tasks import require_generation_review
         require_generation_review(project, scenes)
         
@@ -533,8 +556,25 @@ def compose_final_video_task(
             # Keep them outside the workspace removed when this attempt exits.
             review_report_path=final_path.parent / "reviews" / "composition_attempts" / f"{task_id}-{uuid4().hex}.json",
         )
+        # Start a fresh transaction after the potentially long render. Do not
+        # let an ORM identity map or an earlier snapshot hide a concurrent edit.
+        db.rollback()
         task_model = _claim_task_completion(db, project_id, task_id)
+        project = db.query(Project).filter(Project.id == project_id).with_for_update().one()
+        scenes = db.query(Scene).filter(Scene.project_id == project_id).order_by(
+            Scene.scene_number,
+        ).with_for_update().all()
+        if composition_input_signature(project, scenes, **mix_options) != source_signature:
+            raise ValueError("Composition inputs changed during rendering. Review the current scenes and retry.")
+        if (composition_review and composition_review.get("composition_input_signature", source_signature)
+                != source_signature):
+            raise ValueError("Composition review does not match the rendered inputs")
+
         def commit_composition():
+            # A file writer need not hold any database lock. Recheck after
+            # the renames, while the previous master is still recoverable.
+            if composition_input_signature(project, scenes, **mix_options) != source_signature:
+                raise ValueError("Composition inputs changed before publication")
             project.final_video_path = final_video_path
             project.status = ProjectStatus.COMPLETED
             task_model.progress = 100.0

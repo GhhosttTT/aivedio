@@ -515,3 +515,88 @@ def test_invalid_review_cannot_replace_prior_master_and_report(finalization_case
         case.publisher(candidate, case.final, review)
     assert case.final.read_bytes() == b"previous approved master"
     assert previous.read_bytes() == b"prior report"
+
+
+@pytest.mark.parametrize("changed", [
+    "script", "dialogue", "description", "cast", "prompt", "duration", "scene_added", "scene_deleted",
+    "same_size_video", "quality", "audio", "provider", "subtitle", "music", "mismatched_report",
+])
+def test_edits_during_render_cannot_relabel_old_master_as_current(finalization_case, monkeypatch, changed):
+    import os
+
+    case = finalization_case
+    extra = case.root / "sound.wav"
+    extra.write_bytes(b"original")
+    if changed == "audio":
+        with case.sessions() as db:
+            db.query(Scene).one().audio_path = str(extra)
+            db.commit()
+    if changed == "music":
+        def mix(**kwargs):
+            Path(kwargs["output_path"]).write_bytes(b"mixed")
+        case.composer.add_bgm = Mock(side_effect=mix)
+
+    def late_edit(*_args, **_kwargs):
+        if changed == "mismatched_report":
+            return {"status": "passed", "composition_input_signature": "0" * 64}
+        with case.sessions() as db:
+            scene = db.query(Scene).one()
+            if changed == "script":
+                db.get(Project, case.project_id).script = '{"revision":2}'
+            elif changed == "dialogue":
+                scene.dialogue = "New line"
+            elif changed == "description":
+                scene.visual_description = "A noisy street"
+            elif changed == "cast":
+                scene.character_name = "Other speaker"
+            elif changed == "prompt":
+                scene.image_prompt = "Another composition"
+            elif changed == "duration":
+                scene.audio_duration = 42
+            elif changed == "scene_added":
+                db.add(Scene(project_id=case.project_id, scene_number=2, visual_description="New shot"))
+            elif changed == "scene_deleted":
+                db.delete(scene)
+            elif changed == "same_size_video":
+                video = Path(scene.video_path)
+                stat = video.stat()
+                video.write_bytes(b"x" * stat.st_size)
+                os.utime(video, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            elif changed in {"audio", "music"}:
+                extra.write_bytes(b"replaced")
+            elif changed == "subtitle":
+                scene.subtitle_path = str(case.root / "new.srt")
+            else:
+                Path(scene.video_path).with_suffix(f".{changed}.json").write_text('{"status":"rejected"}')
+            db.commit()
+
+    monkeypatch.setattr(composition_tasks, "_review_final_composed_video", late_edit)
+    with pytest.raises(ValueError, match="Composition inputs changed|does not match"):
+        composition_tasks.compose_final_video_task.run(case.project_id, case.task_id, add_bgm=changed == "music",
+                                                       bgm_path=str(extra))
+    case.publish.assert_not_called()
+    assert case.final.read_bytes() == b"previous approved master"
+    with case.sessions() as db:
+        assert db.get(Task, case.task_id).status == TaskStatus.FAILED
+        assert db.get(Project, case.project_id).final_video_path == str(case.final)
+
+
+def test_inputs_replaced_during_publication_restore_previous_files(finalization_case):
+    case = finalization_case
+    sidecar = case.final.with_suffix(".composition_review.json")
+    sidecar.write_bytes(b"prior report")
+
+    def publish(*args, **kwargs):
+        commit = kwargs["finalize"]
+
+        def before_commit():
+            (case.root / "scene.mp4").write_bytes(b"another worker replaced the scene")
+            commit()
+
+        return case.publisher(*args, **{**kwargs, "finalize": before_commit})
+
+    case.publish.side_effect = publish
+    with pytest.raises(RuntimeError, match="inputs changed before publication"):
+        composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
+    assert case.final.read_bytes() == b"previous approved master" and sidecar.read_bytes() == b"prior report"
+    assert not list(case.root.rglob("*.bak"))
