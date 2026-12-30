@@ -219,9 +219,7 @@ def test_review_api_marks_final_composition_stale_after_video_changes(tmp_path, 
         encoding="utf-8",
     )
     db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[], script=None,
-    )
+    db.query.return_value.filter.return_value.first.return_value = project
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
 
@@ -277,9 +275,7 @@ def test_review_api_revalidates_manually_approved_final_composition(tmp_path, mo
         encoding="utf-8",
     )
     db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-        id=1, final_video_path=str(final_video), scenes=[], script=None,
-    )
+    db.query.return_value.filter.return_value.first.return_value = project
 
     result = get_generation_review(1, SimpleNamespace(id=2), db)
 
@@ -1096,3 +1092,55 @@ def test_comparison_never_reads_outside_project(tmp_path, monkeypatch, role):
             compare_seed_dance_baseline(1, request, SimpleNamespace(id=3), db)
     assert exc.value.status_code == 400
     compare.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["outer", "inner", "missing", "score", "malformed", "non_hex"])
+def test_nested_video_evidence_must_agree_at_every_level(tmp_path, invalid):
+    path = tmp_path / "scene.mp4"
+    path.write_bytes(b"current media")
+    digest = file_hash(path)
+    final = {"video_sha256": digest, "status": "passed", "average": 5, "path": str(path),
+             **{key: {"status": "passed"} for key in (
+                 "video_aesthetic_gate", "platform_reference_gate", "video_performance_gate")}}
+    report = {"status": "passed", "video_sha256": digest, "final_video_review": final,
+              "generation_run_evidence": {"accepted_video_sha256": digest}}
+    assert _accepted_video_evidence_error(report) is None
+    if invalid == "outer":
+        report["video_sha256"] = "f" * 64
+    elif invalid == "inner":
+        final["video_sha256"] = "f" * 64
+    elif invalid == "missing":
+        path.unlink()
+    elif invalid == "score":
+        final["average"] = float("nan")
+    elif invalid == "malformed":
+        report["final_video_review"] = None
+    else:
+        report["generation_run_evidence"]["accepted_video_sha256"] = "z" * 64
+    assert _accepted_video_evidence_error(report)
+
+
+def test_nested_sidecars_are_checked_and_staging_is_excluded(tmp_path, monkeypatch):
+    from src.utils.storage import storage_manager
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path)
+    root = storage_manager.get_project_path(1) / "videos"
+    root.mkdir(parents=True, exist_ok=True)
+    report = {"kind": "video_candidate_selection", "status": "passed", "video_sha256": "a" * 64,
+              "generation_run_evidence": {"accepted_video_sha256": "b" * 64}}
+    write_report(root / "shot.quality.json", report)
+    write_report(root / ".temporary.take.quality.json", report)
+    (root / "broken.quality.json").write_text("{")
+    db = Mock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+        id=1, final_video_path=None, scenes=[], script=None,
+    )
+    result = get_generation_review(1, SimpleNamespace(id=2), db)
+    reviewed = result["reports"]["quality_videos_shot.quality"]
+    assert reviewed["status"] == "needs_review" and "does not match" in reviewed["error"]
+    assert result["reports"]["quality_videos_broken.quality"]["status"] == "review_unavailable"
+    assert not any("temporary" in name for name in result["reports"])
+    reviewed["human_decision"] = {"decision": "approved"}
+    assert _effective_review_status(reviewed) == "needs_review"
+    ready = {key: {"status": "passed"} for key in ("production_story", "generation", "seed_dance_baseline_comparison")}
+    assert _generation_review_summary(ready)["status"] == "ready"
+    assert _generation_review_summary({**ready, "quality_shot": reviewed})["status"] == "blocked"

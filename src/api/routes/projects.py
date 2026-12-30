@@ -54,7 +54,7 @@ from src.services.quality_loop import build_quality_loop_plan
 from src.services.repair_queue import repair_execution_mode
 from src.services.repair_plan import build_repair_execution_plan
 from src.services.generation_quality_scorecard import build_generation_quality_scorecard
-from src.services.video_review_validation import baseline_gates_passed
+from src.services.video_review_validation import baseline_gates_passed, normalized_review_error
 from src.services.generation_review import (
     file_hash,
     invalidate_quality_reports_without_current_media,
@@ -281,29 +281,37 @@ def _accepted_video_evidence_error(report: dict) -> str | None:
     accepted_hash = evidence.get("accepted_video_sha256")
     if accepted_hash is None:
         return None
-    if not isinstance(accepted_hash, str) or len(accepted_hash) != 64:
+    if (not isinstance(accepted_hash, str) or len(accepted_hash) != 64
+            or any(c not in "0123456789abcdef" for c in accepted_hash)):
         return "accepted video evidence has an invalid SHA-256"
-    report_hashes = {
-        value
-        for value in (
-            report.get("video_sha256"),
-            (report.get("final_video_review") or {}).get("video_sha256")
-            if isinstance(report.get("final_video_review"), dict) else None,
-        )
-        if isinstance(value, str)
-    }
-    if report_hashes and accepted_hash not in report_hashes:
-        return "accepted video evidence does not match the report video hash"
     final_review = report.get("final_video_review")
+    if report.get("video_sha256") != accepted_hash or (
+        isinstance(final_review, dict) and final_review.get("video_sha256") != accepted_hash
+    ):
+        return "accepted video evidence does not match the report video hash"
+    if report.get("error") or report.get("status") != "passed":
+        return "accepted video evidence conflicts with a failed review"
+    if "final_video_review" in report:
+        error = normalized_review_error(final_review)
+        if error:
+            return error
     path_value = (
-        final_review.get("path")
-        if isinstance(final_review, dict) else None
-    ) or report.get("path")
+        final_review.get("path") if isinstance(final_review, dict) else None
+    ) or report.get("promoted_path") or report.get("path")
     if path_value:
-        path = Path(str(path_value))
-        if path.is_file() and file_hash(path) != accepted_hash:
-            return "accepted video evidence does not match the current media file"
+        try:
+            path = Path(path_value)
+            if not path.is_file() or file_hash(path) != accepted_hash:
+                return "accepted video evidence does not match the current media file"
+        except (OSError, ValueError, TypeError):
+            return "accepted video evidence cannot verify the current media file"
     return None
+
+
+def _unavailable_review(path: Path, error: str) -> dict:
+    return {"status": "review_unavailable", "error": error, "report_path": str(path),
+            "evidence": {"passed": False}}
+
 
 class SeedDanceBaselineRequest(BaseModel):
     baseline_path: str
@@ -722,25 +730,31 @@ def _build_generation_review(
         try:
             reports[path.stem] = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            reports[path.stem] = {
-                "status": "review_unavailable",
-                "error": f"Review report could not be read: {exc}",
-                "report_path": str(path),
-            }
-    for report in reports.values():
+            reports[path.stem] = _unavailable_review(path, f"Review report could not be read: {exc}")
+    project_root = storage_manager.get_project_path(project_id)
+    for path in sorted(project_root.rglob("*.quality.json")):
+        relative = path.relative_to(project_root)
+        # A render in progress may have a complete report but no approved
+        # media yet. Its hidden staging files do not belong to the review.
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        key = "quality_" + "_".join(relative.with_suffix("").parts)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError("Missing quality report contents")
+            reports[key] = payload
+        except (OSError, TypeError, ValueError):
+            reports[key] = _unavailable_review(path, "Cannot read quality report")
+    for key, report in reports.items():
         if not isinstance(report, dict):
+            reports[key] = _unavailable_review(root / f"{key}.json", "Review report is not an object")
             continue
         evidence_error = _accepted_video_evidence_error(report)
         if evidence_error:
             report["status"] = "needs_review"
             report["error"] = evidence_error
-    project_root = storage_manager.get_project_path(project_id)
-    for path in sorted(project_root.rglob("*.quality.json")):
-        try:
-            key = "quality_" + "_".join(path.relative_to(project_root).with_suffix("").parts)
-            reports[key] = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError):
-            logger.warning("Cannot read quality report: {}", path)
+            report["evidence"] = {"passed": False}
     invalidate_quality_reports_without_current_media(
         reports,
         sorted(getattr(project, "scenes", []) or [], key=lambda scene: scene.scene_number),
@@ -759,6 +773,8 @@ def _build_generation_review(
         try:
             if composition_report_path.is_file():
                 reports["final_composition"] = json.loads(composition_report_path.read_text(encoding="utf-8"))
+                if not isinstance(reports["final_composition"], dict):
+                    raise ValueError("Composition report is not an object")
             else:
                 # A final file without its matching review is not auditable.
                 # Keep this synthetic report in the response so every delivery
@@ -967,6 +983,7 @@ def _build_generation_review(
             report_evidence_invalid
             or not active_candidate
             or str(candidate_path.resolve()) != str(Path(active_candidate).resolve())
+            or not candidate_path.is_file() or not baseline_path.is_file()
             or not baseline_report.get("candidate_signature")
             or _video_version_signature(candidate_path) != baseline_report.get("candidate_signature")
             or not baseline_report.get("baseline_signature")
@@ -1356,6 +1373,13 @@ def freeze_visual_style(
 def _generation_review_summary(reports: dict, repair_output: Path | None = None) -> dict:
     action_items = []
     statuses = {name: _effective_review_status(report) for name, report in reports.items() if isinstance(report, dict)}
+    invalid_quality = sorted(
+        name for name, report in reports.items()
+        if name.startswith("quality_") and isinstance(report, dict)
+        and isinstance(report.get("evidence"), dict) and report["evidence"].get("passed") is False
+    )
+    if invalid_quality:
+        action_items.append("Recheck missing or conflicting media evidence for " + ", ".join(invalid_quality))
     stale = sorted(name for name, status_value in statuses.items() if status_value == "stale")
     if stale:
         action_items.append("Story or media changed; rerun the stale reviews before composing.")
@@ -1486,7 +1510,7 @@ def _generation_review_summary(reports: dict, repair_output: Path | None = None)
         action_items.append(f"Repair queue has {repair_queue['total']} targeted actions from failed generation reports.")
 
     blocking = bool(
-        stale or needs_split or production_story != "passed" or generation != "passed"
+        invalid_quality or stale or needs_split or production_story != "passed" or generation != "passed"
         or content_safety not in {"passed", "not_applicable"}
         or baseline != "passed" or baseline_regression or (composition is not None and composition != "passed")
         or continuity == "needs_review"
