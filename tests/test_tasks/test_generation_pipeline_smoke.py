@@ -1771,7 +1771,10 @@ def test_final_composed_video_review_blocks_inconsistent_passed_finishing_score(
 
 
 def test_draft_tasks_cannot_publish_an_unreviewed_final_video(tmp_path, monkeypatch):
+    from src.utils.storage import storage_manager
+
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(storage_manager, "base_path", tmp_path / "storage")
     monkeypatch.setenv("ENABLE_DRAFT_MEDIA_FALLBACK", "true")
     monkeypatch.setattr(image_tasks, "get_generation_provider", lambda _provider=None: FailingImageProvider())
     monkeypatch.setattr(video_tasks, "get_svd_service", lambda: (_ for _ in ()).throw(RuntimeError("svd unavailable")))
