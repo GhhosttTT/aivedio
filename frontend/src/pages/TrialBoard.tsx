@@ -6,7 +6,7 @@ import { apiClient, projectApi, errorText } from '../api/client';
 import { watchPreview } from '../api/scenePreview';
 import { useAuthStore } from '../store/authStore';
 
-import { canBatch, compatibleCatalog, frameRequest, restoreTrial, signatureVersion, stateLabel, type SceneStatus } from '../api/trialInventory';
+import { canBatch, compatibleCatalog, frameRequest, restoreTrial, trialRequest, stateLabel, type SceneStatus } from '../api/trialInventory';
 
 function FrameImage({id, path}: {id:number; path:string}) {
     const {url, error} = useMediaUrl(id, path);
@@ -69,15 +69,15 @@ export function TrialBoard({id, inventory, online, refresh}: {
     const [sheet, setSheet] = useState(false);
     const [excluded, setExcluded] = useState<number[]>([]);
     const stopShots = useRef(false);
-    const batchAllowed = useRef(online);
-    useEffect(()=>{ batchAllowed.current = online; }, [online]);
+    const filmingAllowed = useRef(online);
+    useEffect(()=>{ filmingAllowed.current = online; }, [online]);
     const [filming, setFilming] = useState(false);
     const queue = ready.filter(s=>!excluded.includes(s.number));
     const userId = useAuthStore(state=>state.user?.id);
     const key = 'trialQueue:'+userId+':'+id;
     const refreshRef = useRef(refresh);
     useEffect(() => { refreshRef.current = refresh; }, [refresh]);
-    const submit = useCallback(async (items: SceneStatus[], onlyMissing: boolean, savedToken?: string) => {
+    const submit = useCallback(async (items: SceneStatus[], isBatch: boolean, savedToken?: string) => {
         if (controller.current) return;
         const current = new AbortController();
         controller.current = current;
@@ -89,17 +89,14 @@ export function TrialBoard({id, inventory, online, refresh}: {
         try {
             while (items.length && !current.signal.aborted) {
                 let path: string | undefined;
-                const {number, revision} = items[0];
+                const {number} = items[0];
                 setMessage('第 '+number+' 镜正在排队');
-                if (!savedToken && onlyMissing && !batchAllowed.current) {
+                if (!savedToken && !filmingAllowed.current) {
                     throw new Error('当前服务状态待确认，请刷新后继续');
                 }
-                if (!savedToken && (!revision || (onlyMissing && !canBatch(items[0])))) {
-                    throw new Error('分镜状态已变化，请刷新后重新选择');
-                }
-                const token = savedToken || (await projectApi.startScenePreview(id, number, {
-                    signature_version: signatureVersion, revision: revision!, only_missing: onlyMissing,
-                })).preview_token;
+                const token = savedToken || (await projectApi.startScenePreview(
+                    id, number, trialRequest(items[0], isBatch),
+                )).preview_token;
                 savedToken = undefined;
                 if (current.signal.aborted) return;
                 try { sessionStorage.setItem(key, JSON.stringify({numbers: [number], token})); }

@@ -2878,6 +2878,10 @@ def test_trial_submission_reuses_gpu_job_recovers_receipt_and_guards_reshoots(se
     status = client.get(url, params={"preview_token": token})
     assert status.json() == {"status": "completed", "video_path": str(path), "reviewed": False}
     assert client.post(url, json=body).status_code == 409
+    # Script page and old tabs never gave explicit permission to reshoot.
+    assert client.post(url).status_code == 409
+    assert client.post(url, json={**body, "only_missing": "false"}).status_code == 422
+    assert client.post(url, json={"revision": revision, "signature_version": body["signature_version"]}).status_code == 409
     assert submit.call_count == 1
     path.write_bytes(b"replacement")
     assert client.get(url, params={"preview_token": token}).json()["status"] == "failed"
@@ -3049,3 +3053,43 @@ def test_preview_status_race_cannot_release_a_newly_claimed_worker(setup, monkey
         assert client.get(url, params={"preview_token": token}).json()["status"] == "running"
         assert client.post(url).json()["reused"]
         submit.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", ["ready", "rejected", "interrupted"])
+def test_preview_poll_between_receipt_and_mp4_keeps_the_live_job(setup, monkeypatch, outcome):
+    from src.services import preview_jobs
+    from src.services.local_previews import record_preview
+    from src.tasks.video_tasks import preview_scene_video_task
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    frame = storage_manager.get_project_path(1) / "opening.png"
+    frame.write_bytes(b"opening")
+    scene.image_path = str(frame)
+    db.commit()
+    submit = Mock()
+    monkeypatch.setattr(preview_scene_video_task, "apply_async", submit)
+    monkeypatch.setattr("celery.result.AsyncResult", lambda *_a, **_k: pytest.fail("unexpected broker read"))
+    url = "/api/projects/1/scenes/1/local-preview"
+    params = {"preview_token": client.post(url).json()["preview_token"]}
+    job = submit.call_args.kwargs
+    job_id, signature = job["task_id"], job["args"][2]
+    final = preview_jobs.trial_path(1, scene.id, job_id)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    staged = final.with_name(".staged.mp4")
+    staged.write_bytes(b"trial")
+    record_preview(staged, signature, rejection="flash" if outcome == "rejected" else "")
+
+    with preview_jobs.worker_claim(1, scene.id, job_id, signature) as granted:
+        assert granted
+        staged.with_suffix(".source.json").replace(final.with_suffix(".source.json"))
+        # Stop at the publication boundary, while the actual worker lock is held.
+        assert client.get(url, params=params).json() == {"status": "running"}
+        assert client.post(url).json()["reused"]
+        if outcome != "interrupted":
+            staged.replace(final)
+    result = client.get(url, params=params).json()
+    assert result["status"] == ("completed" if outcome == "ready" else "failed")
+    if outcome == "rejected":
+        assert result["take_rejected"] and result["error"] == "flash"
+    submit.assert_called_once()

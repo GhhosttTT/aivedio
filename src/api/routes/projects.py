@@ -104,7 +104,7 @@ router = APIRouter(prefix="/api/projects", tags=["项目管理"], dependencies=[
 class TrialSubmission(BaseModel):
     signature_version: int
     revision: str = Field(min_length=64, max_length=64)
-    only_missing: bool = True
+    only_missing: bool = Field(default=True, strict=True)
 
 
 @router.post("/{project_id}/scenes/{scene_number}/local-preview", status_code=202)
@@ -124,7 +124,7 @@ def start_local_scene_preview(project_id: int, scene_number: int,
         if request and (request.signature_version != PREVIEW_SIGNATURE_VERSION or request.revision != scene_signature):
             raise HTTPException(409, "分镜、首帧或服务版本已变化，请刷新后重新选择")
         job_id, submit = preview_jobs.reserve(project_id, scene.id, scene_signature,
-                                              only_missing=bool(request and request.only_missing))
+                                              only_missing=request is None or request.only_missing)
         state = "queued"
         if not submit:
             job = preview_jobs.current_job(project_id, scene.id)

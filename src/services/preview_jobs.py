@@ -56,8 +56,10 @@ def completed_take(project_id: int, scene_id: int, job_id: str, signature: str) 
     path = trial_path(project_id, scene_id, job_id)
     if not path.with_suffix(".source.json").is_file():
         return None
+    # Publication moves the sidecar first. An incomplete pair is not a
+    # terminal result. Consult the worker lock and job receipt for liveness.
     if not path.is_file() or not path.stat().st_size:
-        return {"status": "failed", "error": "试拍文件缺失或为空"}
+        return None
     state, reason = preview_take_status(path, signature)
     if state == "ready":
         return {"status": "completed", "video_path": str(path), "reviewed": False}

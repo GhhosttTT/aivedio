@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
 import { watchPreview, type Preview } from '../api/scenePreview';
 import { Edit2, Play, RefreshCw, Save, X } from 'lucide-react';
@@ -24,7 +25,9 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
     const previewKey = useCallback((scene: Scene) => `preview:${userId}:${project.id}:${scene.id}`, [userId, project.id]);
     const observe = useCallback((scene: Scene, token: string, signal: AbortSignal) =>
         watchPreview(Number(project.id), scene.scene_number, token, signal, result => {
-            if (result.status === 'failed') sessionStorage.removeItem(previewKey(scene));
+            if (result.status === 'failed') {
+                try { sessionStorage.removeItem(previewKey(scene)); } catch { /* Storage may be disabled. */ }
+            }
             setPreviews(current => ({...current, [scene.id]: result}));
         }), [project.id, previewKey]);
     useEffect(() => {
@@ -32,7 +35,8 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
         session.current = controller;
         setPreviews({});
         for (const scene of project.scenes || []) {
-            const token = sessionStorage.getItem(previewKey(scene));
+            let token: string | null;
+            try { token = sessionStorage.getItem(previewKey(scene)); } catch { break; }
             if (token && scene.image_path) {
                 setPreviews(current => ({...current, [scene.id]: {status: 'checking'}}));
                 void observe(scene, token, controller.signal);
@@ -117,7 +121,7 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
         setPreviews(current => ({...current, [scene.id]: {status: 'queued'}}));
         try {
             const {preview_token} = await projectApi.startScenePreview(Number(project.id), scene.scene_number);
-            sessionStorage.setItem(previewKey(scene), preview_token);
+            try { sessionStorage.setItem(previewKey(scene), preview_token); } catch { /* Keep observing the live job. */ }
             if (!signal.aborted) await observe(scene, preview_token, signal);
         } catch (e) {
             if (!signal.aborted) setPreviews(current => ({...current, [scene.id]: {status: 'failed', error: errorText(e)}}));
@@ -170,7 +174,7 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
                     setEditing({...scene});
                 }}><Edit2 size={17}/></button>}
                 <button className="wb-icon" aria-label={`重新生成分镜 ${scene.scene_number}`} title="重新生成分镜" disabled={locked || busy !== null} onClick={() => save(scene, true)}><RefreshCw size={17} className={busy === scene.scene_number ? 'animate-spin' : ''}/></button>
-                <button className="wb-icon" aria-label={`生成分镜 ${scene.scene_number} 本地预览`} title="生成本地预览" disabled={locked || !scene.image_path || ['queued', 'running', 'checking', 'reconnecting'].includes(previews[scene.id]?.status)} onClick={() => preview(scene)}><Play size={17}/></button>
+                <button className="wb-icon" aria-label={`生成分镜 ${scene.scene_number} 本地预览`} title="生成本地预览" disabled={locked || !scene.image_path || ['queued', 'running', 'checking', 'reconnecting', 'completed'].includes(previews[scene.id]?.status)} onClick={() => preview(scene)}><Play size={17}/></button>
             </div></div>
             <div>
                 {scene.image_path ? <ProjectImage projectId={Number(project.id)} path={scene.image_path} alt={`分镜 ${scene.scene_number} 关键帧`}/> : <span className="wb-muted">尚无关键帧</span>}
@@ -180,6 +184,8 @@ export function ScriptPreview({project, onReload, locked = false}: {project: Pro
                     <ProjectAudio key={`${project.id}:${scene.audio_path}`} projectId={Number(project.id)} path={scene.audio_path} label={`分镜 ${scene.scene_number} 对白音频`}/>
                 </div>}
                 {previews[scene.id] && <div className="wb-muted" role="status">
+                    {['failed', 'completed'].includes(previews[scene.id].status) &&
+                        <Link to={`/projects/${project.id}/previews`}>查看试拍记录或重新试拍</Link>}
                     {previews[scene.id].status === 'checking' && '正在恢复预览'}
                     {previews[scene.id].status === 'reconnecting' && '正在重新连接，不用重复提交'}
                     {previews[scene.id].status === 'queued' && '本地预览排队中'}

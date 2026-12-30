@@ -28,6 +28,16 @@ export function canBatch(scene: SceneStatus) {
         scene.versions === 0 && scene.older === 0;
 }
 
+export function trialRequest(scene: SceneStatus, batch: boolean) {
+    const missing = canBatch(scene);
+    if (!scene.keyframe || !scene.revision || !scene.state || scene.state === 'incompatible' ||
+        scene.state === 'missing_frame' || (!missing && (batch || scene.state === 'missing'))) {
+        throw new Error('分镜状态已变化，请刷新后重新选择');
+    }
+    // A stale first-take click must never grant permission to reshoot.
+    return {signature_version: signatureVersion, revision: scene.revision, only_missing: missing};
+}
+
 export function compatibleCatalog(data: {signature_version?: number; guarded_submissions?: boolean}) {
     return data.signature_version === signatureVersion && data.guarded_submissions === true;
 }
