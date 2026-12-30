@@ -11,7 +11,8 @@ from src.database.database import get_db
 from src.database.models import Character, Scene
 from src.services.draft_media_service import draft_fallback_enabled, get_draft_media_service
 from src.services.dialogue_repair import (
-    already_published, lock_repair_scene, prepare_repair_subtitle, repair_snapshot, require_current_repair,
+    already_published, dialogue_snapshot, lock_dialogue_scene, prepare_repair_subtitle,
+    require_current_dialogue, verify_dialogue_subtitle,
 )
 from src.services.generation_review import write_report
 from celery.exceptions import Ignore
@@ -23,7 +24,7 @@ from src.services.video_quality_metrics import _audio_signal_metrics
 from src.tasks.celery_app import celery_app
 from src.utils.logger import get_logger
 from src.utils.storage import get_scene_audio_path
-from src.utils.media_quality_paths import audio_quality_report_path, subtitle_quality_report_path
+from src.utils.media_quality_paths import audio_quality_report_path
 
 logger = get_logger(__name__)
 
@@ -327,12 +328,12 @@ def generate_audio_task(
         if repair:
             if kwargs.get("joint_dialogue_repair") is not True:
                 raise ValueError("Legacy dialogue repair must be requeued by the updated scheduler")
-            require_current_repair(db, project_id, task_id)
+            require_current_dialogue(db, project_id, task_id)
             if (scene.dialogue or "") != (text or "") or (scene.character_name or "default").strip() != (speaker or "default").strip():
                 raise ValueError("Dialogue repair inputs changed; please requeue")
             if already_published(scene, task_id):
                 raise Ignore("Dialogue repair pair already published")
-            expected = repair_snapshot(scene)
+            expected = dialogue_snapshot(scene)
         if not has_spoken_dialogue(text):
             if repair:
                 raise ValueError("Dialogue repair has no spoken dialogue")
@@ -432,15 +433,12 @@ def generate_audio_task(
         if repair:
             report["repair_task_id"] = task_id
             paired_subtitle, subtitle_report = prepare_repair_subtitle(scene, task_id, result_path, report)
-            scene = lock_repair_scene(db, project_id, scene_id, task_id, expected)
+            scene = lock_dialogue_scene(db, project_id, scene_id, task_id, expected)
             current_voice, current_personality = _character_voice_inputs(db, project_id, speaker)
             if (resolve_speaker_id(speaker, current_voice) != (resolved_speaker, voice_source)
                     or current_personality != character_personality):
                 raise ValueError("Dialogue repair voice binding changed")
-            if (hashlib.sha256(Path(result_path).read_bytes()).hexdigest() != report["audio_sha256"]
-                    or hashlib.sha256(Path(paired_subtitle).read_bytes()).hexdigest() != subtitle_report["subtitle_sha256"]
-                    or json.loads(subtitle_quality_report_path(paired_subtitle).read_text(encoding="utf-8")) != subtitle_report):
-                raise ValueError("Dialogue repair candidate changed before publication")
+            verify_dialogue_subtitle(paired_subtitle, subtitle_report, result_path)
         write_report(audio_quality_report_path(result_path), report)
         scene.audio_path = result_path
         scene.audio_duration = duration

@@ -1,6 +1,7 @@
-"""Narrow publication boundary for a repaired audio/subtitle pair."""
+"""Shared publication checks for dialogue generation and pair repair."""
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from celery.exceptions import Ignore
@@ -16,8 +17,8 @@ def _hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def repair_snapshot(scene):
-    return (scene.dialogue, scene.character_name, scene.shot_spec,
+def dialogue_snapshot(scene):
+    return (scene.scene_number, scene.dialogue, scene.character_name, scene.shot_spec,
             scene.audio_path, scene.audio_duration, scene.subtitle_path)
 
 
@@ -27,9 +28,9 @@ def _active_task(db, project_id, task_id):
                                  Task.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]), ~newer)
 
 
-def require_current_repair(db, project_id, task_id):
+def require_current_dialogue(db, project_id, task_id):
     if _active_task(db, project_id, task_id).first() is None:
-        raise Ignore("Dialogue repair is no longer current")
+        raise Ignore("Dialogue task is no longer current")
 
 
 def already_published(scene, task_id):
@@ -59,35 +60,54 @@ def prepare_repair_subtitle(scene, task_id, audio_path, audio_report):
         raise ValueError("Dialogue repair audio bytes changed")
     # Reuse the exact audio attempt ID, not the shared original subtitle path.
     destination = Path(get_scene_subtitle_path(scene.project_id, scene.id)).parent / (Path(audio_path).stem + ".srt")
-    if destination.exists():
-        raise FileExistsError("Dialogue repair subtitle version already exists")
-    generator = get_subtitle_generator()
-    duration = audio_report["duration"]
+    return prepare_dialogue_subtitle(
+        scene, get_subtitle_generator(), destination, audio_report["duration"], audio_hash,
+        repair_task_id=task_id,
+    )
+
+
+def prepare_dialogue_subtitle(scene, generator, destination, duration, audio_hash, *, repair_task_id=None):
+    """Generate an unpublished SRT with evidence tied to the measured recording."""
+    if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+            or not math.isfinite(duration) or duration <= 0):
+        raise ValueError("Dialogue audio duration is invalid; cannot time subtitles")
+    if destination.exists() or subtitle_quality_report_path(destination).exists():
+        raise FileExistsError("Dialogue subtitle version already exists")
     segments = generator.split_dialogue_timeline(scene.dialogue, start_time=0.0, duration=duration)
     path = Path(generator.generate_srt(dialogues=segments, output_path=str(destination)))
     if path.resolve() != destination.resolve() or not path.is_file():
-        raise ValueError("Unexpected dialogue repair subtitle version")
+        raise ValueError("Unexpected dialogue subtitle version")
     content = path.read_bytes()
     report = assess_subtitle_timeline(content.decode("utf-8"), scene.dialogue)
     if (report.get("status") != "passed" or not report.get("entries")
+            or report["entry_count"] != len(segments)
             or abs(report["total_duration_seconds"] - duration) > 0.25):
-        raise ValueError("Dialogue repair subtitle did not pass review; previous pair retained")
+        raise ValueError("Dialogue subtitle did not pass review; previous pair retained")
     report.update({"stage": "subtitle", "scene": {"scene_number": scene.scene_number},
                    "subtitle_path": str(path), "expected_text": scene.dialogue,
                    "cue_strategy": "punctuation_timed", "source_duration_seconds": duration,
                    "generated_cue_count": len(segments), "subtitle_sha256": hashlib.sha256(content).hexdigest(),
-                   "source_audio_sha256": audio_hash, "repair_task_id": task_id})
+                   "source_audio_sha256": audio_hash})
+    if repair_task_id is not None:
+        report["repair_task_id"] = repair_task_id
     write_report(subtitle_quality_report_path(path), report)
     return str(path), report
 
 
-def lock_repair_scene(db, project_id, scene_id, task_id, expected):
+def verify_dialogue_subtitle(path, report, audio_path):
+    if (_hash(audio_path) != report["source_audio_sha256"]
+            or _hash(path) != report["subtitle_sha256"]
+            or json.loads(subtitle_quality_report_path(path).read_text(encoding="utf-8")) != report):
+        raise ValueError("Dialogue candidate changed before publication")
+
+
+def lock_dialogue_scene(db, project_id, scene_id, task_id, expected):
     # Release the long inference read transaction. A conditional write of the
     # active task serializes with cancellation on SQLite and locks the row on PG.
     db.rollback()
     if _active_task(db, project_id, task_id).update({Task.progress: Task.progress}, synchronize_session=False) != 1:
-        raise Ignore("Dialogue repair is no longer current")
+        raise Ignore("Dialogue task is no longer current")
     current = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).with_for_update().first()
-    if current is None or repair_snapshot(current) != expected:
-        raise ValueError("Dialogue repair inputs changed; previous pair retained")
+    if current is None or dialogue_snapshot(current) != expected:
+        raise ValueError("Dialogue inputs changed; previous pair retained")
     return current
