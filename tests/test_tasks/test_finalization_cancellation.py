@@ -253,7 +253,9 @@ def test_all_composition_stages_share_only_their_own_workspace(finalization_case
     subtitle = case.root / "scene.srt"
     subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
     with case.sessions() as db:
-        db.query(Scene).filter(Scene.project_id == case.project_id).one().subtitle_path = str(subtitle)
+        scene = db.query(Scene).filter(Scene.project_id == case.project_id).one()
+        scene.dialogue = "你好"
+        scene.subtitle_path = str(subtitle)
         db.commit()
     bgm = case.root / "music.wav"
     bgm.write_bytes(b"music source")
@@ -367,7 +369,9 @@ def test_composition_really_gates_rendered_subtitles_before_publication(finaliza
     subtitle = case.root / "scene.srt"
     subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n可见字幕\n", encoding="utf-8")
     with case.sessions() as db:
-        db.query(Scene).filter(Scene.project_id == case.project_id).one().subtitle_path = str(subtitle)
+        scene = db.query(Scene).filter(Scene.project_id == case.project_id).one()
+        scene.dialogue = "可见字幕"
+        scene.subtitle_path = str(subtitle)
         db.commit()
     case.composer._get_duration = lambda _path: 1.0
 
@@ -600,3 +604,21 @@ def test_inputs_replaced_during_publication_restore_previous_files(finalization_
         composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
     assert case.final.read_bytes() == b"previous approved master" and sidecar.read_bytes() == b"prior report"
     assert not list(case.root.rglob("*.bak"))
+
+
+@pytest.mark.parametrize("dialogue", [None, "无对白", ""])
+def test_silent_scene_with_legacy_subtitle_never_triggers_burn(finalization_case, monkeypatch, dialogue):
+    case = finalization_case
+    subtitle = case.root / "orphan.srt"
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n已删除\n", encoding="utf-8")
+    with case.sessions() as db:
+        scene = db.query(Scene).filter(Scene.project_id == case.project_id).one()
+        scene.dialogue = dialogue
+        scene.subtitle_path = str(subtitle)
+        db.commit()
+    burn = Mock(side_effect=AssertionError("must not burn stale dialogue"))
+    monkeypatch.setattr(composition_tasks, "get_subtitle_generator", lambda: SimpleNamespace(burn_subtitle=burn))
+    composition_tasks.compose_final_video_task.run(case.project_id, case.task_id)
+    burn.assert_not_called()
+    assert case.final.read_bytes() == b"new reviewed master"
+    assert subtitle.is_file()

@@ -12,9 +12,9 @@ import tempfile
 from functools import lru_cache
 from typing import List, Dict, Optional
 from pathlib import Path
-from datetime import timedelta
 from uuid import uuid4
 
+from src.services.subtitle_quality_service import format_srt_ms
 from src.utils.logger import logger
 
 
@@ -126,18 +126,24 @@ class SubtitleGenerator:
         if not normalized:
             return []
 
-        total_duration = max(float(duration), 0.001)
-        cursor = float(start_time)
+        start_ms = round(float(start_time) * 1000)
+        duration_ms = round(float(duration) * 1000)
         max_chars = max(1, self.max_chars_per_line * self.max_lines)
         punctuation = set("，。！？；：,.!?;:、")
 
         chunks: List[str] = []
         current = ""
-        for char in normalized:
+        for index, char in enumerate(normalized):
             current += char
-            if char in punctuation:
-                chunks.append(current.strip())
-                current = ""
+            if char not in punctuation:
+                continue
+            # Keep decimals, times and runs of punctuation in the same cue.
+            following = normalized[index + 1:index + 2]
+            if following in punctuation or (char in ".,:" and index > 0
+                    and normalized[index - 1].isdecimal() and following.isdecimal()):
+                continue
+            chunks.append(current.strip())
+            current = ""
         if current.strip():
             chunks.append(current.strip())
 
@@ -153,22 +159,22 @@ class SubtitleGenerator:
         weights = [max(1, len(re.sub(r"\s+", "", chunk))) for chunk in bounded_chunks]
         total_weight = sum(weights)
         segments: List[Dict[str, object]] = []
-        allocated_duration = 0.0
+        if start_ms < 0 or duration_ms < len(bounded_chunks):
+            raise ValueError("字幕起点无效或时长不足以容纳所有字幕")
+        # Round cumulative boundaries only. Reuse each end as the next start.
+        cursor = start_ms
+        cumulative = 0
         for index, (chunk, weight) in enumerate(zip(bounded_chunks, weights)):
-            if index == len(bounded_chunks) - 1:
-                end_time = float(start_time) + total_duration
-            else:
-                end_time = cursor + total_duration * weight / total_weight
-            cue_duration = round(max(end_time - cursor, 0.001), 3)
-            if index == len(bounded_chunks) - 1:
-                cue_duration = round(total_duration - allocated_duration, 3)
+            cumulative += weight
+            remaining = len(bounded_chunks) - index - 1
+            boundary = start_ms + round(duration_ms * cumulative / total_weight)
+            end_ms = min(max(cursor + 1, boundary), start_ms + duration_ms - remaining)
             segments.append({
                 "text": chunk,
-                "start_time": round(cursor, 3),
-                "duration": cue_duration,
+                "start_time": cursor / 1000,
+                "duration": (end_ms - cursor) / 1000,
             })
-            allocated_duration += cue_duration
-            cursor = end_time
+            cursor = end_ms
 
         return segments
     
@@ -290,14 +296,8 @@ class SubtitleGenerator:
         Returns:
             格式化的时间字符串
         """
-        td = timedelta(seconds=seconds)
-        hours = int(td.total_seconds() // 3600)
-        minutes = int((td.total_seconds() % 3600) // 60)
-        secs = int(td.total_seconds() % 60)
-        millis = int((td.total_seconds() % 1) * 1000)
-        
-        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-    
+        return format_srt_ms(max(0, round(seconds * 1000)))
+
     def calculate_timing(
         self,
         audio_files: List[str],

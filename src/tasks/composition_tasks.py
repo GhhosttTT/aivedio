@@ -6,7 +6,6 @@
 import json
 import hashlib
 import math
-import re
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,7 +35,9 @@ from src.services.subtitle_timeline import merge_subtitles as _merge_subtitles
 from src.services.video_quality_metrics import temporal_sample_evidence_error, video_boundary_continuity, video_candidate_metrics
 from src.services.sequence_plan import build_sequence_contexts
 from src.services.subtitle_generator import get_subtitle_generator
-from src.services.subtitle_quality_service import assess_subtitle_timeline
+from src.services.subtitle_quality_service import (
+    assess_subtitle_timeline, matches_dialogue, parse_srt, reading_units_per_second,
+)
 from src.tasks.audio_tasks import has_spoken_dialogue
 from src.services.dialogue_voice_binding import expected_voice_binding, voice_binding_error
 from src.tasks.video_tasks import _apply_audio_quality_contract
@@ -783,14 +784,12 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations
         except (OSError, UnicodeError) as exc:
             failed.append(f"{scene.scene_number}: cannot read subtitle: {exc}")
             continue
-        if not _srt_has_timing(content):
-            failed.append(f"{scene.scene_number}: subtitle has no valid SRT timing")
-            continue
-        subtitle_issue = _subtitle_readability_issue(content)
+        cues, issues = parse_srt(content)
+        subtitle_issue = _cue_issue(cues, issues)
         if subtitle_issue:
             failed.append(f"{scene.scene_number}: {subtitle_issue}")
             continue
-        if not _subtitle_matches_dialogue(content, scene.dialogue or ""):
+        if not matches_dialogue(cues, scene.dialogue or ""):
             failed.append(f"{scene.scene_number}: subtitle text does not cover spoken dialogue")
             continue
         quality_path = existing_subtitle_quality_report_path(subtitle_path)
@@ -802,6 +801,9 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations
         except (OSError, ValueError) as exc:
             failed.append(f"{scene.scene_number}: invalid subtitle quality report: {exc}")
             continue
+        if not isinstance(quality_report, dict):
+            failed.append(f"{scene.scene_number}: invalid subtitle quality report")
+            continue
         if quality_report.get("status") != "passed":
             failed.append(
                 f"{scene.scene_number}: subtitle quality report status="
@@ -809,7 +811,7 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations
             )
             continue
         expected_text = quality_report.get("expected_text")
-        if not isinstance(expected_text, str) or not expected_text.strip() or not _subtitle_matches_dialogue(content, expected_text):
+        if not isinstance(expected_text, str) or not expected_text.strip() or not matches_dialogue(cues, expected_text):
             failed.append(f"{scene.scene_number}: subtitle quality report is stale for current dialogue")
             continue
         reported_hash = quality_report.get("subtitle_sha256")
@@ -822,20 +824,29 @@ def _require_scene_subtitles(scenes: list[Scene], video_composer=None, durations
                     or quality_report["source_audio_sha256"] != file_hash(Path(scene.audio_path))):
                 failed.append(f"{scene.scene_number}: subtitle timing belongs to different dialogue audio")
                 continue
-        subtitle_duration = quality_report.get("total_duration_seconds")
-        if (
-            video_composer is not None
-            and scene.video_path
-            and isinstance(subtitle_duration, (int, float))
-        ):
+        # A report may predate duration/count fields. The signed SRT is the
+        # source of truth even for those reports, including the exact last cue.
+        subtitle_duration = cues[-1].end_ms / 1000
+        declared = quality_report.get("total_duration_seconds", subtitle_duration)
+        counts = [quality_report.get(key, len(cues)) for key in ("entry_count", "generated_cue_count")]
+        if (quality_report.get("issues", []) != []
+                or any(type(count) is not int or count != len(cues) for count in counts)
+                or type(declared) not in (int, float) or not math.isfinite(declared)
+                or abs(declared - subtitle_duration) > 0.001):
+            failed.append(f"{scene.scene_number}: subtitle quality report contradicts current timeline")
+            continue
+        if video_composer is not None and scene.video_path:
             try:
-                video_duration = durations[scene.id] if durations else float(video_composer._get_duration(scene.video_path))
-            except (OSError, TypeError, ValueError):
+                video_duration = float(durations[scene.id] if durations is not None
+                                       else video_composer._get_duration(scene.video_path))
+            except (OSError, TypeError, ValueError, KeyError, OverflowError):
                 video_duration = 0.0
-            if video_duration > 0 and float(subtitle_duration) > video_duration + (1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)):
+            if not math.isfinite(video_duration) or video_duration <= 0:
+                failed.append(f"{scene.scene_number}: cannot verify video duration for subtitle")
+            elif subtitle_duration > video_duration + (1.0 / max(int(settings.GENERATION_VIDEO_OUTPUT_FPS), 1)):
                 failed.append(
                     f"{scene.scene_number}: subtitle timeline exceeds video duration "
-                    f"subtitle={float(subtitle_duration):.3f}s, video={video_duration:.3f}s"
+                    f"subtitle={subtitle_duration:.3f}s, video={video_duration:.3f}s"
                 )
     if missing:
         raise ValueError("Missing subtitle for spoken-dialogue scenes: " + ", ".join(missing))
@@ -883,61 +894,24 @@ def _require_audio_video_duration_alignment(
     return segments
 
 
-def _srt_has_timing(content: str) -> bool:
-    return bool(re.search(r"\d{2}:\d{2}:\d{2},\d{3}\s+-->\s+\d{2}:\d{2}:\d{2},\d{3}", content))
-
-
-def _subtitle_readability_issue(content: str) -> str | None:
-    """Reject overlapping or too-fast subtitle cues before final composition."""
-    cues = []
-    timing_pattern = re.compile(
-        r"(?P<start>\d{2}:\d{2}:\d{2},\d{3})\s+-->\s+(?P<end>\d{2}:\d{2}:\d{2},\d{3})"
-    )
-    for block in re.split(r"\n\s*\n", content.strip()):
-        match = timing_pattern.search(block)
-        if not match:
-            continue
-        start = _srt_timestamp_seconds(match.group("start"))
-        end = _srt_timestamp_seconds(match.group("end"))
-        text = " ".join(
-            line.strip() for line in block[match.end():].splitlines() if line.strip()
-        )
-        if end <= start:
-            return "subtitle cue has non-positive duration"
-        units = sum(1.0 if "\u3400" <= char <= "\u9fff" else 0.5 for char in text if not char.isspace())
-        if units / (end - start) > float(settings.SUBTITLE_MAX_READING_UNITS_PER_SECOND):
-            return "subtitle reading speed is too fast"
-        cues.append((start, end))
-    for previous, current in zip(cues, cues[1:]):
-        if current[0] < previous[1] - 1e-3:
-            return "subtitle cues overlap"
+def _cue_issue(cues, issues) -> str | None:
+    if issues:
+        return {
+            "overlap": "subtitle cues overlap",
+            "non_positive_duration": "subtitle cue has non-positive duration",
+        }.get(issues[0]["code"], "subtitle has no valid SRT timing or text")
+    if any(reading_units_per_second(cue) > settings.SUBTITLE_MAX_READING_UNITS_PER_SECOND for cue in cues):
+        return "subtitle reading speed is too fast"
     return None
 
 
-def _srt_timestamp_seconds(value: str) -> float:
-    hours, minutes, remainder = value.split(":", 2)
-    seconds, milliseconds = remainder.split(",", 1)
-    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(milliseconds) / 1000
+def _subtitle_readability_issue(content: str) -> str | None:
+    return _cue_issue(*parse_srt(content))
 
 
 def _subtitle_matches_dialogue(content: str, dialogue: str) -> bool:
-    dialogue_text = _normalize_subtitle_text(dialogue)
-    subtitle_lines = []
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.isdigit() or "-->" in stripped:
-            continue
-        subtitle_lines.append(stripped)
-    subtitle_text = _normalize_subtitle_text("".join(subtitle_lines))
-    if not dialogue_text:
-        return True
-    if not subtitle_text:
-        return False
-    return dialogue_text == subtitle_text
-
-
-def _normalize_subtitle_text(text: str) -> str:
-    return re.sub(r"[\s,，.。!！?？:：;；\"'“”‘’、…-]+", "", text or "").lower()
+    cues, issues = parse_srt(content)
+    return not issues and matches_dialogue(cues, dialogue)
 
 
 def _final_video_review_error(report: dict) -> str | None:
@@ -1492,6 +1466,9 @@ def _final_rendered_subtitle_visual_audit(final_video_path: str) -> dict | None:
         return None
     try:
         timeline = assess_subtitle_timeline(subtitle_path.read_text(encoding="utf-8"))
+        if timeline["status"] != "passed":
+            return {"status": "unavailable", "error": "Merged subtitle timeline failed validation",
+                    "issues": timeline["issues"]}
         segments = [
             ASRSegment(
                 start=float(entry["start"]),

@@ -1,9 +1,13 @@
 """Apply the composition clock to subtitle cues without a queue or database."""
 
-import re
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+from src.config import settings
+from src.services.subtitle_quality_service import (
+    SubtitleCue, cue_readable, format_srt_ms, matches_dialogue, parse_srt,
+)
 from src.services.composition_timeline import SceneTiming, build_composition_timeline
 from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 from src.utils.logger import get_logger
@@ -28,10 +32,10 @@ def merge_subtitles(
         scenes: 分镜列表
     """
 
-    merged_subtitles = []
-    subtitle_index = 1
+    merged: list[SubtitleCue] = []
 
     fallback_subtitle_paths = iter(subtitle_paths or [])
+    aligned_paths = len(subtitle_paths or []) == len(scenes)
     use_scene_subtitle_paths = any(_scene_subtitle_path(scene) for scene in scenes)
     if timeline is None:
         timeline = build_composition_timeline(
@@ -46,45 +50,47 @@ def merge_subtitles(
         line = getattr(scene, "dialogue", ...)
         if line is None or (isinstance(line, str) and line.strip().lower() in NO_DIALOGUE_MARKERS):
             continue
-        current_time_offset = timeline[scene_index].audio_start
+        timing = timeline[scene_index]
+        offset = round(timing.audio_start * 1000)
         subtitle_path = _scene_subtitle_path(scene)
         if not subtitle_path and not use_scene_subtitle_paths:
-            subtitle_path = next(fallback_subtitle_paths, None)
+            subtitle_path = subtitle_paths[scene_index] if aligned_paths else next(fallback_subtitle_paths, None)
+        if not subtitle_path:
+            if isinstance(line, str):
+                raise ValueError(f"Scene {scene_index + 1}: missing subtitle for dialogue")
+            continue
+        cues, issues = parse_srt(Path(subtitle_path).read_text(encoding="utf-8"))
+        if issues:
+            raise ValueError(f"Scene {scene_index + 1}: invalid subtitle timeline ({issues[0]['code']})")
+        if isinstance(line, str) and not matches_dialogue(cues, line):
+            raise ValueError(f"Scene {scene_index + 1}: subtitle text changed before merge")
 
-        if subtitle_path:
-            # 读取字幕文件
-            with open(subtitle_path, "r", encoding="utf-8") as f:
-                content = f.read()
+        # A pre-lap or dissolve can start the next line before the outgoing
+        # caption ends. The incoming dialogue keeps its actual audio onset.
+        incoming = offset + cues[0].start_ms
+        if merged and incoming < merged[-1].end_ms:
+            outgoing = replace(merged[-1], end_ms=incoming)
+            if outgoing.end_ms <= outgoing.start_ms:
+                raise ValueError(f"Scene {scene_index + 1}: transition would erase a subtitle")
+            if not cue_readable(outgoing, settings.SUBTITLE_MAX_READING_UNITS_PER_SECOND):
+                raise ValueError(f"Scene {scene_index + 1}: transition makes subtitle reading speed too fast")
+            merged[-1] = outgoing
+        end = round(timing.end * 1000)
+        for cue in cues:
+            shifted = SubtitleCue(len(merged) + 1, offset + cue.start_ms, offset + cue.end_ms, cue.text)
+            if shifted.end_ms > end:
+                if (shifted.end_ms - end > round(1000 / max(1, settings.GENERATION_VIDEO_OUTPUT_FPS))
+                        or shifted.start_ms >= end):
+                    raise ValueError(f"Scene {scene_index + 1}: subtitle timeline exceeds video duration")
+                shifted = replace(shifted, end_ms=end)
+                if not cue_readable(shifted, settings.SUBTITLE_MAX_READING_UNITS_PER_SECOND):
+                    raise ValueError(f"Scene {scene_index + 1}: trimmed subtitle reading speed too fast")
+            merged.append(shifted)
 
-            # 解析字幕条目
-            entries = re.split(r"\n\n+", content.strip())
-
-            for entry in entries:
-                lines = entry.strip().split("\n")
-                if len(lines) < 3:
-                    continue
-
-                # 解析时间轴
-                time_line = lines[1]
-                match = re.match(r"(\d{2}:\d{2}:\d{2},\d{3}) --> (\d{2}:\d{2}:\d{2},\d{3})", time_line)
-                if not match:
-                    continue
-
-                start_time = _parse_srt_time(match.group(1))
-                end_time = _parse_srt_time(match.group(2))
-
-                # 调整时间偏移
-                new_start_time = start_time + current_time_offset
-                new_end_time = end_time + current_time_offset
-
-                # 重新格式化
-                new_entry = f"{subtitle_index}\n"
-                new_entry += f"{_format_srt_time(new_start_time)} --> {_format_srt_time(new_end_time)}\n"
-                new_entry += "\n".join(lines[2:])
-
-                merged_subtitles.append(new_entry)
-                subtitle_index += 1
-
+    merged_subtitles = [
+        f"{cue.index}\n{format_srt_ms(cue.start_ms)} --> {format_srt_ms(cue.end_ms)}\n{cue.text}"
+        for cue in merged
+    ]
 
     # Publish the merged timeline atomically so a failed composition never
     # exposes a truncated or partially shifted subtitle file.
@@ -132,43 +138,3 @@ def _scene_composition_duration(scene, video_composer=None) -> float:
                 exc,
             )
     return 0.0
-
-
-def _parse_srt_time(time_str: str) -> float:
-    """
-    解析 SRT 时间格式为秒数
-
-    Args:
-        time_str: SRT 时间字符串（HH:MM:SS,mmm）
-
-    Returns:
-        float: 秒数
-    """
-    match = re.match(r"(\d{2}):(\d{2}):(\d{2}),(\d{3})", time_str)
-    if not match:
-        return 0.0
-
-    hours = int(match.group(1))
-    minutes = int(match.group(2))
-    seconds = int(match.group(3))
-    milliseconds = int(match.group(4))
-
-    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0
-
-
-def _format_srt_time(seconds: float) -> str:
-    """
-    格式化秒数为 SRT 时间格式
-
-    Args:
-        seconds: 秒数
-
-    Returns:
-        str: SRT 时间字符串（HH:MM:SS,mmm）
-    """
-    total_milliseconds = max(0, int(round(float(seconds) * 1000)))
-    hours, remainder = divmod(total_milliseconds, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    secs, milliseconds = divmod(remainder, 1_000)
-
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"

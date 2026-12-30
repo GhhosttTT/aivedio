@@ -61,7 +61,7 @@ def test_generate_srt_writes_expected_timing(tmp_path):
     )
 
     content = Path(srt).read_text(encoding="utf-8")
-    assert "00:00:00,200 --> 00:00:01,399" in content
+    assert "00:00:00,200 --> 00:00:01,400" in content
     assert "第一句 First line" in content
 
 
