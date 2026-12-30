@@ -2380,7 +2380,6 @@ def test_character_asset_pack_freeze_clears_readiness_asset_pack_blocker(setup, 
 def test_character_turnaround_album_freeze_clears_readiness_blocker(setup):
     client, db, path = setup
     from src.services.character_identity_service import CharacterIdentityService
-    from src.services.character_turnaround_album import PRODUCTION_TURNAROUND_VIEWS
 
     project = db.query(Project).filter(Project.id == 1).one()
     scene = db.query(Scene).filter(Scene.project_id == 1).one()
@@ -2578,7 +2577,12 @@ def test_reference_upload_and_signed_media_access(setup):
     mov_media = client.get("/api/projects/1/media-url", params={"path": str(mov_path)})
     assert mov_media.status_code == 200, mov_media.text
     assert client.get(mov_media.json()["url"]).content == b"mov-preview"
+    from src.services.generation_review import file_hash
+    pinned = {"path": str(mov_path), "expected_sha256": file_hash(mov_path)}
+    assert client.get("/api/projects/1/media-url", params=pinned).status_code == 200
     mov_path.write_bytes(b"mov-changed")
+    assert client.get("/api/projects/1/media-url", params=pinned).status_code == 409
+    assert client.get("/api/projects/1/media-url", params={**pinned, "expected_sha256": "bad"}).status_code == 422
     assert client.get(mov_media.json()["url"] + "&download=true").status_code == 409
     refreshed = client.get("/api/projects/1/media-url", params={"path": str(mov_path)})
     assert client.get(refreshed.json()["url"]).content == b"mov-changed"

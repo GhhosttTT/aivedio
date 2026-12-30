@@ -1,4 +1,5 @@
 """Offline, project-scoped editing of generated takes. No production status changes."""
+import hashlib
 import json
 import os
 import re
@@ -12,7 +13,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.services.generation_review import file_hash
 from src.utils.atomic_json import json_update_lock, write_json_atomic
+from src.utils.media_publication import publish_artifacts
 
 BASE = Path(__file__).resolve().parents[2]
 VOICE = BASE / "models/local-narration/zh_CN-huayan-medium.onnx"
@@ -23,6 +26,7 @@ RENDER = threading.Lock()
 class Beat(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     take: str = Field(min_length=1, max_length=120)
+    video_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     start: float = Field(default=0, ge=0, le=30)
     seconds: float | None = Field(default=None, ge=.4, le=30)
     line: str = Field(default="", max_length=48, pattern=r"^[^{}\\\r\n]*$")
@@ -43,7 +47,11 @@ def sources(folder, clips):
     if takes.is_dir() and takes.resolve() == takes:
         for path in sorted(takes.glob("*.mp4"))[:80]:
             if path.resolve() == path and path.is_file() and re.fullmatch(r"[\w-]{1,90}\.mp4", path.name):
-                rows.append({"take": path.name, "title": path.stem, "path": str(path)})
+                try:
+                    digest = file_hash(path)
+                except OSError:
+                    continue
+                rows.append({"take": path.name, "title": path.stem, "path": str(path), "video_sha256": digest})
     for clip in clips:
         path = Path(clip["path"])
         if path.parent == folder and re.fullmatch(r"scene_\d+_[\da-fA-F-]{36}\.mp4", path.name):
@@ -57,11 +65,22 @@ def attach_edits(clips):
         if not re.fullmatch(r"edit-[a-f0-9]{32}\.mp4", path.name):
             continue
         sidecar = path.with_suffix(".mp4.json")
+        clip.pop("edit", None)
         try:
-            if sidecar.resolve() == sidecar and sidecar.stat().st_size <= 64000:
-                clip["edit"] = Cut.model_validate_json(sidecar.read_bytes()).model_dump()
+            if sidecar.resolve() != sidecar or sidecar.stat().st_size > 64000:
+                raise ValueError("Invalid edit metadata")
+            data = sidecar.read_bytes()
+            if "cut_sha256" in clip and (
+                hashlib.sha256(data).hexdigest() != clip["cut_sha256"]
+                or file_hash(path) != clip.get("video_sha256")
+            ):
+                raise ValueError("Edit no longer matches its reel")
+            clip["edit"] = Cut.model_validate_json(data).model_dump()
         except (OSError, ValueError, RuntimeError):
-            continue
+            if "cut_sha256" in clip:
+                clip["note"] = "剪辑记录或视频已变更，已暂停重新剪辑"
+                clip.pop("chapters", None)
+                clip.pop("video_sha256", None)
 
 
 def clip_frames(shot, length, number):
@@ -105,8 +124,6 @@ def subtitle_lines(text: str, width: int = 14) -> str:
 
 
 def render(folder, takes, cut, *, expected_scenes=()):
-    from src.services.generation_review import file_hash
-
     files = {row["take"]: Path(row["path"]) for row in takes}
     hashes = {row["take"]: row.get("video_sha256") for row in takes}
     selected = {shot.take for shot in cut.shots}
@@ -124,11 +141,14 @@ def render(folder, takes, cut, *, expected_scenes=()):
             path = files.get(shot.take)
             if not path or path.resolve() != path or not path.is_file() or not path.is_relative_to(folder):
                 raise ValueError(f"第 {i} 镜素材已失效，请重新选择")
+            digest = hashes[shot.take] or file_hash(path)
+            if shot.video_sha256 is not None and shot.video_sha256 != digest:
+                raise ValueError(f"第 {i} 镜素材已变更，请刷新后重新选择")
             if shot.take not in snapshots:
                 import shutil
 
+                hashes[shot.take] = digest
                 snapshot = work / f"input-{i}.mp4"
-                digest = hashes[shot.take] or file_hash(path)
                 shutil.copyfile(path, snapshot)
                 if file_hash(snapshot) != digest:
                     raise ValueError(f"第 {i} 镜素材已变更，请刷新后重新选择")
@@ -219,11 +239,25 @@ def render(folder, takes, cut, *, expected_scenes=()):
             if index.resolve() != index:
                 raise ValueError("试拍目录异常")
             items = json.loads(index.read_text("utf8")) if index.exists() else []
-            if not isinstance(items,list) or len(items)>=50 or len(json.dumps([entry]+items,ensure_ascii=False,indent=2).encode())>255000:
+            # Bind even legacy requests to the exact snapshots used for this export.
+            saved = cut.model_dump()
+            for shot in saved["shots"]:
+                shot["video_sha256"] = hashes[shot["take"]]
+            staged_cut = work / "cut.json"
+            write_json_atomic(staged_cut, saved)
+            entry["video_sha256"] = file_hash(work / "final.mp4")
+            entry["cut_sha256"] = file_hash(staged_cut)
+            if (not isinstance(items, list) or len(items) >= 50
+                    or len(json.dumps([entry] + items, ensure_ascii=False, indent=2).encode()) > 255000):
                 raise ValueError("试拍目录已满，原片已保留")
-            write_json_atomic(folder/(name+".json"),cut.model_dump())
-            (work/"final.mp4").rename(folder/name)
-            write_json_atomic(index,[entry]+items)
+            video, sidecar = folder / name, folder / (name + ".json")
+            if any(path.exists() or path.is_symlink() for path in (video, sidecar)):
+                raise ValueError("副本文件名冲突，请重试")
+            publish_artifacts(
+                [(staged_cut, sidecar), (work / "final.mp4", video)],
+                finalize=lambda: write_json_atomic(index, [entry] + items),
+                description="preview edit",
+            )
         return str(folder/name)
 
 

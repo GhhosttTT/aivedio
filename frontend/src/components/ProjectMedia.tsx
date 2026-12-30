@@ -1,15 +1,15 @@
 import { useEffect, useState } from 'react';
 import { projectApi, errorText } from '../api/client';
 
-export function useMediaUrl(projectId: number, path?: string | null) {
+export function useMediaUrl(projectId: number, path?: string | null, expectedSha256?: string) {
     const [url, setUrl] = useState('');
     const [error, setError] = useState('');
     useEffect(() => {
         let active = true;
         setUrl(''); setError('');
-        if (path) projectApi.mediaUrl(projectId, path).then(value => { if (active) setUrl(value); }).catch(e => { if (active) setError(errorText(e)); });
+        if (path) projectApi.mediaUrl(projectId, path, false, expectedSha256).then(value => { if (active) setUrl(value); }).catch(e => { if (active) setError(errorText(e)); });
         return () => { active = false; };
-    }, [projectId, path]);
+    }, [projectId, path, expectedSha256]);
     return { url, error };
 }
 

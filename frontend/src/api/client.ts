@@ -29,11 +29,11 @@ apiClient.interceptors.request.use((config) => {
 
 // Share simultaneous reads only. Never retain signed links or retry writes.
 const pendingLinks = new Map<string, Promise<{url: string}>>();
-function mediaLink(id: number, path: string) {
-    const key = JSON.stringify([localStorage.getItem('auth_token'), id, path]);
+function mediaLink(id: number, path: string, expectedSha256?: string) {
+    const key = JSON.stringify([localStorage.getItem('auth_token'), id, path, expectedSha256]);
     const pending = pendingLinks.get(key);
     if (pending) return pending;
-    const request = apiClient.get<any, {url: string}>(`/projects/${id}/media-url`, {params: {path}})
+    const request = apiClient.get<any, {url: string}>(`/projects/${id}/media-url`, {params: {path, expected_sha256: expectedSha256}})
         .finally(() => pendingLinks.delete(key));
     pendingLinks.set(key, request);
     return request;
@@ -201,7 +201,7 @@ export const projectApi = {
             required_engine_capabilities: string[];
         }>;
     }>(`/projects/${id}/scenes/${scene}/decompose`, {dry_run: dryRun}),
-    mediaUrl: async (id: number, path: string, download = false) => { const data = await mediaLink(id, path); const url = new URL(data.url, apiOrigin); if (download) url.searchParams.set('download', 'true'); return url.href; },
+    mediaUrl: async (id: number, path: string, download = false, expectedSha256?: string) => { const data = await mediaLink(id, path, expectedSha256); const url = new URL(data.url, apiOrigin); if (download) url.searchParams.set('download', 'true'); return url.href; },
     startScenePreview: async (id: number, scene: number, request?: {
         signature_version: number; revision: string; only_missing: boolean;
     }): Promise<{preview_token: string; status: string; reused?: boolean}> =>

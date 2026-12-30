@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { apiClient, errorText } from '../api/client';
 import { useMediaUrl } from '../components/ProjectMedia';
 
-export type Take = {trim_warning?: string; trim_frames?: [number, number]; take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
-type Beat = {take: string; line: string; voice: string; start?: number; seconds?: number | null};
+export type Take = {video_sha256?: string; trim_warning?: string; trim_frames?: [number, number]; take: string; title: string; path: string; line?: string; number?: number; speaker?: string; voice?: string};
+type Beat = {take: string; video_sha256?: string | null; line: string; voice: string; start?: number; seconds?: number | null};
 export type Cut = {title: string; shots: Beat[]};
 
-function TakeVideo({id, path, shot}: {id: number; path: string; shot: Beat}) {
-    const {url, error} = useMediaUrl(id, path);
+function TakeVideo({id, path, shot, digest}: {id: number; path: string; shot: Beat; digest?: string}) {
+    const {url, error} = useMediaUrl(id, path, digest);
     const ref = useRef<HTMLVideoElement>(null);
     const start = shot.start ?? 0;
     const end = shot.seconds ? start + shot.seconds : Infinity;
@@ -30,10 +30,10 @@ function TakeVideo({id, path, shot}: {id: number; path: string; shot: Beat}) {
         }}/> : null;
 }
 
-export default function PreviewEditor({id, takes, initial, close}: {
-    id: number; takes: Take[]; initial?: Cut; close: (path?: string) => void;
+export default function PreviewEditor({id, takes, initial, close, onBusy}: {
+    id: number; takes: Take[]; initial?: Cut; onBusy?: (busy: boolean) => void; close: (path?: string) => void;
 }) {
-    const blank = (t: Take) => ({take: t.take, line: t.line || '', voice: t.voice || 'natural'});
+    const blank = (t: Take) => ({take: t.take, video_sha256: t.video_sha256, line: t.line || '', voice: t.voice || 'natural'});
     const [title, setTitle] = useState(initial ? initial.title.slice(0,45) + ' · 新版' : '');
     const [shots, setShots] = useState<Beat[]>(() => {
         if (initial) return initial.shots;
@@ -49,8 +49,19 @@ export default function PreviewEditor({id, takes, initial, close}: {
     const [current, select] = useState(0);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
-    const video = takes.find(t => t.take === shots[current]?.take);
+    const byTake = new Map(takes.map(t => [t.take, t]));
+    const video = byTake.get(shots[current]?.take);
+    const issues = shots.map(shot => {
+        const take = byTake.get(shot.take);
+        if (!take) return '素材已失效，请重新选择或移除';
+        if (!take.video_sha256) return '素材版本不可用，请刷新素材列表';
+        if (!shot.video_sha256) return '旧剪辑未记录素材版本，请预览后确认';
+        if (shot.video_sha256 !== take.video_sha256) return '同名素材已被替换，请核对画面和剪点';
+        return '';
+    });
+    const blocked = issues.some(Boolean);
     function update(i: number, values: Partial<Beat>) {
+        setError('');
         setShots(shots.map((s,j) => j === i ? {...s,...values} : s));
         select(i);
     }
@@ -61,22 +72,33 @@ export default function PreviewEditor({id, takes, initial, close}: {
         select(to);
     }
     async function submit() {
+        if (blocked || busy) return;
         setBusy(true);
+        onBusy?.(true);
         setError('');
         try {
             const result = await apiClient.post<unknown,{path:string}>(`/projects/${id}/local-previews/edit`,
                 {title, shots},{timeout: 600000});
             close(result.path);
         } catch(e) {setError(errorText(e)); setBusy(false);}
+        finally {onBusy?.(false);}
     }
     return <div className="cut-layout">
-        <aside className="local-preview-screen">{video && <TakeVideo key={video.path} id={id} path={video.path} shot={shots[current]}/>}</aside>
+        <aside className="local-preview-screen">{video && <TakeVideo key={video.path + video.video_sha256} id={id} path={video.path} digest={video.video_sha256} shot={shots[current]}/>}</aside>
         <section>
             <fieldset disabled={busy}>
                 <div className="wb-row wb-between"><h2>剪辑试拍 · {shots.length} 镜</h2>
                     <button className="wb-button" onClick={() => close()}>返回列表</button></div>
                 <input value={title} maxLength={50} aria-label="片名" placeholder="输入片名" onChange={e=>setTitle(e.target.value)}/>
                 <p className="wb-muted">点击镜号预览。导出竖屏副本，原声替换为画外配音，空白台词保持静音。</p>
+                {blocked && <div className="wb-alert" role="alert">
+                    <p>请核对第 {issues.flatMap((issue, i) => issue ? [i + 1] : []).join('、')} 镜，再合成副本。</p>
+                    {issues[current] ? <div>第 {current + 1} 镜 · {issues[current]}
+                        {video?.video_sha256 && <button className="wb-button" onClick={() => {
+                            update(current, {video_sha256: video.video_sha256});
+                        }}>使用当前版本，保留剪点</button>}
+                    </div> : <button className="wb-button" onClick={() => select(issues.findIndex(Boolean))}>定位待核对镜头</button>}
+                </div>}
                 {video?.trim_warning && <p className="wb-alert" role="alert">{video.trim_warning}</p>}
                 {video?.trim_frames && <button className="wb-button" onClick={()=>{
                     const [start,end] = video.trim_frames!;
@@ -88,7 +110,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
                         <select aria-label={`第${i+1}镜素材`} value={s.take} onChange={e=>{
                             const next = takes.find(t=>t.take===e.target.value)!;
                             const prev = takes.find(t=>t.take===s.take);
-                            update(i,{take:next.take,voice:s.voice===(prev?.voice||'natural') ? next.voice||'natural' : s.voice,start:0,seconds:null,line:s.line===(prev?.line||'') ? next.line||'' : s.line});
+                            update(i,{take:next.take,video_sha256:next.video_sha256,voice:s.voice===(prev?.voice||'natural') ? next.voice||'natural' : s.voice,start:0,seconds:null,line:s.line===(prev?.line||'') ? next.line||'' : s.line});
                         }}>
                             {!takes.some(t=>t.take===s.take) && <option value={s.take}>素材已失效</option>}
                             {takes.map((t,k)=><option key={t.take} value={t.take}>{t.title}{t.speaker ? ' · '+t.speaker : ''}{t.trim_warning ? ' · 需裁剪' : t.take.startsWith('scene/') ?
@@ -120,7 +142,7 @@ export default function PreviewEditor({id, takes, initial, close}: {
                     <button className="wb-button" disabled={!takes.length || shots.length>=30} onClick={()=>{
                         setShots([...shots,blank(takes[0])]);select(shots.length);
                     }}>添加镜头</button>
-                    <button className="wb-button cut-save" disabled={!title.trim() || !shots.length} onClick={submit}>
+                    <button className="wb-button cut-save" disabled={blocked || !title.trim() || !shots.length} onClick={submit}>
                         {busy ? '正在合成…' : '合成并保存副本'}</button>
                 </div>
             </fieldset>

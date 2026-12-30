@@ -46,6 +46,18 @@ describe('project reads', () => {
         expect(get).toHaveBeenCalledTimes(2);
     });
 
+    it('pins media links to the requested take even when the path is shared', async () => {
+        const { apiClient, projectApi } = await loadClient();
+        const get = vi.spyOn(apiClient, 'get').mockResolvedValue({url: '/media/clip'});
+        const first = 'a'.repeat(64);
+        const second = 'b'.repeat(64);
+        await Promise.all([projectApi.mediaUrl(6, 'clip', false, first),
+            projectApi.mediaUrl(6, 'clip', true, first), projectApi.mediaUrl(6, 'clip', false, second)]);
+        expect(get).toHaveBeenCalledTimes(2);
+        expect(get).toHaveBeenCalledWith('/projects/6/media-url', {params: {path: 'clip', expected_sha256: first}});
+        expect(get).toHaveBeenCalledWith('/projects/6/media-url', {params: {path: 'clip', expected_sha256: second}});
+    });
+
     it('retries a short rate limit once for a read and never repeats a submission', async () => {
         const {apiClient} = await loadClient();
         const fail = vi.fn(async (config: any) => {

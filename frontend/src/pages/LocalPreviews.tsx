@@ -16,14 +16,14 @@ interface PreviewCatalog {
     takes: Take[];
     scene_count: number;
     inventory: SceneStatus[];
-    clips: {title: string; note: string; path: string; modified_at: number; edit?: Cut; chapters?: {title: string; seconds: number}[]}[];
+    clips: {title: string; note: string; path: string; modified_at: number; video_sha256?: string; edit?: Cut; chapters?: {title: string; seconds: number}[]}[];
 }
 
 function TrialPlayer({projectId, clip, retry}: {
     projectId: number; clip: PreviewCatalog['clips'][number]; retry: () => void;
 }) {
     const video = useRef<HTMLVideoElement>(null);
-    const {url, error} = useMediaUrl(projectId, clip.path);
+    const {url, error} = useMediaUrl(projectId, clip.path, clip.video_sha256);
     const [position, setPosition] = useState(0);
     const [failed, setFailed] = useState(false);
     if (error || failed) return <div role="alert">
@@ -57,6 +57,7 @@ export function LocalPreviews() {
 
 function ProjectPreviews({id}: {id: number}) {
     const [data, setData] = useState<PreviewCatalog>();
+    const [editingBusy, setEditingBusy] = useState(false);
     const [active, setActive] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(true);
@@ -111,8 +112,8 @@ function ProjectPreviews({id}: {id: number}) {
             {!editing && data?.takes?.some(t=>!t.take.startsWith('scene/')) &&
                 <button className="wb-button" onClick={()=>setEditing('takes')}>素材剪辑</button>}
             {!editing && clip?.edit && <button className="wb-button cut-save" onClick={()=>setEditing('edit')}>重新剪辑</button>}
-            <button className="wb-button" disabled={loading || !!editing} onClick={() => refresh(x => x + 1)}>
-                <RefreshCw size={16} className={loading ? 'animate-spin' : ''}/>刷新
+            <button className="wb-button" disabled={loading || editingBusy} onClick={() => refresh(x => x + 1)}>
+                <RefreshCw size={16} className={loading ? 'animate-spin' : ''}/>{editing ? '刷新素材，保留剪辑' : '刷新'}
             </button>
         </header>
         {error && <p className="wb-alert" role="alert">{error}</p>}
@@ -127,12 +128,13 @@ function ProjectPreviews({id}: {id: number}) {
                 if (path) setActive(path);
                 refresh(x=>x+1);
             }}/>}</div>
-        {editing && data ? <PreviewEditor id={Number(id)} takes={data.takes.filter(t=>editing==='edit' ||
+        {editing && data ? <PreviewEditor id={Number(id)} onBusy={setEditingBusy} takes={data.takes.filter(t=>editing==='edit' ||
             t.take.startsWith('scene/') === (editing==='script'))} initial={editing==='edit'?clip?.edit:undefined} close={path=>{
             setEditing('');
+            setEditingBusy(false);
             if (path) {setActive(path); refresh(x=>x+1);}
         }}/> : clip && data ? <div className="local-preview-grid">
-            <TrialPlayer key={clip.path + playerRevision} projectId={Number(id)} clip={clip} retry={() => setPlayerRevision(x => x + 1)}/>
+            <TrialPlayer key={clip.path + (clip.video_sha256 || '') + playerRevision} projectId={Number(id)} clip={clip} retry={() => setPlayerRevision(x => x + 1)}/>
             <section>
                 <h2>{clip.title}</h2>
                 <p className="wb-muted">{clip.note}</p>

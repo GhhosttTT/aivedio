@@ -79,7 +79,10 @@ def preview_catalog(project_dir: Path, scenes: dict[int, int], *, include_edits:
                 continue
             name = item.get("file")
             if isinstance(name, str) and not name.startswith("scene_") and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}\.mp4", name):
+                previous = len(clips)
                 add(folder / name, str(item.get("title") or name), str(item.get("note") or ""), item.get("chapters"))
+                if len(clips) > previous and ("cut_sha256" in item or "video_sha256" in item):
+                    clips[-1].update(cut_sha256=item.get("cut_sha256"), video_sha256=item.get("video_sha256"))
     split = len(clips)
     for path in folder.glob("scene_*.mp4"):
         match = re.fullmatch(r"scene_(\d{1,18})_[\da-fA-F-]{36}\.mp4", path.name)
@@ -275,6 +278,7 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             record = stats[sid]
             try:
                 take["video_sha256"] = file_hash(path)
+                by_path[str(path)]["video_sha256"] = take["video_sha256"]
                 state, reason = preview_take_status(path, record["signature"], take=take)
             except OSError:
                 state, reason = "unverified", "试拍文件暂时不可读"

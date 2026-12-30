@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from src.services.generation_review import file_hash
 from src.services.preview_editor import Cut, render, RENDER, attach_edits
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -76,20 +76,24 @@ def edit_preview(project_id: int, cut: Cut, user=Depends(get_current_user), db: 
                                expected_scenes=[item["number"] for item in inventory])}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise HTTPException(500, "本地合成失败，请检查视频素材、FFmpeg 和配音环境") from exc
     finally:
         RENDER.release()
 
 
 @router.get("/projects/{project_id}/media-url")
-def media_url(project_id: int, path: str, user=Depends(get_current_user), db: Session = Depends(get_db_session)):
+def media_url(project_id: int, path: str, user=Depends(get_current_user), db: Session = Depends(get_db_session),
+              expected_sha256: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
     project = db.query(Project).filter(Project.id == project_id, Project.user_id == user.id).first()
     if project is None:
         raise HTTPException(404, "项目不存在")
     candidate = project_file(project_id, path)
+    digest = file_hash(candidate)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise HTTPException(409, "素材版本已变更，请刷新并重新选择")
     token = create_access_token({"kind": "media", "project_id": project_id, "path": str(candidate),
-                                 "sha256": file_hash(candidate)}, timedelta(minutes=30))
+                                 "sha256": digest}, timedelta(minutes=30))
     return {"url": f"/api/media?token={token}"}
 
 
