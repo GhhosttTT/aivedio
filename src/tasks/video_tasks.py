@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from math import ceil, gcd, isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from src.services.scene_context import current_scene
@@ -1528,35 +1529,47 @@ def _render_local_preview(self, project_id: int, scene_id: int, scene_signature:
         self.update_state(state="PROGRESS", meta={"stage": "rendering"})
         destination = trial_path(project_id, scene_id, self.request.id)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        generator = _ComfyVideoGenerator(scene, shot_plan=plan)
-        generator.local_preview = True
-        try:
-            result = generator.generate_video(
-                image_path=opening, output_path=str(destination), num_frames=plan.num_frames,
-                fps=plan.fps, motion_bucket_id=plan.motion_bucket_id,
-                noise_aug_strength=plan.noise_aug_strength,
-            )
-        finally:
+        from src.services.local_previews import TrialChromaRejected, TrialVideoRejected, record_preview, validate_trial_video
+        with TemporaryDirectory(dir=destination.parent, prefix=".trial-") as workspace:
+            staged = Path(workspace) / destination.name
+            generator = _ComfyVideoGenerator(scene, shot_plan=plan)
+            generator.local_preview = True
             try:
-                generator.release_generation_resources()
-            except Exception as exc:
-                logger.warning("Could not release ComfyUI preview resources: {}", exc)
-        db.expire_all()
-        current = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).first()
-        if not current or _preview_scene_signature(current) != scene_signature:
-            raise ValueError("分镜或关键帧已更新，本次预览已过期")
-        if Path(result).resolve() != destination.resolve() or not destination.is_file():
-            raise ValueError("试拍视频未写入当前项目")
-        from src.services.local_previews import TrialChromaRejected, record_preview, validate_trial_video
-        try:
-            validate_trial_video(destination)
-        except ValueError as exc:
-            record_preview(destination, scene_signature, rejection=str(exc),
-                           trimmable=isinstance(exc, TrialChromaRejected),
-                           trim_frames=exc.trim_frames if isinstance(exc, TrialChromaRejected) else None)
-            raise
-        record_preview(destination, scene_signature)
-        return {"video_path": result, "scene_id": scene_id, "reviewed": False}
+                result = generator.generate_video(
+                    image_path=opening, output_path=str(staged), num_frames=plan.num_frames,
+                    fps=plan.fps, motion_bucket_id=plan.motion_bucket_id,
+                    noise_aug_strength=plan.noise_aug_strength,
+                )
+            finally:
+                try:
+                    generator.release_generation_resources()
+                except Exception as exc:
+                    logger.warning("Could not release ComfyUI preview resources: {}", exc)
+            if Path(result).resolve() != staged or staged.is_symlink() or not staged.is_file() or not staged.stat().st_size:
+                raise ValueError("试拍视频未写入当前项目")
+            digest = file_hash(staged)
+            rejection = None
+            try:
+                validate_trial_video(staged)
+            except TrialVideoRejected as exc:
+                rejection = exc
+            db.expire_all()
+            current = db.query(Scene).filter(Scene.id == scene_id, Scene.project_id == project_id).first()
+            if not current or _preview_scene_signature(current) != scene_signature:
+                raise ValueError("分镜或关键帧已更新，本次预览已过期")
+            if staged.is_symlink() or file_hash(staged) != digest:
+                raise ValueError("试拍视频在检查期间发生变化，请重试")
+            record_preview(staged, scene_signature, rejection=str(rejection) if rejection else "",
+                           trimmable=isinstance(rejection, TrialChromaRejected),
+                           trim_frames=rejection.trim_frames if isinstance(rejection, TrialChromaRejected) else None)
+            # A catalog reader discovers a take by MP4 name. Publish the sidecar first.
+            publish_artifacts([
+                (staged.with_suffix(".source.json"), destination.with_suffix(".source.json")),
+                (staged, destination),
+            ], description="inspected preview")
+            if rejection:
+                raise rejection
+        return {"video_path": str(destination), "scene_id": scene_id, "reviewed": False}
     finally:
         db.close()
 
