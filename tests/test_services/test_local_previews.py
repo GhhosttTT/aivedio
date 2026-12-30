@@ -240,3 +240,80 @@ def test_batch_reservation_ignores_reels_and_takes_from_other_scenes(tmp_path, m
     assert jobs.reserve(7, 1, "sig", only_missing=True) == (job, False)
     with pytest.raises(jobs.PreviewConflict, match="已有试拍记录"):
         jobs.reserve(7, 12, "sig", only_missing=True)
+
+
+@pytest.mark.parametrize("bad", [
+    {"until": float("inf")}, {"until": float("nan")}, {"until": True}, {"until": -2},
+    {"state": "unknown"}, {"signature": []}, {"signature": ""}, {"worker_lock": "yes"},
+])
+def test_invalid_reservation_cannot_grant_or_permanently_block_a_render(tmp_path, monkeypatch, bad):
+    from src.services import preview_jobs as jobs
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    path = jobs.receipt(1, 2)
+    path.parent.mkdir(parents=True)
+    job = {"job_id": str(uuid4()), "until": jobs.time.time() + 90, "state": "queued", "signature": "sig"}
+    path.write_text(json.dumps({**job, **bad}))
+    with pytest.raises(jobs.PreviewConflict):
+        jobs.read_receipt(path)
+
+
+def test_live_render_cannot_be_reclaimed_even_after_its_deadline(tmp_path, monkeypatch):
+    from src.services import preview_jobs as jobs
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    job, _ = jobs.reserve(7, 1, "sig", False)
+    with jobs.worker_claim(7, 1, job, "sig") as granted:
+        assert granted
+        now = jobs.time.time()
+        monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now + jobs.RUN_SECONDS + 1))
+        assert jobs.reserve(7, 1, "sig", False) == (job, False)
+        assert jobs.current_job(7, 1)["state"] == "running"
+        with pytest.raises(jobs.PreviewConflict):
+            jobs.reserve(7, 1, "new", False)
+        with jobs.worker_claim(7, 1, job, "sig") as duplicate:
+            assert not duplicate
+    assert jobs.current_job(7, 1)["state"] == "failed"
+    assert jobs.reserve(7, 1, "sig", False)[1]
+
+
+def test_real_worker_exit_releases_the_scene_immediately(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from src.services import preview_jobs as jobs
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    job, _ = jobs.reserve(7, 1, "sig", False)
+    worker = subprocess.run([sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+from src.services import preview_jobs as jobs
+jobs.storage_manager.base_path = Path(sys.argv[1])
+with jobs.worker_claim(7, 1, sys.argv[2], "sig") as granted:
+    assert granted
+    os._exit(42)
+""", str(tmp_path), job], timeout=20, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert worker.returncode == 42
+    assert jobs.read_receipt(jobs.receipt(7, 1))["state"] == "running"
+    new_job, submitted = jobs.reserve(7, 1, "sig", False)
+    assert submitted and new_job != job
+    jobs.finish(7, 1, job, "failed")
+    assert jobs.current_job(7, 1)["job_id"] == new_job
+
+
+def test_finished_media_survives_worker_exit_before_receipt_commit(tmp_path, monkeypatch):
+    from src.services import preview_jobs as jobs
+    from src.services.local_previews import record_preview
+
+    monkeypatch.setattr(jobs.storage_manager, "base_path", tmp_path)
+    job, _ = jobs.reserve(1, 2, "sig", False)
+    with jobs.worker_claim(1, 2, job, "sig") as granted:
+        assert granted
+        path = jobs.trial_path(1, 2, job)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"approved by trial check")
+        record_preview(path, "sig")
+    assert jobs.current_job(1, 2)["state"] == "completed"
+    with pytest.raises(jobs.PreviewConflict, match="已有试拍"):
+        jobs.reserve(1, 2, "sig", True)

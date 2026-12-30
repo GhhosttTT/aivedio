@@ -2986,3 +2986,66 @@ def test_trial_frame_compares_saved_revision_before_and_after_generation(setup, 
     assert client.post(url, json={**manual, "frame_revision": revision()}).status_code == 409
     assert target.read_bytes() == first
     assert not list(target.parent.glob("draft-*.png"))
+
+
+@pytest.mark.parametrize("failure", ["offline", "pending", "stale-failure"])
+def test_managed_preview_keeps_live_worker_state_during_backend_outages(setup, monkeypatch, failure):
+    from src.services import preview_jobs
+    from src.tasks import video_tasks
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    frame = storage_manager.get_project_path(1) / "opening.png"
+    frame.write_bytes(b"opening")
+    scene.image_path = str(frame)
+    db.commit()
+    submit = Mock()
+    monkeypatch.setattr(video_tasks.preview_scene_video_task, "apply_async", submit)
+    result = Mock(return_value=SimpleNamespace(state="PENDING", result=None))
+    if failure == "offline":
+        result.side_effect = ConnectionError("connection lost")
+    if failure == "stale-failure":
+        result.return_value = SimpleNamespace(state="FAILURE", result=ValueError("old worker"))
+    monkeypatch.setattr("celery.result.AsyncResult", result)
+    url = "/api/projects/1/scenes/1/local-preview"
+    token = client.post(url).json()["preview_token"]
+    params = {"preview_token": token}
+    job_id = submit.call_args.kwargs["task_id"]
+    if failure == "offline":
+        assert client.get(url, params=params).json()["status"] == "queued"
+    with preview_jobs.worker_claim(1, scene.id, job_id, submit.call_args.kwargs["args"][2]) as granted:
+        assert granted
+        assert client.get(url, params=params).json()["status"] == "running"
+        reused = client.post(url).json()
+        assert reused["reused"] and reused["status"] == "running"
+        submit.assert_called_once()
+    assert client.get(url, params=params).json()["status"] == "failed"
+    assert client.post(url).json()["reused"] is False
+    assert submit.call_count == 2
+
+
+def test_preview_status_race_cannot_release_a_newly_claimed_worker(setup, monkeypatch):
+    from contextlib import ExitStack
+    from src.services import preview_jobs
+    from src.tasks import video_tasks
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    frame = storage_manager.get_project_path(1) / "opening.png"
+    frame.write_bytes(b"opening")
+    scene.image_path = str(frame)
+    db.commit()
+    submit = Mock()
+    monkeypatch.setattr(video_tasks.preview_scene_video_task, "apply_async", submit)
+    url = "/api/projects/1/scenes/1/local-preview"
+    token = client.post(url).json()["preview_token"]
+    task = submit.call_args.kwargs
+    with ExitStack() as locks:
+        def read_result(*args, **kwargs):
+            assert locks.enter_context(preview_jobs.worker_claim(1, scene.id, task["task_id"], task["args"][2]))
+            return SimpleNamespace(state="REVOKED", result="outdated backend")
+
+        monkeypatch.setattr("celery.result.AsyncResult", read_result)
+        assert client.get(url, params={"preview_token": token}).json()["status"] == "running"
+        assert client.post(url).json()["reused"]
+        submit.assert_called_once()

@@ -124,6 +124,11 @@ def start_local_scene_preview(project_id: int, scene_number: int,
             raise HTTPException(409, "分镜、首帧或服务版本已变化，请刷新后重新选择")
         job_id, submit = preview_jobs.reserve(project_id, scene.id, scene_signature,
                                               only_missing=bool(request and request.only_missing))
+        state = "queued"
+        if not submit:
+            job = preview_jobs.current_job(project_id, scene.id)
+            if job.get("job_id") == job_id and job.get("state") == "running":
+                state = "running"
     except (OSError, ValueError) as exc:
         raise HTTPException(409, str(exc)) from exc
     try:
@@ -141,7 +146,7 @@ def start_local_scene_preview(project_id: int, scene_number: int,
             preview_jobs.finish(project_id, scene.id, job_id, "failed", queued_only=True)
         logger.error("Local scene preview submission failed: {}", exc)
         raise HTTPException(503, "预览任务提交失败，请检查任务队列") from exc
-    return {"preview_token": token, "status": "queued", "reused": not submit}
+    return {"preview_token": token, "status": state, "reused": not submit}
 
 
 @router.get("/{project_id}/scenes/{scene_number}/local-preview")
@@ -169,14 +174,23 @@ def get_local_scene_preview(project_id: int, scene_number: int, preview_token: s
     import time
 
     job_id = payload["job_id"]
+    job = {}
     try:
         completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
         if completed:
             return completed
         if payload.get("managed"):
-            job = preview_jobs.read_receipt(preview_jobs.receipt(project_id, scene.id))
+            job = preview_jobs.current_job(project_id, scene.id)
             if job.get("job_id") != job_id:
                 return {"status": "failed", "error": "试拍任务已被替换，请刷新分镜记录"}
+            if job.get("signature") != payload["scene_signature"]:
+                return {"status": "failed", "error": "分镜已更新，请刷新试拍记录"}
+            if job["state"] == "running" and job.get("worker_lock"):
+                return {"status": "running"}
+            if job["state"] in {"completed", "failed"}:
+                completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
+                if completed:
+                    return completed
             if job["state"] == "completed":
                 return {"status": "failed", "error": "试拍文件或检查记录已失效，请刷新核对"}
             if job["state"] == "failed":
@@ -185,19 +199,36 @@ def get_local_scene_preview(project_id: int, scene_number: int, preview_token: s
                 return {"status": "failed", "error": "试拍任务超时，请核对队列后重试"}
     except (ValueError, OSError) as exc:
         raise HTTPException(409, "无法核对试拍任务和素材，请刷新后重试") from exc
-    result = AsyncResult(job_id, app=celery_app)
-    if result.state == "SUCCESS":
+    from celery.exceptions import BackendError
+    from kombu.exceptions import OperationalError
+    from redis.exceptions import RedisError
+    try:
+        result = AsyncResult(job_id, app=celery_app)
+        state = result.state
+        error = result.result if state in {"FAILURE", "REVOKED"} else None
+    except (OSError, BackendError, OperationalError, RedisError, RuntimeError) as exc:
+        if job:
+            return {"status": job["state"]}
+        raise HTTPException(503, "暂时无法连接试拍队列，请稍后重试") from exc
+    if state == "SUCCESS":
         # The worker publishes its receipt before returning to Celery.
         completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
         return completed or {"status": "failed", "error": "找不到与本次任务匹配的试拍记录"}
-    if result.state in {"FAILURE", "REVOKED"}:
+    if state in {"FAILURE", "REVOKED"}:
         from src.services.local_previews import TrialVideoRejected
-        error = result.result
-        if payload.get("managed"):
-            preview_jobs.finish(project_id, scene.id, job_id, "failed")
+        if job:
+            # A worker can claim the receipt while the remote result is read.
+            # Never release a live local render based on that older snapshot.
+            preview_jobs.finish(project_id, scene.id, job_id, "failed", queued_only=job["state"] == "queued")
+            latest = preview_jobs.current_job(project_id, scene.id)
+            if latest.get("job_id") == job_id and latest.get("state") == "running":
+                return {"status": "running"}
+            completed = preview_jobs.completed_take(project_id, scene.id, job_id, payload["scene_signature"])
+            if completed:
+                return completed
         return {"status": "failed", "error": str(error)[:500] or "预览生成失败",
                 "take_rejected": isinstance(error, TrialVideoRejected)}
-    return {"status": "running" if result.state in {"STARTED", "PROGRESS"} else "queued"}
+    return {"status": "running" if state in {"STARTED", "PROGRESS"} or job.get("state") == "running" else "queued"}
 
 
 def _video_version_signature(path: Path) -> str | None:

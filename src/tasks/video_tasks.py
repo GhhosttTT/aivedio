@@ -1489,17 +1489,18 @@ def preview_scene_video_task(self, project_id: int, scene_id: int, scene_signatu
     from src.services import preview_jobs
 
     job_id = self.request.id
-    if managed and not preview_jobs.claim(project_id, scene_id, job_id, scene_signature):
-        raise Ignore()
-    try:
-        result = _render_local_preview(self, project_id, scene_id, scene_signature)
-    except Exception:
-        if managed:
+    if not managed:
+        return _render_local_preview(self, project_id, scene_id, scene_signature)
+    with preview_jobs.worker_claim(project_id, scene_id, job_id, scene_signature) as granted:
+        if not granted:
+            raise Ignore()
+        try:
+            result = _render_local_preview(self, project_id, scene_id, scene_signature)
+        except Exception:
             preview_jobs.finish(project_id, scene_id, job_id, "failed")
-        raise
-    if managed:
+            raise
         preview_jobs.finish(project_id, scene_id, job_id, "completed")
-    return result
+        return result
 
 
 def _render_local_preview(self, project_id: int, scene_id: int, scene_signature: str) -> dict:
