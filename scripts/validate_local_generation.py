@@ -38,7 +38,10 @@ from src.services.video_engine_preflight import (
     preflight_production_video_engine,
     preflight_video_workflow,
 )
-from src.services.generation_review import GenerationReviewService, platform_video_score, write_report
+from src.services.generation_review import GenerationReviewService, is_valid_review_score, platform_video_score, write_report
+from src.services.video_review_validation import (
+    REQUIRED_BASELINE_GATES, baseline_gates_passed, gate_passed,
+)
 from src.services.generation_run_evidence import build_generation_run_evidence
 from src.services.generation_quality_scorecard import (
     MIN_COMMERCIAL_PRODUCTION_SCORE,
@@ -62,35 +65,6 @@ REQUIRED_SAMPLE_COVERAGE = {
     "prop_story_evidence": "story-critical prop readability shot",
     "stylized_generated_source": "stylized or fully generated source-look shot",
     "two_character_regional_identity": "two-character frame with independent regional identity references",
-}
-
-REQUIRED_BASELINE_GATES = {
-    "sufficient_temporal_samples",
-    "duration_close",
-    "fps_close",
-    "pixel_format_not_lower",
-    "resolution_not_lower",
-    "aspect_ratio_close",
-    "motion_not_static",
-    "sharpness_not_collapsed",
-    "exposure_close",
-    "brightness_stable",
-    "no_prolonged_static_run",
-    "no_prolonged_black_run",
-    "black_frame_ratio_acceptable",
-    "no_temporal_exposure_jumps",
-    "stable_motion_cadence",
-    "no_temporal_visual_resets",
-    "no_extreme_temporal_visual_reset",
-    "audio_presence_matches",
-    "audio_duration_close",
-    "audio_signal_usable",
-    "audio_not_clipped",
-    "audio_start_aligned",
-    "audio_level_close",
-    "audio_rms_close",
-    "visual_structure_reference_available",
-    "visual_structure_not_diverged",
 }
 
 REQUIRED_MANUAL_CASE_DIMENSIONS = {
@@ -579,81 +553,75 @@ def _manual_repair_queue(manual_review: dict | None, render_report: dict | None 
     return queue
 
 
+def _video_batches(report: dict | None) -> list[dict]:
+    batches = report.get("batches") if isinstance(report, dict) else None
+    if not isinstance(batches, list) or not batches:
+        return []
+    if any(not isinstance(batch, dict) or batch.get("error") or batch.get("status", "passed") != "passed"
+           or ("average" in batch and not is_valid_review_score(batch["average"])) for batch in batches):
+        return []
+    return batches
+
+
 def _review_low_dimensions(video_review_report: dict | None) -> list[str]:
-    low = []
-    if not isinstance(video_review_report, dict):
-        return low
-    for batch in video_review_report.get("batches", []):
-        review = batch.get("review", {})
-        for key, value in review.items():
-            if isinstance(value, dict) and value.get("score", 5) < 4:
-                low.append(key)
-    return sorted(set(low))
+    low = set()
+    batches = video_review_report.get("batches") if isinstance(video_review_report, dict) else None
+    for batch in batches if isinstance(batches, list) else ():
+        review = batch.get("review") if isinstance(batch, dict) else None
+        if isinstance(review, dict):
+            low.update(key for key, item in review.items() if isinstance(item, dict)
+                       and is_valid_review_score(item.get("score")) and item["score"] < 4)
+    return sorted(low)
 
 
 def _video_review_gate_scores(video_review_report: dict | None) -> dict[str, float]:
-    if not isinstance(video_review_report, dict):
-        return {}
-    scores: dict[str, list[float]] = {
-        "facial_identity": [],
-        "identity_consistency": [],
-        "temporal_consistency": [],
-    }
-    for batch in video_review_report.get("batches", []):
-        review = batch.get("review", {})
-        for key in scores:
-            value = review.get(key)
-            if isinstance(value, dict) and isinstance(value.get("score"), (int, float)):
-                scores[key].append(float(value["score"]))
-    return {key: min(values) for key, values in scores.items() if values}
+    batches = _video_batches(video_review_report)
+    result = {}
+    for key in ("facial_identity", "identity_consistency", "temporal_consistency"):
+        values = []
+        for batch in batches:
+            review = batch.get("review")
+            item = review.get(key) if isinstance(review, dict) else None
+            if not isinstance(item, dict) or not is_valid_review_score(item.get("score")):
+                break
+            values.append(float(item["score"]))
+        if values and len(values) == len(batches):
+            result[key] = min(values)
+    return result
 
 
 def _video_review_platform_score(video_review_report: dict | None) -> float | None:
-    if not isinstance(video_review_report, dict):
-        return None
     scores = []
-    for batch in video_review_report.get("batches", []):
-        if isinstance(batch.get("platform_score"), (int, float)):
-            scores.append(float(batch["platform_score"]))
-            continue
-        review = batch.get("review", {})
-        score = platform_video_score(review) if isinstance(review, dict) else None
-        if score is not None:
-            scores.append(score)
+    for batch in _video_batches(video_review_report):
+        score = batch.get("platform_score")
+        if "platform_score" not in batch and isinstance(batch.get("review"), dict):
+            score = platform_video_score(batch["review"])
+        if not is_valid_review_score(score):
+            return None
+        scores.append(float(score))
     return round(min(scores), 2) if scores else None
 
 
+def _video_gate_passed(report: dict | None, field: str, *, optional: bool = False) -> bool:
+    batches = _video_batches(report)
+    return bool(batches) and all(
+        (optional and field not in batch) or gate_passed(batch.get(field)) for batch in batches
+    )
+
+
 def _video_aesthetic_gates_passed(video_review_report: dict | None) -> bool:
-    if not isinstance(video_review_report, dict):
-        return False
-    batches = video_review_report.get("batches", [])
-    if not batches:
-        return False
-    for batch in batches:
-        gate = batch.get("video_aesthetic_gate") if isinstance(batch, dict) else None
-        if not isinstance(gate, dict) or gate.get("status") != "passed":
-            return False
-    return True
+    return _video_gate_passed(video_review_report, "video_aesthetic_gate")
 
 
 def _video_platform_reference_gates_passed(video_review_report: dict | None) -> bool:
-    if not isinstance(video_review_report, dict):
-        return False
-    batches = video_review_report.get("batches", [])
-    if not batches:
-        return False
-    for batch in batches:
-        gate = batch.get("platform_reference_gate") if isinstance(batch, dict) else None
-        if not isinstance(gate, dict) or gate.get("status") != "passed":
-            return False
-    return True
+    return _video_gate_passed(video_review_report, "platform_reference_gate")
 
 
 def _image_platform_reference_gates_passed(image_review_report: dict | None) -> bool:
-    if not isinstance(image_review_report, dict):
+    if not isinstance(image_review_report, dict) or image_review_report.get("error"):
         return False
     cases = image_review_report.get("cases", [])
-    if not cases:
+    if not isinstance(cases, list) or not cases:
         return False
     for case in cases:
         gate = case.get("platform_reference_gate") if isinstance(case, dict) else None
@@ -684,27 +652,11 @@ def _image_platform_reference_repair_queue(image_review_report: dict | None) -> 
 
 
 def _video_character_distinctiveness_gates_passed(video_review_report: dict | None) -> bool:
-    if not isinstance(video_review_report, dict):
-        return True
-    gates = [
-        batch.get("character_distinctiveness_gate")
-        for batch in video_review_report.get("batches", [])
-        if isinstance(batch, dict) and isinstance(batch.get("character_distinctiveness_gate"), dict)
-    ]
-    return all(gate.get("status") == "passed" for gate in gates)
+    return _video_gate_passed(video_review_report, "character_distinctiveness_gate", optional=True)
 
 
 def _video_performance_gates_passed(video_review_report: dict | None) -> bool:
-    if not isinstance(video_review_report, dict):
-        return False
-    batches = video_review_report.get("batches", [])
-    if not batches:
-        return False
-    for batch in batches:
-        gate = batch.get("video_performance_gate") if isinstance(batch, dict) else None
-        if not isinstance(gate, dict) or gate.get("status") != "passed":
-            return False
-    return True
+    return _video_gate_passed(video_review_report, "video_performance_gate")
 
 
 def render_motion_sample(output: Path, first_frame: Path, description: str, specification: dict,
@@ -1117,44 +1069,46 @@ def _composition_reviews(composition_reports: dict[str, dict]) -> list[dict]:
 
 
 def _composition_reviews_passed(composition_reviews: list[dict]) -> bool:
-    if not composition_reviews:
-        return True
     for review in composition_reviews:
-        if review.get("status") != "passed":
+        if (review.get("status") != "passed" or review.get("error")
+                or not is_valid_review_score(review.get("average"))
+                or review["average"] < settings.GENERATION_VIDEO_MIN_SCORE):
             return False
-        if float(review.get("average") or 0) < settings.GENERATION_VIDEO_MIN_SCORE:
-            return False
-        batches = review.get("batches") if isinstance(review.get("batches"), list) else []
+        batches = _video_batches(review)
         if not batches:
             return False
         for batch in batches:
-            if not isinstance(batch, dict) or batch.get("status") != "passed":
+            if batch.get("status") != "passed":
                 return False
-            batch_review = batch.get("review") if isinstance(batch.get("review"), dict) else {}
-            for key in ("facial_identity", "identity_consistency"):
-                value = batch_review.get(key)
-                if isinstance(value, dict) and float(value.get("score") or 0) < settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE:
+            modern = "rendered_edit" in review or "sampling_contract" in review
+            scores = batch.get("review")
+            if modern or "review" in batch:
+                if not isinstance(scores, dict):
                     return False
-            temporal = batch_review.get("temporal_consistency")
-            if isinstance(temporal, dict) and float(temporal.get("score") or 0) < settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE:
+                for key, floor in (("facial_identity", settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE),
+                                   ("identity_consistency", settings.GENERATION_VIDEO_IDENTITY_MIN_SCORE),
+                                   ("temporal_consistency", settings.GENERATION_VIDEO_TEMPORAL_MIN_SCORE)):
+                    item = scores.get(key)
+                    if not isinstance(item, dict) or not is_valid_review_score(item.get("score")) or item["score"] < floor:
+                        return False
+            if "platform_score" in batch and (not is_valid_review_score(batch["platform_score"])
+                                               or batch["platform_score"] < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE):
                 return False
-            platform_score = batch.get("platform_score")
-            if isinstance(platform_score, (int, float)) and platform_score < settings.GENERATION_VIDEO_PLATFORM_MIN_SCORE:
-                return False
-            if not _video_aesthetic_gates_passed({"batches": [batch]}):
-                return False
-            if not _video_character_distinctiveness_gates_passed({"batches": [batch]}):
-                return False
-            if not _video_performance_gates_passed({"batches": [batch]}):
-                return False
+            for key in ("video_aesthetic_gate", "video_performance_gate", "character_distinctiveness_gate",
+                        "platform_reference_gate", "episode_continuity_gate", "final_composition_finishing_gate"):
+                required = key in ("video_aesthetic_gate", "video_performance_gate") or (
+                    modern and key != "character_distinctiveness_gate"
+                )
+                if (required or key in batch) and not gate_passed(batch.get(key)):
+                    return False
     return True
 
 
 def _image_review_cases_passed(image_review_report: dict | None) -> bool:
-    if not isinstance(image_review_report, dict):
+    if not isinstance(image_review_report, dict) or image_review_report.get("error"):
         return False
     cases = image_review_report.get("cases", [])
-    if not cases:
+    if not isinstance(cases, list) or not cases:
         return False
     for case in cases:
         if not isinstance(case, dict) or case.get("status") != "passed":
@@ -1162,10 +1116,11 @@ def _image_review_cases_passed(image_review_report: dict | None) -> bool:
         review = case.get("review") if isinstance(case.get("review"), dict) else {}
         for key in ("facial_identity", "identity_consistency"):
             value = review.get(key)
-            if isinstance(value, dict) and float(value.get("score", 0)) < settings.GENERATION_IMAGE_IDENTITY_MIN_SCORE:
+            if isinstance(value, dict) and (not is_valid_review_score(value.get("score"))
+                                            or value["score"] < settings.GENERATION_IMAGE_IDENTITY_MIN_SCORE):
                 return False
         platform_score = case.get("platform_score")
-        if not isinstance(platform_score, (int, float)) or platform_score < settings.GENERATION_IMAGE_PLATFORM_MIN_SCORE:
+        if not is_valid_review_score(platform_score) or platform_score < settings.GENERATION_IMAGE_PLATFORM_MIN_SCORE:
             return False
         aesthetic_gate = case.get("platform_aesthetic_gate")
         if not isinstance(aesthetic_gate, dict) or aesthetic_gate.get("status") != "passed":
@@ -1271,11 +1226,8 @@ def _baseline_contact_sheet_present(baseline_report: dict | None, output: Path) 
 
 def _baseline_comparison_passed(baseline_report: dict | None, output: Path) -> bool:
     """Require the same objective evidence used by the delivery API gate."""
-    if not isinstance(baseline_report, dict) or baseline_report.get("status") != "passed":
+    if not baseline_gates_passed(baseline_report):
         return False
-    gates = baseline_report.get("gates")
-    score = baseline_report.get("score")
-    minimum_score = baseline_report.get("min_score")
     candidate_path = Path(str(baseline_report.get("candidate_video_path") or ""))
     baseline_path = Path(str(baseline_report.get("baseline_video_path") or ""))
     provenance_passed = (
@@ -1284,17 +1236,7 @@ def _baseline_comparison_passed(baseline_report: dict | None, output: Path) -> b
         and baseline_report.get("candidate_sha256") == _sha256(candidate_path)
         and baseline_report.get("baseline_sha256") == _sha256(baseline_path)
     )
-    return bool(
-        baseline_report.get("kind") == "seed_dance_baseline_comparison"
-        and isinstance(gates, dict)
-        and REQUIRED_BASELINE_GATES.issubset(gates)
-        and all(gates.get(name) is True for name in REQUIRED_BASELINE_GATES)
-        and isinstance(score, (int, float))
-        and isinstance(minimum_score, (int, float))
-        and score >= minimum_score
-        and _baseline_contact_sheet_present(baseline_report, output)
-        and provenance_passed
-    )
+    return provenance_passed and _baseline_contact_sheet_present(baseline_report, output)
 
 
 def _sha256(path: Path) -> str:
@@ -1329,9 +1271,9 @@ def _dimension_scores(item: dict) -> dict[str, float]:
         return {}
     scores: dict[str, float] = {}
     for key, value in raw.items():
-        if isinstance(value, (int, float)):
+        if is_valid_review_score(value):
             scores[str(key)] = float(value)
-        elif isinstance(value, dict) and isinstance(value.get("score"), (int, float)):
+        elif isinstance(value, dict) and is_valid_review_score(value.get("score")):
             scores[str(key)] = float(value["score"])
     return scores
 
@@ -1458,7 +1400,7 @@ def _calibration_recommendations(manual_cases: list[dict], video_review_report: 
             "priority": "medium",
             "change": "Raise image candidates/refinement passes, strengthen negative prompts for hands/anatomy/artifacts, and keep the best image before video generation.",
         })
-    if any(case.get("score", 5) < 3 for case in manual_cases):
+    if any(is_valid_review_score(case.get("score")) and case["score"] < 3 for case in manual_cases):
         recommendations.append({
             "area": "shot_design",
             "priority": "high",
@@ -1594,10 +1536,13 @@ def summarize_validation(output: Path):
     checks["sample_coverage"] = _sample_coverage(render_report)
     checks["sample_coverage_passed"] = checks["sample_coverage"]["passed"]
     image_review_cases = image_review_report.get("cases", []) if isinstance(image_review_report, dict) else []
+    image_review_cases = image_review_cases if isinstance(image_review_cases, list) else []
     image_review_case_ids = _case_ids(image_review_cases)
     missing_image_review_case_ids = sorted(rendered_case_ids - image_review_case_ids)
     checks["image_review_present"] = bool(image_review_report)
-    checks["image_review_covers_rendered_cases"] = bool(rendered_case_ids) and not missing_image_review_case_ids
+    checks["image_review_covers_rendered_cases"] = (
+        bool(rendered_case_ids) and not missing_image_review_case_ids and len(image_review_cases) == len(image_review_case_ids)
+    )
     checks["image_review_missing_case_ids"] = missing_image_review_case_ids
     checks["image_review_passed"] = (
         _image_review_cases_passed(image_review_report)
@@ -1641,9 +1586,20 @@ def summarize_validation(output: Path):
     checks["local_engine_sample_coverage_passed"] = checks["local_engine_sample_coverage"]["passed"]
     checks["composition_review_count"] = len(composition_reviews)
     checks["composition_review_passed"] = _composition_reviews_passed(composition_reviews)
+    checks["video_review_matches_candidate"] = (
+        isinstance(video_review_report, dict)
+        and ("video_sha256" not in video_review_report or not baseline_comparison_report
+             or (isinstance(baseline_comparison_report, dict) and bool(video_review_report["video_sha256"])
+                 and video_review_report["video_sha256"] == baseline_comparison_report.get("candidate_sha256")))
+    )
     checks["video_review_passed"] = bool(
-        video_review_report
-        and video_review_report.get("status") == "passed"
+        isinstance(video_review_report, dict)
+        and video_review_report.get("status") == "passed" and not video_review_report.get("error")
+        and ("average" not in video_review_report or (
+            is_valid_review_score(video_review_report["average"])
+            and video_review_report["average"] >= settings.GENERATION_VIDEO_MIN_SCORE
+        ))
+        and checks["video_review_matches_candidate"]
         and checks["video_identity_gate_passed"]
         and checks["video_temporal_gate_passed"]
         and checks["video_platform_gate_passed"]
@@ -1664,6 +1620,9 @@ def summarize_validation(output: Path):
     # gates object in several test/legacy fixtures. Treat those as compatible
     # evidence, but fail closed for real comparison reports with an older gate
     # schema so stale validation cannot bypass the new acceptance criterion.
+    checks["baseline_missing_gates"] = sorted(
+        REQUIRED_BASELINE_GATES.difference(baseline_gates if isinstance(baseline_gates, dict) else ())
+    )
     checks["baseline_visual_structure_gate_present"] = (
         not isinstance(baseline_gates, dict)
         or "visual_structure_not_diverged" in baseline_gates
@@ -1672,6 +1631,8 @@ def summarize_validation(output: Path):
         baseline_comparison_report, output
     )
     manual_cases = manual_review.get("cases", []) if isinstance(manual_review, dict) else []
+    if not isinstance(manual_cases, list) or any(not isinstance(case, dict) for case in manual_cases):
+        manual_cases = []
     manual_clip = _manual_clip_review(manual_review)
     manual_case_ids = _case_ids(manual_cases)
     missing_manual_case_ids = sorted(rendered_case_ids - manual_case_ids)
@@ -1679,12 +1640,14 @@ def summarize_validation(output: Path):
     clip_dimension_review = _manual_dimension_review([manual_clip] if manual_clip else [], REQUIRED_MANUAL_CLIP_DIMENSIONS)
     clip_evidence_review = _manual_clip_evidence_review(manual_clip, output)
     checks["manual_review_present"] = bool(manual_cases)
-    checks["manual_review_covers_rendered_cases"] = bool(rendered_case_ids) and not missing_manual_case_ids
+    checks["manual_review_covers_rendered_cases"] = (
+        bool(rendered_case_ids) and not missing_manual_case_ids and len(manual_cases) == len(manual_case_ids)
+    )
     checks["manual_review_missing_case_ids"] = missing_manual_case_ids
     checks["manual_case_dimension_review"] = case_dimension_review
     checks["manual_case_dimension_review_passed"] = case_dimension_review["passed"]
     checks["manual_clip_review_present"] = bool(manual_clip)
-    checks["manual_clip_score"] = manual_clip.get("score") if manual_clip else None
+    checks["manual_clip_score"] = manual_clip["score"] if is_valid_review_score(manual_clip.get("score")) else None
     checks["manual_clip_dimension_review"] = clip_dimension_review
     checks["manual_clip_dimension_review_passed"] = clip_dimension_review["passed"]
     checks["manual_clip_evidence_review"] = clip_evidence_review
@@ -1692,7 +1655,7 @@ def summarize_validation(output: Path):
     checks["manual_clip_review_passed"] = bool(
         manual_clip
         and manual_clip.get("decision") == "accept"
-        and isinstance(manual_clip.get("score"), (int, float))
+        and is_valid_review_score(manual_clip.get("score"))
         and manual_clip.get("score") >= 4
         and manual_clip.get("watched_full_clip") is True
         and manual_clip.get("watched_seed_dance_contact_sheet") is True
@@ -1703,10 +1666,11 @@ def summarize_validation(output: Path):
     checks["manual_blocking_issues"] = manual_blocking_issues
     checks["manual_blocking_issues_passed"] = not manual_blocking_issues
     if manual_cases:
-        scores = [case.get("score", 0) for case in manual_cases]
+        scores = [case["score"] if is_valid_review_score(case.get("score")) else 0 for case in manual_cases]
         checks["manual_average_score"] = round(sum(scores) / len(scores), 2)
         checks["manual_min_score"] = min(scores)
-        failed_manual = [case for case in manual_cases if case.get("score", 0) < 4 or case.get("decision") == "reject"]
+        failed_manual = [case for case, score in zip(manual_cases, scores)
+                         if score < 4 or case.get("decision") != "accept"]
         checks["manual_review_passed"] = (
             not failed_manual
             and checks["manual_review_covers_rendered_cases"]
@@ -1778,6 +1742,8 @@ def summarize_validation(output: Path):
             "character-distinctiveness/performance gates; fix identity drift, same-face characters, flicker, temporal breaks, "
             "large Seed Dance reference gap, low commercial appeal, flat acting, missing video gates, or VLM setup."
         )
+    if video_review_report and not checks["video_review_matches_candidate"]:
+        report["action_items"].append("Run review-video and compare-baseline on the same candidate video.")
     if not checks["final_normalized_video_review_passed"]:
         report["action_items"].append(
             "Fix final normalized video review failures from production .quality.json reports before accepting sample quality."
@@ -2103,6 +2069,8 @@ def _manual_review_section(summary: dict, render_report: dict | None, manual_rev
     checks = summary.get("checks", {})
     rendered_cases = render_report.get("cases", []) if isinstance(render_report, dict) else []
     manual_cases = manual_review.get("cases", []) if isinstance(manual_review, dict) else []
+    if not isinstance(manual_cases, list) or any(not isinstance(case, dict) for case in manual_cases):
+        manual_cases = []
     manual_clip = _manual_clip_review(manual_review)
     manual_by_id = {str(case.get("id")): case for case in manual_cases if case.get("id") is not None}
     rendered_case_ids = [str(case.get("id")) for case in rendered_cases if case.get("id") is not None]

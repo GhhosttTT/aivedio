@@ -2323,3 +2323,63 @@ def test_source_selection_requires_its_own_normalized_clip(tmp_path):
     assert validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]
     clip.unlink()
     assert not validator.summarize_validation(tmp_path)["checks"]["final_normalized_video_review_passed"]
+
+
+def test_invalid_review_values_and_incomplete_batches_never_certify_a_candidate(tmp_path):
+    write_sample_reports(tmp_path)
+    report = passed_video_review()
+    path = tmp_path / "video_review.json"
+    write_json(path, {**report, "video_sha256": "wrong clip"})
+    assert not validator.summarize_validation(tmp_path)["checks"]["video_review_matches_candidate"]
+    write_json(path, {**report, "error": "partial failure"})
+    assert not validator.summarize_validation(tmp_path)["checks"]["video_review_passed"]
+    for invalid in (None, True, "5", 6, 1e100, float("nan"), float("inf")):
+        for field in ("facial_identity", "identity_consistency", "temporal_consistency", "platform_score"):
+            batch = passed_video_review()["batches"][0]
+            if field == "platform_score":
+                batch[field] = invalid
+            else:
+                batch["review"][field]["score"] = invalid
+            write_json(path, {"status": "passed", "batches": [*report["batches"], batch]})
+            assert not validator.summarize_validation(tmp_path)["checks"]["video_review_passed"], (field, invalid)
+    for batch in (None, {}, {"review": []}, {"status": "needs_review"}, {"error": "decode failed"}):
+        write_json(path, {"status": "passed", "batches": [*report["batches"], batch]})
+        assert not validator.summarize_validation(tmp_path)["checks"]["video_review_passed"]
+    for field in ("video_aesthetic_gate", "video_performance_gate", "platform_reference_gate",
+                  "character_distinctiveness_gate"):
+        evidence = passed_video_review()
+        evidence["batches"][0][field]["low"] = {"motion": 0}
+        write_json(path, evidence)
+        assert not validator.summarize_validation(tmp_path)["checks"]["video_review_passed"]
+
+
+def test_manual_review_needs_exactly_one_explicit_acceptance_per_case(tmp_path):
+    write_sample_reports(tmp_path)
+    manual = passed_manual_review(*PRODUCTION_CASE_IDS)
+    for value in ("pending", None, "reject"):
+        manual["cases"][0]["decision"] = value
+        write_json(tmp_path / "manual_review.json", manual)
+        assert not validator.summarize_validation(tmp_path)["checks"]["manual_review_passed"]
+    manual["cases"][0]["decision"] = "accept"
+    manual["cases"].append(manual["cases"][0])
+    write_json(tmp_path / "manual_review.json", manual)
+    assert not validator.summarize_validation(tmp_path)["checks"]["manual_review_passed"]
+    for value in (True, "5", None, 6, float("nan"), float("inf")):
+        for key in ("case", "clip", "dimension"):
+            manual = passed_manual_review(*PRODUCTION_CASE_IDS)
+            if key == "dimension":
+                manual["clip"]["dimension_scores"]["commercial_aesthetic"]["score"] = value
+            elif key == "case":
+                manual["cases"][0]["score"] = value
+            else:
+                manual["clip"]["score"] = value
+            write_json(tmp_path / "manual_review.json", manual)
+            assert not validator.summarize_validation(tmp_path)["checks"]["manual_review_passed"]
+
+
+def test_baseline_scores_must_be_finite_and_respect_export_floor(tmp_path):
+    good = passed_seed_dance_baseline(tmp_path)
+    assert validator._baseline_comparison_passed(good, tmp_path)
+    for patch in ({"min_score": True}, {"score": float("inf")}, {"min_score": 0, "score": 1},
+                  {"score": float("nan")}, {"score": 5.01}, {"error": "interrupted"}):
+        assert not validator._baseline_comparison_passed({**good, **patch}, tmp_path)

@@ -4,6 +4,48 @@ from src.config import settings
 from src.services.generation_review import is_valid_review_score
 
 
+REQUIRED_BASELINE_GATES = {
+    "sufficient_temporal_samples",
+    "duration_close",
+    "fps_close",
+    "pixel_format_not_lower",
+    "resolution_not_lower",
+    "aspect_ratio_close",
+    "motion_not_static",
+    "sharpness_not_collapsed",
+    "exposure_close",
+    "brightness_stable",
+    "no_prolonged_static_run",
+    "no_prolonged_black_run",
+    "black_frame_ratio_acceptable",
+    "no_temporal_exposure_jumps",
+    "stable_motion_cadence",
+    "no_temporal_visual_resets",
+    "no_extreme_temporal_visual_reset",
+    "audio_presence_matches",
+    "audio_duration_close",
+    "audio_signal_usable",
+    "audio_not_clipped",
+    "audio_start_aligned",
+    "audio_level_close",
+    "audio_rms_close",
+    "visual_structure_reference_available",
+    "visual_structure_not_diverged",
+}
+
+def baseline_gates_passed(report: object) -> bool:
+    """Reuse only complete objective comparisons meeting the same 4/5 floor as the exporter."""
+    if not isinstance(report, dict) or report.get("kind") != "seed_dance_baseline_comparison":
+        return False
+    gates, score, minimum = report.get("gates"), report.get("score"), report.get("min_score")
+    return (
+        report.get("status") == "passed" and not report.get("error")
+        and isinstance(gates, dict) and all(gates.get(key) is True for key in REQUIRED_BASELINE_GATES)
+        and is_valid_review_score(score) and is_valid_review_score(minimum)
+        and score >= minimum >= 4.0
+    )
+
+
 def gate_passed(gate: object, *, require_average: bool = False) -> bool:
     """Older sidecars only retained a status. Any included details must agree."""
     if not isinstance(gate, dict) or gate.get("status") != "passed":
