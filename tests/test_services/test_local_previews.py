@@ -458,3 +458,16 @@ def test_version_three_receipts_are_matched_without_rewriting_the_old_files(two_
     assert status()[1][0]["state"] == "outdated"
     assert json.loads(sidecar.read_text()) == prior
     assert old.read_bytes() == b"legacy frame"
+
+
+def test_inventory_cannot_approve_a_different_version_than_it_lists(tmp_path):
+    from src.services.generation_review import file_hash
+    from src.services.local_previews import preview_take_status, record_preview
+
+    path = tmp_path / "trial.mp4"
+    path.write_bytes(b"listed")
+    take = {"video_sha256": file_hash(path)}
+    path.write_bytes(b"replacement")
+    record_preview(path, "scene")
+    assert preview_take_status(path, "scene", take=take)[0] == "unverified"
+    assert preview_take_status(path, "scene", take={"video_sha256": file_hash(path)})[0] == "ready"

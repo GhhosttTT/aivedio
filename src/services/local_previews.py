@@ -249,8 +249,13 @@ def preview_take_status(path: Path, signature: str | None, *, take: dict | None 
                 return "incompatible", "试拍服务签名版本不一致"
             if not stored.get("video_sha256"):
                 return "unverified", "缺少试拍文件摘要"
-        if "video_sha256" in stored and stored["video_sha256"] != file_hash(path):
-            return "unverified", "视频已替换，原检查结果失效"
+        listed = take.get("video_sha256") if take is not None else None
+        if "video_sha256" in stored or listed is not None:
+            current = file_hash(path)
+            if listed is not None and current != listed:
+                return "unverified", "读取试拍列表时视频已变化，请刷新后核对"
+            if "video_sha256" in stored and stored["video_sha256"] != current:
+                return "unverified", "视频已替换，原检查结果失效"
         if stored.get("signature_version") == 3 and legacy_scene is not None and signature:
             # Version 3 bound the whole script. Accept only an exact original
             # match with intact media and retain any original rejection.
