@@ -3573,6 +3573,27 @@ def _video_audio_visual_score(candidate: dict) -> float:
     return float(score) if isinstance(score, (int, float)) else 0.0
 
 
+def _candidate_digest(path: str | Path) -> str | None:
+    try:
+        source = Path(path)
+        return file_hash(source) if source.is_file() and source.stat().st_size else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _copy_reviewed_candidate(source: Path, target: Path, digest: str) -> None:
+    """Verify the bytes actually copied, keeping an existing take intact on failure."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f".{target.name}.{uuid4().hex}.copy")
+    try:
+        shutil.copyfile(source, staged)
+        if _candidate_digest(staged) != digest:
+            raise ReviewError("Selected video changed while copying the reviewed candidate")
+        staged.replace(target)
+    finally:
+        remove_temporary_file(staged)
+
+
 def _select_best_video_candidate(
     candidates: list[dict],
     final_path: str,
@@ -3586,6 +3607,12 @@ def _select_best_video_candidate(
     reviewed, skipped = [], []
     for candidate in candidates:
         _validate_video_decision(candidate)
+        if candidate.get("status") in ("passed", "needs_review"):
+            digest = _candidate_digest(candidate.get("path"))
+            if not digest or candidate.get("reviewed_sha256", digest) != digest:
+                candidate.update(status="error", error="Video candidate missing or changed after review")
+            else:
+                candidate["reviewed_sha256"] = digest
         if candidate.get("status") not in ("passed", "needs_review"):
             skipped.append(candidate)
             continue
@@ -3705,9 +3732,9 @@ def _select_best_video_candidate(
             f"required={settings.GENERATION_VIDEO_MIN_SCORE}, gates={gate_scores}, "
             f"reason={report.get('error')}, report={report_path}"
         )
-    Path(final_path).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(best["path"], final_path)
+    _copy_reviewed_candidate(Path(best["path"]), Path(final_path), best["reviewed_sha256"])
     report["promoted_path"] = final_path
+    report["selected_sha256"] = best["reviewed_sha256"]
     report["generation_run_evidence"] = build_video_generation_evidence(report)
     if report["status"] != "passed":
         attach_repair_queue(report, "video")
@@ -3955,6 +3982,7 @@ def _generate_quality_video_candidates(
                         num_frames=metadata["requested_num_frames"],
                         fps=metadata["request_contract"]["fps"],
                     )
+                generated_candidate["source_sha256"] = _candidate_digest(generated_path)
                 candidate_metrics = video_candidate_metrics(generated_path)
                 duplicate_of = None
                 duplicate_distance = None
@@ -4028,6 +4056,7 @@ def _generate_quality_video_candidates(
                     # Append once so the normal review loop recomputes all evidence on the new file.
                     generated.append({**generated_candidate, "index": next_candidate_index,
                                       "path": result["output"], "technical_metrics": None,
+                                      "source_sha256": _candidate_digest(result["output"]),
                                       "provider_metadata": {**generated_candidate["provider_metadata"],
                                                             "face_repair_source": str(generated_path),
                                                             "video_sha256": file_hash(Path(result["output"]))}})
@@ -4060,8 +4089,15 @@ def _generate_quality_video_candidates(
                 review_path,
                 reference,
             )
+            if not isinstance(review, dict):
+                review = {"status": "error", "error": "Invalid candidate review response"}
             _validate_video_decision(review)
+            digest = generated_candidate["source_sha256"]
+            if (not digest or review.get("video_sha256", digest) != digest
+                    or _candidate_digest(generated_path) != digest):
+                review.update(status="error", error="Candidate changed during measurement or review")
             candidate = {
+                "reviewed_sha256": digest,
                 "index": index,
                 "pass": generated_candidate["pass"],
                 "path": generated_path,

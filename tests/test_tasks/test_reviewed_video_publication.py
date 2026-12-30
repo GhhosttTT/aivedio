@@ -351,3 +351,30 @@ def test_composition_rechecks_all_sampled_batches(monkeypatch, field):
     else:
         batch[field] = float("nan")
     assert composition_tasks._composition_review_error(report)
+
+
+def test_changed_highest_scoring_candidate_is_excluded_before_ranking(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "GENERATION_REQUIRE_VIDEO_REVIEW", False)
+    paths = [tmp_path / f"candidate-{idx}.mp4" for idx in range(2)]
+    candidates = []
+    for i, path in enumerate(paths):
+        path.write_bytes(f"take {i}".encode())
+        candidates.append({"index": i, "path": str(path), "reviewed_sha256": file_hash(path),
+                           "status": "passed", "average": 5 - i / 10, "technical_metrics": {"status": "available"}})
+    paths[0].write_bytes(b"concurrent render")
+    out = tmp_path / "selected.mp4"
+    _, report = tasks._select_best_video_candidate(candidates, str(out), tmp_path / "selected.quality.json")
+    assert out.read_bytes() == b"take 1"
+    assert report["selected_sha256"] == file_hash(out)
+    assert report["candidates"][-1]["status"] == "error"
+
+
+def test_candidate_replaced_during_copy_preserves_prior_take(tmp_path, monkeypatch):
+    source, target = tmp_path / "candidate.mp4", tmp_path / "old.mp4"
+    source.write_bytes(b"reviewed")
+    target.write_bytes(b"previous")
+    monkeypatch.setattr(tasks.shutil, "copyfile", lambda _, destination: Path(destination).write_bytes(b"unreviewed"))
+    with pytest.raises(ReviewError, match="changed while copying"):
+        tasks._copy_reviewed_candidate(source, target, file_hash(source))
+    assert target.read_bytes() == b"previous"
+    assert not list(tmp_path.glob("*.copy"))
