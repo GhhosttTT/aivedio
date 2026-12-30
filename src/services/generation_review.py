@@ -17,6 +17,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from src.config import settings
+from src.services.episode_review import episode_shots, window_scene
 from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 
 MIN_REVIEW_EVIDENCE_CHARS = 12
@@ -367,6 +368,9 @@ def platform_reference_gate(review: dict) -> dict | None:
 
 
 def _requires_character_distinctiveness(scene: dict) -> bool:
+    shots = scene.get("sequence_shots")
+    if shots and all("visible_names" in shot for shot in shots):
+        return any(len(shot["visible_names"]) >= 2 for shot in shots)
     visible = [
         item
         for item in scene.get("visible_characters", []) or []
@@ -439,6 +443,10 @@ def _performance_instruction(scene: dict) -> str:
     features = performance_features(scene)
     result = "For video_performance_scores assess " + ", ".join(features) + ". "
     plan = scene.get("shot_plan") if isinstance(scene, dict) else None
+    if isinstance(plan, dict) and plan.get("cut_boundary") is True:
+        return result + ("Compare the two sides of this planned cut. A transition_frames value above zero "
+                         "indicates a dissolve between the clean samples. Follow each shot's own cast and speaker. "
+                         "Judge spatial continuity and the change of action, without guessing lip sync. ")
     if isinstance(plan, dict) and plan.get("empty_insert") is True:
         return result + "Empty insert. Judge object or environmental motion. Flag any invented people. "
     if isinstance(plan, dict) and plan.get("offscreen_dialogue") is True:
@@ -655,6 +663,15 @@ def _video_review_windows(frames: list[dict], scene: dict, reference: str | None
             ([path], [{**label, "image_position": 0} for label in labels if label["image_position"] == i])
             for i, path in enumerate(paths)
         ]
+    if _requires_episode_continuity(scene) and scene.get("rendered_edit"):
+        # Adjacent pairs ensure the last clean frame before every cut is
+        # compared directly with the first clean frame after it.
+        for start in range(len(frames) - 1):
+            for refs, metadata in groups:
+                batch = [{**frame, "image_position": i}
+                         for i, frame in enumerate(frames[start:start + 2], start=len(refs))]
+                yield False, batch, [], metadata, refs + [item["path"] for item in batch]
+        return
     size = 2 if local else 3
     for start in range(0, len(frames), size):
         end = min(start + size, len(frames))
@@ -1045,6 +1062,17 @@ class LlamaCppReviewer:
                     "Use the structured scene identity and turnaround contract as the visual target; "
                     "do not treat diffusion prompt wording as evidence."
                 )
+        if schema is FrameReview and isinstance(payload, dict):
+            # Absolute paths and file signatures belong in the saved evidence,
+            # not in the local model's limited text and image context.
+            review_payload = dict(payload)
+            for key in ("frames", "temporal_context_frames"):
+                if isinstance(payload.get(key), list):
+                    review_payload[key] = [
+                        {name: frame[name] for name in ("index", "timestamp", "position", "scene_number",
+                                                        "image_position", "relative_time") if name in frame}
+                        for frame in payload[key]
+                    ]
         payload_text = json.dumps(review_payload, ensure_ascii=False)
         if images:
             content = [{"type": "text", "text": payload_text}]
@@ -1350,7 +1378,17 @@ class GenerationReviewService:
         try:
             path = Path(video)
             report["video_sha256"] = file_hash(path)
-            frames = self.sample_frames(path, report_path.with_suffix(""))
+            episode = _requires_episode_continuity(scene) and "rendered_edit" in scene
+            sequence = scene.get("sequence_shots") or []
+            if episode:
+                from src.services.review_frame_sampling import sample_episode_frames
+                edit = scene["rendered_edit"]
+                sequence = episode_shots(edit, scene.get("scenes"))
+                frames = sample_episode_frames(path, report_path.with_suffix(""), edit, sequence)
+                for frame in frames:
+                    frame["sha256"] = file_hash(Path(frame["path"]))
+            else:
+                frames = self.sample_frames(path, report_path.with_suffix(""))
             # Keep compatibility with custom samplers used by integrations/tests while
             # making the temporal contract explicit for every reviewer request.
             for index, frame in enumerate(frames):
@@ -1359,8 +1397,7 @@ class GenerationReviewService:
                     "position",
                     "opening" if index == 0 else "ending" if index == len(frames) - 1 else "middle",
                 )
-            sequence = scene.get("sequence_shots") or []
-            if sequence:
+            if sequence and not episode:
                 for frame in frames:
                     shot = next((item for item in sequence
                                  if item["start_seconds"] <= frame["timestamp"] < item["end_seconds"]), None)
@@ -1375,7 +1412,7 @@ class GenerationReviewService:
             if frames[-1].get("source_frame_count"):
                 covers_ending = frames[-1].get("source_frame_index") == frames[-1]["source_frame_count"] - 1
             report["sampling_contract"] = {
-                "strategy": "uniform_time_distributed",
+                "strategy": "rendered_shot_boundaries" if episode else "uniform_time_distributed",
                 "duration_seconds": duration,
                 "sample_count": len(frames),
                 "frame_indices_source": "sampler",
@@ -1383,6 +1420,11 @@ class GenerationReviewService:
                 "last_relative_time": frames[-1]["relative_time"],
                 "complete_clip_evidence": len(frames) >= 3 and frames[0]["relative_time"] <= 0.02 and covers_ending,
             }
+            if episode:
+                report["sampling_contract"].update({
+                    "shot_count": len(sequence), "boundary_count": len(sequence) - 1,
+                    "excluded_blend_frames": sum(shot["transition_frames"] for shot in sequence),
+                })
             batches = []
             report["batches"] = batches
             # Qwen2.5-VL 3B on a 3060 can reliably inspect a reference plus
@@ -1394,9 +1436,13 @@ class GenerationReviewService:
             local_vlm = isinstance(self.reviewer, LlamaCppReviewer)
             contract = scene.get("story_contract")
             windows = _video_review_windows(frames, scene, reference, local_vlm)
+            shots_by_number = {item["scene_number"]: item for item in sequence}
             for endpoints, batch, context_frames, reference_metadata, images in windows:
                 review_scene = scene
-                if local_vlm:
+                if sequence:
+                    numbers = list(dict.fromkeys(frame["scene_number"] for frame in batch))
+                    review_scene = window_scene(scene, [shots_by_number[number] for number in numbers])
+                if local_vlm and not sequence:
                     # Persist the complete scene contract in the report, but
                     # keep hashes and nested asset bibles out of the 4K VLM
                     # context so the model can actually inspect the frames.
@@ -1422,12 +1468,6 @@ class GenerationReviewService:
                             "required_engine_capabilities", "visible_character_count", "sequence_level", "multi_shot",
                             "offscreen_dialogue", "dialogue_speaker", "empty_insert",
                         ) if key in plan}
-                    if sequence:
-                        sampled_numbers = {frame["scene_number"] for frame in batch}
-                        review_scene["sequence_shots"] = [
-                            item for item in sequence if item["scene_number"] in sampled_numbers
-                        ]
-                        review_scene["scene_number"] = batch[0]["scene_number"]
                     review_scene["visible_characters"] = [
                         {
                             key: item.get(key)
@@ -1436,6 +1476,11 @@ class GenerationReviewService:
                         }
                         for item in (scene.get("visible_characters") or [])
                         if isinstance(item, dict)
+                    ]
+                if local_vlm and sequence:
+                    review_scene["visible_characters"] = [
+                        {"name": item["name"], "appearance": str(item.get("appearance") or "")[:160]}
+                        for item in review_scene["visible_characters"]
                     ]
                 review = self.reviewer.evaluate(
                     RUBRIC + "Review actual images for story match, composition, mobile short-drama aesthetic quality, "
@@ -1520,12 +1565,17 @@ class GenerationReviewService:
                     batch["platform_score"] = score
                 attach_video_aesthetic_gate(batch)
                 attach_platform_reference_gate(batch)
-                attach_video_character_distinctiveness_gate(batch, scene)
-                attach_video_performance_gate(batch, scene)
+                if sequence:
+                    batch["scene_numbers"] = numbers
+                scoring_scene = review_scene if sequence else scene
+                attach_video_character_distinctiveness_gate(batch, scoring_scene)
+                attach_video_performance_gate(batch, scoring_scene)
                 attach_episode_continuity_gate(batch, scene)
                 attach_final_composition_finishing_gate(batch, scene)
                 batches.append(batch)
             report["batches"] = batches
+            if any(frame.get("sha256") and file_hash(Path(frame["path"])) != frame["sha256"] for frame in frames):
+                raise ReviewError("Sample image changed during review")
             if file_hash(path) != report["video_sha256"]:
                 raise ReviewError("Video changed during sampled review")
             transition_ok = report.get("action_transition", {}).get("status", "passed") == "passed"
