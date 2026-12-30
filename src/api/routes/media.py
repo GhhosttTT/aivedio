@@ -1,6 +1,10 @@
 """Short-lived links to project-owned artifacts; no public storage directory."""
 from datetime import timedelta
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+
+from anyio import to_thread
 import subprocess
 from uuid import uuid4
 from pydantic import BaseModel, Field
@@ -97,6 +101,32 @@ def media_url(project_id: int, path: str, user=Depends(get_current_user), db: Se
     return {"url": f"/api/media?token={token}"}
 
 
+class _SignedMediaResponse(FileResponse):
+    """Keep verified bytes private until the last ASGI send, including on disconnect."""
+
+    def __init__(self, path: Path, digest: str, download: bool):
+        super().__init__(path, filename=path.name if download else None,
+                         headers={"Cache-Control": "private, no-cache", "ETag": f'"{digest}"'})
+        self.digest = digest
+
+    def _snapshot(self, destination: Path):
+        try:
+            shutil.copyfile(self.path, destination)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "文件不存在") from exc
+        if file_hash(destination) != self.digest:
+            raise HTTPException(409, "素材版本已变更，请刷新并重新获取链接")
+
+    async def __call__(self, scope, receive, send):
+        # FileResponse normally opens the path *after* sending headers.
+        # A path replacement or an in-place rewrite must not alter this response.
+        with TemporaryDirectory(prefix="signed-media-") as directory:
+            snapshot = Path(directory) / "media"
+            await to_thread.run_sync(self._snapshot, snapshot)
+            self.path = snapshot
+            await super().__call__(scope, receive, send)
+
+
 @router.get("/media")
 def read_media(token: str, download: bool = False):
     payload = decode_access_token(token)
@@ -116,8 +146,7 @@ def read_media(token: str, download: bool = False):
     candidate = project_file(project_id, payload["path"])
     if payload.get("sha256") != file_hash(candidate):
         raise HTTPException(409, "素材版本已变更，请刷新并重新获取链接")
-    return FileResponse(candidate, filename=candidate.name if download else None,
-                        headers={"Cache-Control": "private, no-cache"})
+    return _SignedMediaResponse(candidate, payload["sha256"], download)
 
 
 
