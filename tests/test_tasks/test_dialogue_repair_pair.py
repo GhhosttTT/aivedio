@@ -222,3 +222,112 @@ def test_unattested_official_candidate_keeps_previous_pair(repair_case,monkeypat
     monkeypatch.setattr(audio_tasks,"resolve_speaker_id",lambda *_:("Mia","fixture"))
     with pytest.raises(FileNotFoundError):run(repair_case)
     assert_old(repair_case)
+
+
+def normal_audio(case, text="Wait.", speaker="A", **kwargs):
+    _, (sid, pid, tid), *_ = case
+    return audio_tasks.generate_audio_task.run(sid, text, speaker, pid, tid, **kwargs)
+
+
+@pytest.mark.parametrize("change", ["cancel", "supersede", "wrong_line", "wrong_speaker", "empty_line"])
+def test_normal_audio_skips_obsolete_requests_before_tts(repair_case, change):
+    Session, (_, pid, tid), worker, *_ = repair_case
+    with Session() as db:
+        if change == "cancel":
+            db.get(Task, tid).status = TaskStatus.CANCELLED
+        if change == "supersede":
+            db.add(Task(project_id=pid, celery_task_id="later", total_steps=1))
+        db.commit()
+    with pytest.raises(Ignore if change in {"cancel", "supersede"} else ValueError):
+        normal_audio(repair_case, text={"wrong_line": "Go.", "empty_line": ""}.get(change, "Wait."),
+                     speaker="B" if change == "wrong_speaker" else "A")
+    worker.generate_speech.assert_not_called()
+    assert_old(repair_case)
+
+
+@pytest.mark.parametrize("change", ["cancel", "supersede", "text", "speaker", "emotion", "new_audio", "new_subtitle"])
+def test_normal_audio_late_result_preserves_current_take(repair_case, change):
+    import json
+
+    Session, (sid, pid, tid), worker, original, old_audio, old_srt = repair_case
+
+    def late(**kwargs):
+        result = original(**kwargs)
+        with Session() as db:
+            scene = db.get(Scene, sid)
+            if change == "cancel":
+                db.get(Task, tid).status = TaskStatus.CANCELLED
+            elif change == "supersede":
+                db.add(Task(project_id=pid, celery_task_id="later", total_steps=1))
+            elif change == "text":
+                scene.dialogue = "Go."
+            elif change == "speaker":
+                scene.character_name = "B"
+            elif change == "emotion":
+                db.get(Project, pid).script = json.dumps({"scenes": [{"scene_number": 1, "shot_spec": {
+                    "character_states": [{"character_name": "A", "emotion": "sad"}]}}]})
+            elif change == "new_audio":
+                scene.audio_path = "newer.mp3"
+            else:
+                scene.subtitle_path = "newer.srt"
+            db.commit()
+        return result
+
+    worker.generate_speech.side_effect = late
+    with pytest.raises(Ignore if change in {"cancel", "supersede"} else ValueError):
+        normal_audio(repair_case)
+    with Session() as db:
+        current = db.get(Scene, sid)
+        assert current.audio_path == ("newer.mp3" if change == "new_audio" else str(old_audio))
+        assert current.subtitle_path == ("newer.srt" if change == "new_subtitle" else str(old_srt))
+    assert old_audio.read_bytes() == b"previous accepted audio"
+    assert old_srt.read_bytes() == b"previous accepted subtitle"
+
+
+@pytest.mark.parametrize("change", ["bad_signal", "actor", "voice", "unexpected", "audio", "report", "commit"])
+def test_normal_audio_requires_inspected_recording_and_current_identity(repair_case, monkeypatch, change):
+    from src.database.models import Character
+
+    Session, (_, pid, _), worker, _, old_audio, _ = repair_case
+    if change == "bad_signal":
+        monkeypatch.setattr(audio_tasks, "_audio_signal_metrics", lambda *_: {"audio_signal_status": "near_silent"})
+    elif change == "actor":
+        with Session() as db:
+            db.add_all([Character(project_id=pid, name="A"), Character(project_id=pid, name="A")])
+            db.commit()
+    elif change == "voice":
+        monkeypatch.setattr(audio_tasks, "resolve_speaker_id", Mock(side_effect=[("A", "test"), ("B", "test")]))
+    elif change == "unexpected":
+        worker.generate_speech.side_effect = lambda **kwargs: str(old_audio)
+    elif change == "commit":
+        db = Session()
+        monkeypatch.setattr(db, "commit", Mock(side_effect=RuntimeError("commit failed")))
+        monkeypatch.setattr(audio_tasks, "get_db", lambda: iter([db]))
+    else:
+        original = audio_tasks.write_report
+
+        def replace(path, report):
+            original(path, report)
+            target = path if change == "report" else Path(report["audio_path"])
+            target.write_bytes(b"{}")
+
+        monkeypatch.setattr(audio_tasks, "write_report", replace)
+    with pytest.raises(RuntimeError if change == "commit" else ValueError):
+        normal_audio(repair_case)
+    if change == "actor":
+        worker.generate_speech.assert_not_called()
+    assert_old(repair_case)
+    assert not list(old_audio.parent.glob("scene_*"))
+
+
+def test_normal_audio_detaches_both_files_only_after_confirmed_silence(repair_case):
+    Session, (sid, _, _), worker, _, old_audio, old_srt = repair_case
+    with Session() as db:
+        db.get(Scene, sid).dialogue = "无对白"
+        db.commit()
+    assert normal_audio(repair_case, "无对白")["status"] == "skipped"
+    worker.generate_speech.assert_not_called()
+    with Session() as db:
+        scene = db.get(Scene, sid)
+        assert (scene.audio_path, scene.audio_duration, scene.subtitle_path) == (None, 0, None)
+    assert old_audio.is_file() and old_srt.is_file()

@@ -1,5 +1,5 @@
 import json
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -211,9 +211,14 @@ def test_generate_audio_task_marks_draft_fallback_audio_for_repair(tmp_path, mon
     monkeypatch.setattr(audio_tasks, "get_draft_media_service", lambda: FakeDraftMediaService())
     monkeypatch.setattr(audio_tasks, "_validate_audio_artifact", lambda actual, expected: 3.0)
 
-    scene = Mock(id=8, project_id=3, scene_number=8, audio_path=None, audio_duration=None, subtitle_path="old.srt")
-    db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = scene
+    scene = Mock(id=8, project_id=3, scene_number=8, dialogue="你为什么骗我", character_name="hero",
+                 shot_spec=None, audio_path=None, audio_duration=None, subtitle_path="old.srt")
+    db = MagicMock()
+    query = db.query.return_value.filter.return_value
+    query.first.return_value = scene
+    query.one_or_none.return_value = None
+    query.with_for_update.return_value.first.return_value = scene
+    query.update.return_value = 1
 
     def fake_get_db():
         yield db
@@ -235,9 +240,14 @@ def test_audio_task_report_uses_actual_requested_delivery(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     audio = tmp_path / "voice.mp3"
     audio.write_bytes(b"synthetic fixture")
-    scene = Mock(id=8, project_id=3, scene_number=8, audio_path=None, audio_duration=None, subtitle_path="old.srt")
-    db = Mock()
-    db.query.return_value.filter.return_value.first.return_value = scene
+    scene = Mock(id=8, project_id=3, scene_number=8, dialogue="Why?!", character_name="hero",
+                 shot_spec=None, audio_path=None, audio_duration=None, subtitle_path="old.srt")
+    db = MagicMock()
+    query = db.query.return_value.filter.return_value
+    query.first.return_value = scene
+    query.one_or_none.return_value = None
+    query.with_for_update.return_value.first.return_value = scene
+    query.update.return_value = 1
     monkeypatch.setattr(audio_tasks, "get_db", lambda: iter([db]))
     monkeypatch.setattr(audio_tasks.generate_audio_task, "update_state", Mock())
     monkeypatch.setattr(audio_tasks, "get_scene_audio_path", lambda *_: str(audio))

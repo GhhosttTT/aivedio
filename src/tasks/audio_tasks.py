@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy.exc import MultipleResultsFound
+
 from src.database.database import get_db
 from src.database.models import Character, Scene
 from src.services.draft_media_service import draft_fallback_enabled, get_draft_media_service
@@ -14,7 +16,7 @@ from src.services.dialogue_repair import (
     already_published, dialogue_snapshot, lock_dialogue_scene, prepare_repair_subtitle,
     require_current_dialogue, verify_dialogue_subtitle,
 )
-from src.services.generation_review import write_report
+from src.services.generation_review import file_hash, write_report
 from celery.exceptions import Ignore
 from src.services.character_service import get_character_manager
 from src.services.repair_queue import attach_repair_queue
@@ -25,7 +27,8 @@ from src.services.video_quality_metrics import _audio_signal_metrics
 from src.tasks.celery_app import celery_app
 from src.utils.logger import get_logger
 from src.utils.storage import get_scene_audio_path
-from src.utils.media_quality_paths import audio_quality_report_path
+from src.utils.media_publication import remove_temporary_file
+from src.utils.media_quality_paths import audio_quality_report_path, subtitle_quality_report_path
 
 logger = get_logger(__name__)
 
@@ -290,10 +293,13 @@ def _validate_audio_artifact(result_path: str, expected_path: str) -> float:
 
 
 def _character_voice_inputs(db, project_id, speaker):
-    character = db.query(Character).filter(
-        Character.project_id == project_id,
-        Character.name == str(speaker or "").strip(),
-    ).first()
+    try:
+        character = db.query(Character).filter(
+            Character.project_id == project_id,
+            Character.name == (str(speaker or "default").strip() or "default"),
+        ).one_or_none()
+    except MultipleResultsFound as exc:
+        raise ValueError("Ambiguous current character voice identity") from exc
     voice_profile = {}
     if character:
         asset_pack = get_character_manager().get_character_asset_pack(character.id, project_id)
@@ -318,25 +324,27 @@ def generate_audio_task(
     self.update_state(state="PROGRESS", meta={"current": 0, "total": 100, "step": "audio_generation"})
 
     db = next(get_db())
+    candidates = []
     try:
         scene = db.query(Scene).filter(Scene.id == scene_id).first()
         if not scene or scene.project_id != project_id:
             raise ValueError(f"Scene not found: {scene_id}")
 
         repair = kwargs.get("repair_action") == "refine_dialogue_audio_delivery"
-        expected = None
-        if repair:
-            if kwargs.get("joint_dialogue_repair") is not True:
-                raise ValueError("Legacy dialogue repair must be requeued by the updated scheduler")
-            require_current_dialogue(db, project_id, task_id)
-            if (scene.dialogue or "") != (text or "") or (scene.character_name or "default").strip() != (speaker or "default").strip():
-                raise ValueError("Dialogue repair inputs changed; please requeue")
-            if already_published(scene, task_id):
-                raise Ignore("Dialogue repair pair already published")
-            expected = dialogue_snapshot(scene)
+        if repair and kwargs.get("joint_dialogue_repair") is not True:
+            raise ValueError("Legacy dialogue repair must be requeued by the updated scheduler")
+        require_current_dialogue(db, project_id, task_id)
+        if ((scene.dialogue or "") != (text or "")
+                or (scene.character_name or "default").strip() != (speaker or "default").strip()):
+            raise ValueError("Dialogue inputs changed; please requeue")
+        if repair and already_published(scene, task_id):
+            raise Ignore("Dialogue repair pair already published")
+        expected = dialogue_snapshot(scene)
         if not has_spoken_dialogue(text):
             if repair:
                 raise ValueError("Dialogue repair has no spoken dialogue")
+            scene = lock_dialogue_scene(db, project_id, scene_id, task_id, expected)
+            scene.subtitle_path = None
             scene.audio_path = None
             scene.audio_duration = 0.0
             db.commit()
@@ -347,7 +355,15 @@ def generate_audio_task(
         # silence is separately written as PCM WAV.
         base_audio_path = Path(get_scene_audio_path(project_id, scene_id))
         versioned_audio = base_audio_path.with_name(f"{base_audio_path.stem}_{uuid4().hex}")
-        audio_path = str(versioned_audio.with_suffix(".mp3"))
+        mp3 = versioned_audio.with_suffix(".mp3")
+        # Only remove versions reserved by this attempt. An adapter can return
+        # an unexpected path, which may be an existing project asset.
+        owned = [mp3, versioned_audio.with_suffix(".wav"), mimo_tts.receipt_path(mp3),
+                 audio_quality_report_path(mp3)]
+        if any(path.exists() or path.is_symlink() for path in owned):
+            raise FileExistsError("Dialogue recording version already exists")
+        candidates.extend(owned)
+        audio_path = str(mp3)
         self.update_state(state="PROGRESS", meta={"current": 50, "total": 100, "step": "tts_generation"})
         voice_profile, character_personality = _character_voice_inputs(db, project_id, speaker)
         profile = dialogue_audio_profile(
@@ -411,6 +427,9 @@ def generate_audio_task(
             }
 
         expected_path = str(versioned_audio.with_suffix(".wav")) if profile.get("is_draft") else audio_path
+        if Path(result_path).resolve() != Path(expected_path).resolve() or Path(expected_path).is_symlink():
+            raise ValueError("TTS did not return the requested audio version")
+        digest = file_hash(Path(expected_path))
         measured_duration = _validate_audio_artifact(result_path, expected_path)
         reported_duration = duration if duration is not None else measured_duration
         duration = measured_duration
@@ -429,21 +448,33 @@ def generate_audio_task(
             measured_duration=measured_duration,
             reported_duration=reported_duration,
         )
+        if report["audio_sha256"] != digest:
+            raise ValueError("Dialogue recording changed during inspection")
         paired_subtitle = None
         if repair:
             report["repair_task_id"] = task_id
             paired_subtitle, subtitle_report = prepare_repair_subtitle(scene, task_id, result_path, report)
-            scene = lock_dialogue_scene(db, project_id, scene_id, task_id, expected)
-            current_voice, current_personality = _character_voice_inputs(db, project_id, speaker)
-            if (resolve_speaker_id(speaker, current_voice) != (resolved_speaker, voice_source)
-                    or current_personality != character_personality):
-                raise ValueError("Dialogue repair voice binding changed")
+            candidates.extend([Path(paired_subtitle), subtitle_quality_report_path(paired_subtitle)])
+        elif scene.audio_path and report["status"] != "passed":
+            raise ValueError("Dialogue audio did not pass review; previous recording retained")
+
+        report_path = audio_quality_report_path(result_path)
+        write_report(report_path, report)
+        scene = lock_dialogue_scene(db, project_id, scene_id, task_id, expected)
+        current_voice, current_personality = _character_voice_inputs(db, project_id, speaker)
+        if (resolve_speaker_id(speaker, current_voice) != (resolved_speaker, voice_source)
+                or current_personality != character_personality):
+            raise ValueError("Dialogue voice binding changed")
+        if (file_hash(Path(result_path)) != digest
+                or json.loads(report_path.read_text(encoding="utf-8")) != report):
+            raise ValueError("Dialogue recording or review changed before publication")
+        if repair:
             verify_dialogue_subtitle(paired_subtitle, subtitle_report, result_path)
-        write_report(audio_quality_report_path(result_path), report)
         scene.audio_path = result_path
         scene.audio_duration = duration
         scene.subtitle_path = paired_subtitle
         db.commit()
+        candidates.clear()
 
         logger.info("Audio generation completed: scene_id={}, path={}, duration={}", scene_id, result_path, duration)
         return {
@@ -459,3 +490,5 @@ def generate_audio_task(
         raise
     finally:
         db.close()
+        for candidate in candidates:
+            remove_temporary_file(candidate)
