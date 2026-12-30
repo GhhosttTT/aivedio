@@ -356,3 +356,105 @@ def test_previous_timing_receipts_are_retained_for_manual_review(tmp_path):
     assert preview_take_status(path, "new")[0] == "outdated"
     assert path.read_bytes() == b"old take"
     assert json.loads(sidecar.read_text()) == prior
+
+
+@pytest.fixture
+def two_shots(tmp_path, monkeypatch):
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    script = {"scenes": [
+        {"scene_number": 1, "description": "会议室", "speaker": "林", "dialogue": "不行",
+         "character_description": "女产品经理", "characters": ["林"], "story_beat": "拒绝盲发"},
+        {"scene_number": 2, "description": "办公室", "speaker": "周", "dialogue": "走"},
+    ]}
+    actor = SimpleNamespace(name="林", appearance="short hair", personality="quiet", visual_description=None)
+    other = SimpleNamespace(name="周", appearance="glasses", personality="calm", visual_description=None)
+    project = SimpleNamespace(script=json.dumps(script), characters=[actor, other])
+    scene = SimpleNamespace(id=9, scene_number=1, project_id=1, visual_description="会议室",
+                            image_prompt="current meeting", character_name="林", dialogue="不行",
+                            image_path=None, project=project, shot_spec=None)
+    return scene, script, media.storage_manager.get_project_path(1)
+
+
+def test_unrelated_script_edits_preserve_current_frame_and_take(two_shots):
+    from src.services.local_previews import trial_frame_path, scene_signature, record_preview, scene_inventory
+
+    scene, script, root = two_shots
+    opening = trial_frame_path(scene)
+    opening.parent.mkdir(parents=True)
+    opening.write_bytes(b"my first frame")
+    signature = scene_signature(scene)
+    video = root / "previews" / f"scene_9_{uuid4()}.mp4"
+    video.write_bytes(b"my preview")
+    record_preview(video, signature)
+    script["scenes"][1]["dialogue"] = "different line"
+    scene.project.script = json.dumps(script, sort_keys=True, indent=2)
+    scene.project.characters[1].appearance = "changed unrelated actor"
+    assert trial_frame_path(scene) == opening
+    assert scene_signature(scene) == signature
+    takes, inventory = scene_inventory(root, [scene], preview_catalog(root, {9: 1}))
+    assert len(takes) == 1 and inventory[0]["state"] == "ready"
+    scene.project.characters[0].appearance = "white hair"
+    assert scene_signature(scene) != signature
+    scene.project.characters[0].appearance = "short hair"
+    assert scene_signature(scene) == signature
+    script["scenes"][0]["story_beat"] = "发布危机"
+    scene.project.script = json.dumps(script)
+    assert trial_frame_path(scene) != opening
+    assert opening.is_file() and video.is_file()
+
+
+@pytest.mark.parametrize("change", ["description", "duplicate", "speaker", "dialogue", "number"])
+def test_proposed_opening_pose_only_uses_current_unambiguous_story(two_shots, change):
+    from src.services.local_previews import scene_inventory
+
+    scene, script, root = two_shots
+    shot = script["scenes"][0]
+    assert "unsigned document" in scene_inventory(root, [scene], [])[1][0]["prompt"]
+    if change == "duplicate":
+        script["scenes"].append(dict(shot))
+    elif change == "number":
+        shot["scene_number"] = "1"
+    else:
+        shot[change] = "stale"
+    scene.project.script = json.dumps(script)
+    proposed = scene_inventory(root, [scene], [])[1][0]["prompt"]
+    if change == "number":
+        assert "unsigned document" in proposed
+    else:
+        assert proposed == scene.image_prompt
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_version_three_receipts_are_matched_without_rewriting_the_old_files(two_shots, reject):
+    from src.services.generation_review import fingerprint
+    from src.services.local_previews import record_preview, scene_inventory, scene_signature, trial_frame_path
+
+    scene, script, root = two_shots
+    old_digest = fingerprint([scene.visual_description, scene.image_prompt, scene.character_name, scene.project.script])
+    old = root / "previews" / "frames" / f"9-{old_digest}.png"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"legacy frame")
+    assert trial_frame_path(scene) == old
+    video = old.parent.parent / f"scene_9_{uuid4()}.mp4"
+    video.write_bytes(b"legacy video")
+    record_preview(video, scene_signature(scene, legacy_v3=True), rejection="flash" if reject else "",
+                   trimmable=reject, trim_frames=(2, 22))
+    sidecar = video.with_suffix(".source.json")
+    prior = {**json.loads(sidecar.read_text()), "signature_version": 3}
+    sidecar.write_text(json.dumps(prior))
+
+    def status():
+        return scene_inventory(root, [scene], preview_catalog(root, {9: 1}), allow_trimming=True)
+
+    takes, rows = status()
+    assert rows[0]["state"] == ("trimmable" if reject else "ready")
+    assert len(takes) == 1
+    if reject:
+        assert takes[0]["trim_frames"] == [2, 22]
+    video.write_bytes(b"replaced")
+    assert status()[1][0]["state"] == "unverified"
+    video.write_bytes(b"legacy video")
+    scene.audio_duration = 3.7
+    assert status()[1][0]["state"] == "outdated"
+    assert json.loads(sidecar.read_text()) == prior
+    assert old.read_bytes() == b"legacy frame"

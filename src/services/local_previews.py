@@ -8,7 +8,7 @@ import httpx
 
 
 # Bump when the set of inputs to scene_signature changes.
-PREVIEW_SIGNATURE_VERSION = 3
+PREVIEW_SIGNATURE_VERSION = 4
 
 
 def local_device(base_url: str) -> dict | None:
@@ -91,6 +91,42 @@ def preview_catalog(project_dir: Path, scenes: dict[int, int], *, include_edits:
     return clips[:split] + sorted(clips[split:], key=lambda c: c["modified_at"], reverse=True)
 
 
+def _current_trial_prompt(scene, item):
+    from src.services.launch_story import trial_prompt
+
+    try:
+        return trial_prompt(item) or getattr(scene, "image_prompt", "") or ""
+    except (TypeError, AttributeError):
+        return getattr(scene, "image_prompt", "") or ""
+
+
+def _shot_inputs(scene):
+    """Use the current shot, visible cast, shared blocking and actual style controls."""
+    from src.services.character_identity_service import load_identity_spec
+    from src.services.scene_context import cast_names, current_scene
+    from src.services.storyboard_skill import scene_binding
+    from src.services.visual_style_assets import VisualStyleAssetService
+
+    project = getattr(scene, "project", None)
+    item = current_scene(scene, project)
+    names = cast_names(scene, item)
+    cast = []
+    for actor in getattr(project, "characters", None) or []:
+        if actor.name in names:
+            cast.append({
+                "name": actor.name, "appearance": getattr(actor, "appearance", None),
+                "personality": getattr(actor, "personality", None),
+                "identity": load_identity_spec(getattr(actor, "visual_description", None)),
+            })
+    style = VisualStyleAssetService()
+    return {
+        "number": getattr(scene, "scene_number", None), "story": item, "binding": scene_binding(scene),
+        "visible": sorted(cast, key=lambda item: item["name"]),
+        "style": style.generation_prompt_for_project(scene.project_id),
+        "negative": style.generation_negative_for_project(scene.project_id),
+    }
+
+
 def trial_frame_path(scene) -> Path:
     """Unapproved stills are tied to this scene and never written to its production image_path."""
     from src.services.generation_review import fingerprint
@@ -100,9 +136,22 @@ def trial_frame_path(scene) -> Path:
     folder = root / "previews" / "frames"
     if folder.resolve() != folder:
         raise ValueError("试拍目录无效")
-    revision = fingerprint([scene.visual_description, scene.image_prompt, scene.character_name,
-                            scene.project.script if scene.project else None])
-    return folder / f"{scene.id}-{revision}.png"
+    from src.services.scene_context import current_scene
+    from src.services.storyboard_skill import scene_binding
+
+    item = current_scene(scene, getattr(scene, "project", None))
+    base = [scene.visual_description, scene.image_prompt, scene.character_name]
+    # Timing and motion-only edits must not discard a manually chosen opening pose.
+    revision = fingerprint([*base, _current_trial_prompt(scene, item), item.get("characters"),
+                            item.get("character_description"), scene_binding(scene)])
+    target = folder / f"{scene.id}-{revision}.png"
+    if not target.exists():
+        # Only reuse the exact old scene + script digest. Never glob for a nearby revision.
+        raw = getattr(getattr(scene, "project", None), "script", None)
+        old = folder / f"{scene.id}-{fingerprint([*base, raw])}.png"
+        if old.is_file() and old.resolve() == old:
+            return old
+    return target
 
 
 def trial_frame_revision(scene) -> str:
@@ -137,7 +186,7 @@ def preview_duration_limit(scene) -> float | None:
     return seconds if seconds > 0 else None
 
 
-def scene_signature(scene) -> str:
+def scene_signature(scene, *, legacy_v3=False) -> str:
     from src.config import settings
     from src.services.generation_review import fingerprint, file_hash
     opening = preview_opening(scene)
@@ -146,7 +195,7 @@ def scene_signature(scene) -> str:
         "image_path": str(opening), "image_sha256": file_hash(opening),
         "description": scene.visual_description, "dialogue": scene.dialogue,
         "character_name": scene.character_name, "image_prompt": scene.image_prompt,
-        "script": scene.project.script if scene.project else None,
+        "script": (scene.project.script if scene.project else None) if legacy_v3 else _shot_inputs(scene),
         "shot_spec": getattr(scene, "shot_spec", None),
         "timing": {
             "limit": preview_duration_limit(scene),
@@ -181,7 +230,7 @@ def record_preview(path: Path, signature: str, *, rejection: str = "",
     write_json_atomic(path.with_suffix(".source.json"), data)
 
 
-def preview_take_status(path: Path, signature: str | None, *, take: dict | None = None) -> tuple[str, str]:
+def preview_take_status(path: Path, signature: str | None, *, take: dict | None = None, legacy_scene=None) -> tuple[str, str]:
     """Old, unversioned receipts still require an exact match with today's inputs."""
     from src.services.generation_review import file_hash
 
@@ -195,12 +244,17 @@ def preview_take_status(path: Path, signature: str | None, *, take: dict | None 
         if "signature_version" in stored:
             if type(stored["signature_version"]) is int and stored["signature_version"] == 2:
                 return "outdated", "旧版试拍缺少时长依据，请核对后按需重新试拍"
-            if type(stored["signature_version"]) is not int or stored["signature_version"] != PREVIEW_SIGNATURE_VERSION:
+            version = stored["signature_version"]
+            if type(version) is not int or version not in (3, PREVIEW_SIGNATURE_VERSION):
                 return "incompatible", "试拍服务签名版本不一致"
             if not stored.get("video_sha256"):
                 return "unverified", "缺少试拍文件摘要"
         if "video_sha256" in stored and stored["video_sha256"] != file_hash(path):
             return "unverified", "视频已替换，原检查结果失效"
+        if stored.get("signature_version") == 3 and legacy_scene is not None and signature:
+            # Version 3 bound the whole script. Accept only an exact original
+            # match with intact media and retain any original rejection.
+            signature = scene_signature(legacy_scene, legacy_v3=True)
     except (ValueError, OSError, RuntimeError):
         return "unverified", "试拍记录缺失或暂时不可读"
     reason = str(stored.get("rejected") or "")[:100]
@@ -235,19 +289,18 @@ def preview_state(record: dict) -> str:
 
 
 def scene_inventory(root, scenes, clips, *, allow_trimming=False):
-    from src.services.launch_story import trial_prompt
+    from src.services.scene_context import current_item, index_scenes, script_payload
     from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
     from src.services.preview_editor import sources
     from src.services.generation_review import file_hash
 
     by_id = {s.id: s for s in scenes}
-    try:
-        project = getattr(scenes[0], "project", None) if scenes else None
-        script = json.loads(project.script) if project and project.script else {}
-        cast = {item["name"]: item.get("description", "") for item in script.get("characters", [])}
-        prompts = {shot["scene_number"]: trial_prompt(shot) for shot in script.get("scenes", [])}
-    except (ValueError, TypeError, KeyError, AttributeError):
-        prompts, cast = {}, {}
+    project = getattr(scenes[0], "project", None) if scenes else None
+    script = script_payload(project)
+    shots = index_scenes(script)
+    actors = script.get("characters")
+    cast = {item["name"]: item.get("description", "") for item in actors
+            if isinstance(item, dict) and isinstance(item.get("name"), str)} if isinstance(actors, list) else {}
     stats = {}
     for scene in sorted(scenes, key=lambda item: item.scene_number):
         try:
@@ -265,7 +318,7 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
                            "signature": signature, "versions": 0, "older": 0, "counts": {},
                            "frame": frame if signature else None, "frame_revision": frame_revision,
                            "trial": not bool(scene.image_path),
-                           "prompt": prompts.get(scene.scene_number) or getattr(scene, "image_prompt", "") or "",
+                           "prompt": _current_trial_prompt(scene, current_item(scene, shots.get(scene.scene_number))),
                            "action": (scene.visual_description or "")[:120]}
     available = []
     by_path = {clip["path"]: clip for clip in clips}
@@ -279,7 +332,7 @@ def scene_inventory(root, scenes, clips, *, allow_trimming=False):
             try:
                 take["video_sha256"] = file_hash(path)
                 by_path[str(path)]["video_sha256"] = take["video_sha256"]
-                state, reason = preview_take_status(path, record["signature"], take=take)
+                state, reason = preview_take_status(path, record["signature"], take=take, legacy_scene=by_id[sid])
             except OSError:
                 state, reason = "unverified", "试拍文件暂时不可读"
             counts = record["counts"]
