@@ -175,3 +175,90 @@ def test_explicit_performance_audio_conflict_is_reported_before_rendering():
     scene.project.script = json.dumps(script)
     with pytest.raises(ValueError, match="画外音"):
         VideoDirectorService(planning_only=True).plan_scene(scene, visible_characters=[{"name": "周"}])
+
+
+def staged_episode():
+    first, plan = shot([])
+    project = first.project
+    project.id = 9
+    items = json.loads(project.script)["scenes"]
+    scenes = [first]
+    for number, names, speaker, line in (
+        (2, ["周"], "林", "画外台词二"),
+        (3, ["周", "许"], "周", "我知道了。"),
+        (4, [], "林", "无对白"),
+    ):
+        description = "、".join(names) or "夜空"
+        items.append({"scene_number": str(number), "description": description, "characters": names,
+                      "speaker": speaker, "dialogue": line})
+        scenes.append(Scene(id=number + 6, project=project, scene_number=number, character_name=speaker,
+                            dialogue=line, visual_description=description, audio_duration=2.0))
+    project.script = json.dumps({"scenes": items})
+    return scenes, plan
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_sequence_conditions_the_current_cast_and_keeps_first_empty_insert_local(native, tmp_path):
+    from src.services.sequence_plan import build_sequence_context
+    scenes, plan = staged_episode()
+    context = build_sequence_context(scenes, 1).as_dict()
+    assert "screen direction" not in " ".join(build_sequence_context(scenes, 2).continuity_contract)
+    assert "screen direction" in " ".join(build_sequence_context(scenes, 3).continuity_contract)
+    provider = Mock()
+    provider.name.value = "seedance_api"
+    provider.generate_video.return_value = SimpleNamespace(metadata={}, output_path="sequence.mp4")
+    generator = _ComfyVideoGenerator(scenes[0], provider, plan, reference_audios=["line.wav", "answer.wav"],
+                                     provider_options={"MULTI_SHOT": True, "SEQUENCE_LEVEL_MULTI_SHOT": True,
+                                                       "DURATION_SECONDS": 12}).with_sequence_context(context)
+    generator.sequence_audio_bindings = [{"scene_number": 2, "audio_index": 1}, {"scene_number": 3, "audio_index": 2}]
+    generator.generate_video("scene.jpg", str(tmp_path / "seq.mp4"), 96, 24, 92, 0.01)
+    request = provider.generate_video.call_args.args[0]
+    assert request.shot_plan["shot_role"] == "sequence"
+    assert "people entering frame" not in request.negative_prompt
+    assert "Empty insert" not in request.prompt and "lips closed" not in request.prompt
+    shots = request.shot_plan["shots"]
+    assert [item["character"] for item in shots] == ["", "周", "周, 许", ""]
+    assert [item["offscreen_dialogue"] for item in shots] == [True, True, False, False]
+    assert [item["empty_insert"] for item in shots] == [True, False, False, True]
+    assert shots[1]["dialogue_speaker"] == "林" and shots[1]["dialogue"] == "画外台词二"
+    assert not shots[-1]["dialogue"]
+    prompt = _seedance_prompt(request, native_ark=native)
+    assert "画外台词二" not in prompt and "character=林" not in prompt
+    assert "Only 周 speaks" in prompt and "我知道了。" in prompt
+    assert prompt.count("Empty insert") == 2 and "无对白" not in prompt
+    assert f"@{'audio' if native else 'Audio'}1 is offscreen dialogue for scene 2 only" in prompt
+    assert "dialogue or sound reference for scene 3" in prompt
+
+
+def test_staging_agrees_across_sequence_source_and_final_episode_reviews(monkeypatch):
+    from src.tasks import composition_tasks, video_tasks
+    scenes, _ = staged_episode()
+    monkeypatch.setattr(video_tasks.VisualStyleAssetService, "platform_aesthetic_contract", lambda *_: {})
+    monkeypatch.setattr(composition_tasks.RhythmAuditService, "audit", lambda *_: SimpleNamespace(to_dict=lambda: {}))
+    timeline = [{"scene_number": i, "end_seconds": i * 4} for i in range(1, 5)]
+    source = video_tasks._sequence_source_review_payload(scenes, timeline, 9)
+    episode = composition_tasks._project_final_review_payload(scenes[0].project, scenes)
+    assert [item["name"] for item in episode["visible_characters"]] == ["周", "许"]
+    for source_shot, final_shot in zip(source["sequence_shots"], episode["scenes"]):
+        for key in ("dialogue", "character", "visible_names", "offscreen_dialogue", "dialogue_speaker", "empty_insert"):
+            assert source_shot[key] == final_shot[key]
+    assert "画外台词二" in episode["dialogue"] and "无对白" not in episode["dialogue"]
+
+
+def test_episode_context_indexes_script_once_and_has_bounded_neighbours(monkeypatch):
+    from src.services import sequence_plan
+    scenes, _ = staged_episode()
+    project = scenes[0].project
+    for i in range(5, 129):
+        scenes.append(Scene(project=project, scene_number=i, visual_description="夜空"))
+    read = Mock(wraps=sequence_plan.script_scene_map)
+    monkeypatch.setattr(sequence_plan, "script_scene_map", read)
+    contexts = sequence_plan.build_sequence_contexts(reversed(scenes), "episode")
+    read.assert_called_once_with(project)
+    assert len(contexts) == 128
+    assert all(not context.sequence_shots for context in contexts.values())
+    assert contexts[1].previous is None and contexts[128].next is None
+    assert contexts[70].previous.scene_number == 69
+    assert contexts[70].next.scene_number == 71
+    scenes[1].visual_description = "修改后的镜头"
+    assert not sequence_plan.build_sequence_context(scenes, 2).current.offscreen_dialogue

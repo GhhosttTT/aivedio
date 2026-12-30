@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Iterable
 
+from src.services.scene_context import cast_names, current_item, dialogue_staging, script_scene_map
 from src.services.shot_complexity_service import NO_DIALOGUE_MARKERS
 
 
@@ -19,6 +20,20 @@ class SequenceShot:
     duration_seconds: float | None
     has_keyframe: bool
     has_video: bool
+    visible_names: tuple[str, ...] = ()
+    dialogue_speaker: str = ""
+    offscreen_dialogue: bool = False
+    empty_insert: bool = False
+
+    def staging(self) -> dict:
+        return {
+            "character": self.character_name,
+            "visible_names": list(self.visible_names),
+            "dialogue": self.dialogue,
+            "dialogue_speaker": self.dialogue_speaker,
+            "offscreen_dialogue": self.offscreen_dialogue,
+            "empty_insert": self.empty_insert,
+        }
 
 
 @dataclass(frozen=True)
@@ -68,12 +83,7 @@ def build_sequence_context(
     sequence_id: str | None = None,
 ) -> SequenceContext:
     """Build bounded previous/current/next context around one scene."""
-    ordered = sorted(
-        (_to_sequence_shot(scene) for scene in scenes),
-        key=lambda shot: shot.scene_number,
-    )
-    if len({item.scene_number for item in ordered}) != len(ordered):
-        raise ValueError("Sequence contains duplicate scene numbers")
+    ordered = sequence_shots(scenes)
     if type(current_scene_number) is not int or current_scene_number <= 0:
         raise ValueError("Scene number must be a positive integer")
     current_index = next(
@@ -82,6 +92,33 @@ def build_sequence_context(
     )
     if current_index is None:
         raise ValueError(f"Scene {current_scene_number} is not present in sequence")
+    return _context(ordered, current_index, sequence_id, include_sequence=True)
+
+
+def sequence_shots(scenes: Iterable[object], *, project=None) -> tuple[SequenceShot, ...]:
+    """Normalize the current script once per project, including explicit empty casts."""
+    scripts = {}
+    shots = []
+    for scene in scenes:
+        owner = project if project is not None else getattr(scene, "project", None)
+        if id(owner) not in scripts:
+            scripts[id(owner)] = script_scene_map(owner)
+        item = scripts[id(owner)].get(getattr(scene, "scene_number", None))
+        shots.append(_to_sequence_shot(scene, current_item(scene, item)))
+    if len({shot.scene_number for shot in shots}) != len(shots):
+        raise ValueError("Sequence contains duplicate scene numbers")
+    return tuple(sorted(shots, key=lambda shot: shot.scene_number))
+
+
+def build_sequence_contexts(scenes: Iterable[object], sequence_id: str, *, project=None) -> dict[int, SequenceContext]:
+    """For episode reports keep only immediate neighbours, never N copies of N shots."""
+    ordered = sequence_shots(scenes, project=project)
+    return {shot.scene_number: _context(ordered, index, sequence_id, include_sequence=False)
+            for index, shot in enumerate(ordered)}
+
+
+def _context(ordered: tuple[SequenceShot, ...], current_index: int, sequence_id: str | None,
+             *, include_sequence: bool) -> SequenceContext:
     current = ordered[current_index]
     previous = ordered[current_index - 1] if current_index > 0 else None
     following = ordered[current_index + 1] if current_index + 1 < len(ordered) else None
@@ -94,8 +131,8 @@ def build_sequence_context(
         contract.append(f"continue naturally from scene {previous.scene_number} without an unexplained reset")
     if following:
         contract.append(f"end with readable composition that can cut into scene {following.scene_number}")
-    if previous and current.character_name and previous.character_name == current.character_name:
-        contract.append("match the speaking character's screen direction and eyeline")
+    if previous and set(current.visible_names).intersection(previous.visible_names):
+        contract.append("match recurring characters' screen direction and eyeline")
     if previous and previous.has_video:
         contract.append("use the previous shot as motion and pacing guidance, not as a new character source")
 
@@ -105,7 +142,7 @@ def build_sequence_context(
         previous=previous,
         next=following,
         continuity_contract=tuple(contract),
-        sequence_shots=tuple(ordered),
+        sequence_shots=ordered if include_sequence else (),
     )
 
 
@@ -226,17 +263,30 @@ def build_sequence_timeline(
     return segments
 
 
-def _to_sequence_shot(scene: object) -> SequenceShot:
+def _to_sequence_shot(scene: object, item: dict | None = None) -> SequenceShot:
     scene_number = getattr(scene, "scene_number", None)
     if isinstance(scene_number, bool) or not isinstance(scene_number, int) or scene_number <= 0:
         raise ValueError("Scene number must be a positive integer")
     visual = str(getattr(scene, "visual_description", None) or getattr(scene, "image_prompt", None) or "").strip()
+    item = item or {}
+    names = cast_names(scene, item)
+    speaker, offscreen, empty = dialogue_staging(scene, {}, [], {}, item=item)
+    if not names and not empty:
+        # Preserve legacy records that have a character but no explicit cast.
+        name = str(getattr(scene, "character_name", None) or "").strip()
+        if name.lower() not in NO_DIALOGUE_MARKERS:
+            names = [name]
+    dialogue = str(getattr(scene, "dialogue", None) or "").strip()
     return SequenceShot(
         scene_number=scene_number,
         role=str(getattr(scene, "shot_role", None) or "story_shot"),
-        character_name=str(getattr(scene, "character_name", None) or "").strip(),
+        character_name=", ".join(names),
+        visible_names=tuple(names),
+        dialogue_speaker=speaker,
+        offscreen_dialogue=offscreen,
+        empty_insert=empty,
         visual_summary=visual[:280],
-        dialogue=str(getattr(scene, "dialogue", None) or "").strip()[:180],
+        dialogue="" if dialogue.lower() in NO_DIALOGUE_MARKERS else dialogue[:180],
         duration_seconds=getattr(scene, "audio_duration", None),
         has_keyframe=bool(getattr(scene, "image_path", None)),
         has_video=bool(getattr(scene, "video_path", None)),

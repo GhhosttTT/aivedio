@@ -2393,6 +2393,25 @@ def _sequence_ranges(request: VideoGenerationRequest, plan: dict) -> list[tuple[
         raise GenerationProviderError(f"Invalid sequence duration or timeline: {exc}") from exc
 
 
+def _shot_performance_details(shot: dict) -> list[str]:
+    """Keep the offscreen voice out of the visual cast, including neighbouring context."""
+    character = str(shot.get("character") or shot.get("character_name") or "").strip()[:100]
+    speaker = str(shot.get("dialogue_speaker") or "").strip()[:80]
+    line = str(shot.get("dialogue") or "").strip()[:120]
+    details = []
+    if shot.get("empty_insert") is True:
+        details.append("Empty insert. No people enter")
+    elif character:
+        details.append(f"character={character}")
+    if shot.get("offscreen_dialogue") is True:
+        details.append("Offscreen dialogue for timing only. Keep visible lips closed")
+    elif line:
+        if speaker:
+            details.append(f"Only {speaker} speaks")
+        details.append(f"dialogue={line}")
+    return details
+
+
 def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = None) -> str:
     """Bind internal director metadata to the provider's documented prompt field."""
     prompt = str(request.prompt or "").strip()
@@ -2431,6 +2450,9 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
     if str(request.aspect_ratio or "").strip() == "9:16":
         prompt = f"{prompt}. Compose for a vertical 9:16 mobile frame with clear face and action readability."
     context = plan.get("sequence_context") if isinstance(plan.get("sequence_context"), dict) else {}
+    if plan.get("sequence_level") and plan.get("shots"):
+        # The timeline already contains every shot, including its scoped performance.
+        context = {}
     contract = context.get("continuity_contract") if isinstance(context.get("continuity_contract"), list) else []
     if contract:
         prompt = f"{prompt}. Continuity contract: {'; '.join(str(item) for item in contract[:5])}."
@@ -2440,15 +2462,9 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
         if not shot:
             continue
         summary = str(shot.get("visual_summary") or "").strip()[:180]
-        character = str(shot.get("character_name") or "").strip()[:80]
-        dialogue = str(shot.get("dialogue") or "").strip()[:100]
-        details = [f"scene {shot.get('scene_number')}"]
-        if character:
-            details.append(f"character={character}")
+        details = [f"scene {shot.get('scene_number')}", *_shot_performance_details(shot)]
         if summary:
             details.append(f"visual={summary}")
-        if dialogue:
-            details.append(f"dialogue={dialogue}")
         sequence_parts.append(f"{label}: {', '.join(details)}")
     if sequence_parts:
         prompt = f"{prompt}. Bounded sequence context: {'; '.join(sequence_parts)}."
@@ -2459,15 +2475,8 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
         timeline = []
         for index, (shot, (start, end)) in enumerate(zip(shots, _sequence_ranges(request, plan)), start=1):
             visual = str(shot.get("visual") or shot.get("visual_summary") or "").strip()[:220]
-            character = str(shot.get("character") or shot.get("character_name") or "").strip()[:80]
-            dialogue = str(shot.get("dialogue") or "").strip()[:120]
-            details = []
-            if visual:
-                details.append(f"visual={visual}")
-            if character:
-                details.append(f"character={character}")
-            if dialogue:
-                details.append(f"dialogue={dialogue}")
+            details = [f"visual={visual}"] if visual else []
+            details.extend(_shot_performance_details(shot))
             timeline.append(f"Shot {index} [{start}s-{end}s]: {', '.join(details)}")
         prompt = (
             f"{prompt}. Multi-shot timeline (follow these exact ranges and cut only at the marked boundaries): "
@@ -2571,9 +2580,16 @@ def _seedance_prompt(request: VideoGenerationRequest, native_ark: bool | None = 
                 except (TypeError, ValueError):
                     continue
                 if 1 <= audio_index <= audio_count:
-                    bindings.append(
-                        f"{audio_tag(audio_index)} is the dialogue or sound reference for scene {item.get('scene_number')}"
-                    )
+                    number = item.get("scene_number")
+                    offscreen = any(isinstance(shot, dict) and shot.get("scene_number") == number
+                                    and shot.get("offscreen_dialogue") is True for shot in shots)
+                    if offscreen:
+                        bindings.append(f"{audio_tag(audio_index)} is offscreen dialogue for scene {number} only. "
+                                        "Use for timing. No visible character speaks in this shot")
+                    else:
+                        bindings.append(f"{audio_tag(audio_index)} is the dialogue or sound reference for scene {number}")
+        elif sequence_level and any(isinstance(shot, dict) and shot.get("offscreen_dialogue") is True for shot in shots):
+            bindings.append(f"{audio_tag(1)} onward follow the timeline. Only on-screen speakers move their lips")
         elif plan.get("offscreen_dialogue") is True:
             bindings.append(f"{audio_tag(1)} is offscreen dialogue for timing only. No visible character speaks")
         else:

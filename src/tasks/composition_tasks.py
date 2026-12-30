@@ -34,7 +34,7 @@ from src.services.localization_quality_service import LocalizationQualityService
 from src.services.video_composer import get_video_composer
 from src.services.subtitle_timeline import merge_subtitles as _merge_subtitles
 from src.services.video_quality_metrics import temporal_sample_evidence_error, video_boundary_continuity, video_candidate_metrics
-from src.services.sequence_plan import build_sequence_context
+from src.services.sequence_plan import build_sequence_contexts
 from src.services.subtitle_generator import get_subtitle_generator
 from src.services.subtitle_quality_service import assess_subtitle_timeline
 from src.tasks.audio_tasks import has_spoken_dialogue
@@ -918,28 +918,27 @@ def _project_final_review_payload(project: Project, scenes: list[Scene]) -> dict
     scene_summaries = []
     dialogue_lines = []
     sequence_contexts = []
+    contexts = build_sequence_contexts(scenes, f"project-{project.id}", project=project)
     for scene in scenes:
-        if scene.character_name and scene.character_name not in seen:
-            visible_characters.append({
-                "name": scene.character_name,
-                "appearance": scene.visual_description or scene.image_prompt or "",
-            })
-            seen.add(scene.character_name)
+        context = contexts[scene.scene_number]
+        shot = context.current
+        for name in shot.visible_names:
+            if name not in seen:
+                visible_characters.append({
+                    "name": name,
+                    "appearance": scene.visual_description or scene.image_prompt or "",
+                })
+                seen.add(name)
         scene_summaries.append({
             "scene_number": scene.scene_number,
             "visual_description": scene.visual_description,
-            "dialogue": scene.dialogue,
+            **shot.staging(),
+            "dialogue": scene.dialogue if shot.dialogue else "",
             "has_audio": _scene_audio_expected(scene),
             "has_subtitle": bool(scene.subtitle_path),
         })
-        sequence_contexts.append(
-            build_sequence_context(
-                scenes,
-                scene.scene_number,
-                sequence_id=f"project-{project.id}",
-            ).as_dict()
-        )
-        if scene.dialogue:
+        sequence_contexts.append(context.as_dict())
+        if shot.dialogue:
             dialogue_lines.append(str(scene.dialogue))
     rhythm_audit = RhythmAuditService().audit(project, scenes).to_dict()
     return {

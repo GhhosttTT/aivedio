@@ -70,7 +70,7 @@ from src.services.motion_reference_library import resolve_motion_reference
 from src.services.spatial_control_assets import SpatialControlAssetService
 from src.services.continuity_asset_pack import ContinuityAssetPackService
 from src.services.video_output_contract import audit_video_output_contract, validate_sequence_request_plan
-from src.services.sequence_plan import build_sequence_context, build_sequence_timeline
+from src.services.sequence_plan import build_sequence_context, build_sequence_timeline, sequence_shots
 from src.services.sequence_video_service import split_sequence_video
 from src.services.sequence_timeline_audit import SequenceTimelineAuditService
 from src.tasks.celery_app import celery_app, _broadcast_task_event
@@ -576,6 +576,10 @@ def _bounded_multi_shot_plan(sequence_context: dict | None) -> list[dict]:
             "scene_number": shot.get("scene_number"),
             "role": shot.get("role") or "story_shot",
             "character": shot.get("character_name") or "",
+            "visible_names": list(shot.get("visible_names") or []),
+            "dialogue_speaker": shot.get("dialogue_speaker") or "",
+            "offscreen_dialogue": shot.get("offscreen_dialogue") is True,
+            "empty_insert": shot.get("empty_insert") is True,
             "visual": str(shot.get("visual_summary") or "")[:280],
             "dialogue": str(shot.get("dialogue") or "")[:180],
             "duration_seconds": shot.get("duration_seconds"),
@@ -1017,23 +1021,29 @@ class _ComfyVideoGenerator:
             sequence_level_multi_shot = _setting_enabled(
                 self._provider_setting("SEQUENCE_LEVEL_MULTI_SHOT", False)
             )
-        prompt = (
-            self.shot_plan.director_prompt
-            if self.shot_plan
-            else self.scene.image_prompt or self.scene.visual_description
-        )
-        if self.shot_plan:
-            prompt = _append_end_frame_target(prompt, self.shot_plan.end_frame_prompt)
-            spatial_directive = _spatial_prompt_directive(self.shot_plan.as_dict())
-            if spatial_directive:
-                prompt = _append_prompt_directive(prompt, spatial_directive)
-        negative_prompt = (
-            self.shot_plan.negative_prompt
-            if self.shot_plan
-            else settings.GENERATION_QUALITY_NEGATIVE_APPEND
-        )
+        sequence_request = multi_shot and sequence_level_multi_shot and self.shot_plan is not None
+        shot_plan_payload = self.shot_plan.as_dict() if self.shot_plan else None
+        if sequence_request:
+            # The generator is initialized with the first scene. Its ending,
+            # forbidden actions and actor directions do not apply to later shots.
+            prompt = "Render the timed short-drama sequence. Follow each shot's cast and dialogue separately."
+            negative_prompt = settings.GENERATION_QUALITY_NEGATIVE_APPEND
+            shot_plan_payload = {
+                "shot_role": "sequence", "target_duration_seconds": duration,
+                "sequence_level": True, "multi_shot": True,
+            }
+        else:
+            prompt = (self.shot_plan.director_prompt if self.shot_plan
+                      else self.scene.image_prompt or self.scene.visual_description)
+            if self.shot_plan:
+                prompt = _append_end_frame_target(prompt, self.shot_plan.end_frame_prompt)
+                spatial_directive = _spatial_prompt_directive(shot_plan_payload)
+                if spatial_directive:
+                    prompt = _append_prompt_directive(prompt, spatial_directive)
+            negative_prompt = (self.shot_plan.negative_prompt if self.shot_plan
+                               else settings.GENERATION_QUALITY_NEGATIVE_APPEND)
         pipeline = video_quality_pipeline(
-            self.shot_plan.as_dict() if self.shot_plan else None,
+            shot_plan_payload,
             getattr(self, "repair_action", None),
         )
         prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
@@ -1049,7 +1059,6 @@ class _ComfyVideoGenerator:
             f"video:{Path(output_path).name}:{motion_bucket_id}:{noise_aug_strength:.4f}",
         )
         self.last_seed = seed
-        shot_plan_payload = self.shot_plan.as_dict() if self.shot_plan else None
         if union_mode:
             if getattr(self.scene, "project_id", None) is not None:
                 union_reference.require_project_source(self.scene.project_id, self.shot_plan.motion_reference_video)
@@ -1199,7 +1208,8 @@ class _ComfyVideoGenerator:
                 prompt = _append_prompt_directive(motion[0], _spatial_prompt_directive(shot_plan_payload))
                 prompt = _append_prompt_directive(prompt, pipeline.prompt_directive)
                 negative_prompt = _append_terms(motion[1], pipeline.negative_directive)
-        if local_video_canvas and self.local_preview and self.shot_plan and self.shot_plan.offscreen_dialogue:
+        if (local_video_canvas and self.local_preview and self.shot_plan and not sequence_request
+                and self.shot_plan.offscreen_dialogue):
             # The compact screen-action preview may have replaced the full director prompt.
             if "Offscreen dialogue" not in prompt:
                 instruction = ("Empty insert. No people enter." if self.shot_plan.empty_insert else
@@ -1931,16 +1941,16 @@ def _sequence_context_for_scene(scene: Scene, project_id: int, db, *, scenes: li
 
 def _sequence_source_review_payload(scenes: list[Scene], timeline: list[dict], project_id: int) -> dict:
     """Describe intentional cuts without imposing the first actor or action on every frame."""
-    if [s.scene_number for s in scenes] != [item.get("scene_number") for item in timeline]:
+    ordered = sequence_shots(scenes)
+    if not ordered or [shot.scene_number for shot in ordered] != [item.get("scene_number") for item in timeline]:
         raise ValueError("Sequence shots do not match the selected timeline")
     shots = [
         {
             **timing,
-            "character": scene.character_name or "",
-            "description": (scene.visual_description or scene.image_prompt or "")[:280],
-            "dialogue": (scene.dialogue or "")[:180],
+            **shot.staging(),
+            "description": shot.visual_summary,
         }
-        for scene, timing in zip(scenes, timeline)
+        for shot, timing in zip(ordered, timeline)
     ]
     return {
         "scene_number": scenes[0].scene_number,

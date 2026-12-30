@@ -120,6 +120,12 @@ SHOT_PIPELINE_STAGES = {
 }
 
 VIDEO_PIPELINE_STAGES = {
+    "sequence": {
+        "stages": ["motion_planning", "temporal_identity_lock", "color_grade_lock", "final_vlm_review"],
+        "prompt": "one readable action per shot, stable recurring identities, respect each cut and its visible cast",
+        "negative": "unplanned cuts, face morphing, identity swaps, color flicker, extra people",
+        "capabilities": ["motion_control", "temporal_identity", "candidate_review"],
+    },
     "action": {
         "stages": ["motion_planning", "temporal_identity_lock", "action_readability_pass", "final_vlm_review"],
         "prompt": "one readable action arc, stable limbs and facial identity, smooth purposeful motion",

@@ -91,13 +91,15 @@ def cast_names(scene, item: dict) -> list[str]:
     return list(dict.fromkeys(name.strip() for name in visible if isinstance(name, str) and name.strip()))
 
 
-def dialogue_staging(scene, story: dict, visible: list[dict], binding: dict) -> tuple[str, bool, bool]:
+def dialogue_staging(scene, story: dict, visible: list[dict], binding: dict, *,
+                     item: dict | None = None) -> tuple[str, bool, bool]:
     """Resolve speaker, offscreen delivery and a deliberately unoccupied insert.
 
     No loaded character assets does not by itself prove an empty frame. Only a
     current explicit cast list or a matching storyboard binding can do that.
     """
-    item = current_scene(scene, getattr(scene, "project", None))
+    if item is None:
+        item = current_scene(scene, getattr(scene, "project", None))
     people = binding.get("people")
     cast = [str(person.get("name") or "").strip() for person in visible]
     if not cast:
