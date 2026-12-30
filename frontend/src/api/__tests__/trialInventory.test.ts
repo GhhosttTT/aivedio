@@ -29,9 +29,9 @@ describe('trial inventory', () => {
     });
 
     it('does not offer bulk generation against older APIs even with partial coverage', () => {
-        expect(compatibleCatalog({signature_version: 2})).toBe(false);
-        expect(compatibleCatalog({signature_version: 1, guarded_submissions: true})).toBe(false);
-        expect(compatibleCatalog({signature_version: 2, guarded_submissions: true})).toBe(true);
+        expect(compatibleCatalog({signature_version: signatureVersion})).toBe(false);
+        expect(compatibleCatalog({signature_version: 2, guarded_submissions: true})).toBe(false);
+        expect(compatibleCatalog({signature_version: signatureVersion, guarded_submissions: true})).toBe(true);
     });
 
     it('leaves only genuinely absent scenes in the batch', () => {

@@ -317,3 +317,42 @@ def test_finished_media_survives_worker_exit_before_receipt_commit(tmp_path, mon
     assert jobs.current_job(1, 2)["state"] == "completed"
     with pytest.raises(jobs.PreviewConflict, match="已有试拍"):
         jobs.reserve(1, 2, "sig", True)
+
+
+def test_preview_timing_uses_recording_and_frame_budget_when_relevant(tmp_path, monkeypatch):
+    from src.config import settings
+    from src.services.local_previews import scene_signature
+
+    monkeypatch.setattr(media.storage_manager, "base_path", tmp_path)
+    opening = media.storage_manager.get_project_path(1) / "opening.png"
+    opening.write_bytes(b"first")
+    scene = SimpleNamespace(project_id=1, id=3, scene_number=1, image_path=str(opening),
+                            visual_description="雨", dialogue="你来了", character_name="周", image_prompt="rain",
+                            project=None, shot_spec=None, audio_path=None, audio_duration=None)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 1.5)
+    shortened = scene_signature(scene)
+    scene.audio_path = "voice.mp3"
+    scene.audio_duration = 3.7
+    spoken = scene_signature(scene)
+    assert spoken != shortened
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 1.0)
+    assert scene_signature(scene) == spoken
+    scene.audio_duration = 4.2
+    longer = scene_signature(scene)
+    assert longer != spoken
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_MODEL_FPS", settings.GENERATION_VIDEO_MODEL_FPS + 1)
+    assert scene_signature(scene) != longer
+
+
+def test_previous_timing_receipts_are_retained_for_manual_review(tmp_path):
+    from src.services.local_previews import preview_take_status, record_preview
+
+    path = tmp_path / "older.mp4"
+    path.write_bytes(b"old take")
+    record_preview(path, "old", rejection="flash", trimmable=True)
+    sidecar = path.with_suffix(".source.json")
+    prior = {**json.loads(sidecar.read_text()), "signature_version": 2}
+    sidecar.write_text(json.dumps(prior))
+    assert preview_take_status(path, "new")[0] == "outdated"
+    assert path.read_bytes() == b"old take"
+    assert json.loads(sidecar.read_text()) == prior

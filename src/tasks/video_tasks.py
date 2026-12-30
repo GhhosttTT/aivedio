@@ -1525,17 +1525,16 @@ def _render_local_preview(self, project_id: int, scene_id: int, scene_signature:
             raise ValueError("分镜关键帧不存在，请先生成关键帧")
         if _preview_scene_signature(scene) != scene_signature:
             raise ValueError("分镜或关键帧已更新，请重新提交预览")
-        from src.services.local_previews import preview_opening
+        from src.services.local_previews import preview_duration_limit, preview_opening
         opening = str(preview_opening(scene))
         visible = _visible_characters_for_scene(scene, project_id, db)
         plan = VideoDirectorService(provider="local_comfyui").plan_scene(
             scene, project_id, visible, story_contract=_current_scene_story_contract(scene, project_id, db),
         )
-        if not getattr(scene, "audio_path", None) and not ltx_union.independent_scene(scene):
-            seconds = _normalization_duration_for_provider("local_comfyui", None, False, plan, {}, render_mode="preview")
-            if 0 < seconds < plan.target_duration_seconds:
-                frames = 4 * ceil((seconds * plan.fps - 1) / 4) + 1
-                plan = replace(plan, target_duration_seconds=seconds, num_frames=min(plan.num_frames, frames))
+        seconds = preview_duration_limit(scene)
+        if seconds is not None and seconds < plan.target_duration_seconds:
+            frames = 4 * ceil((seconds * plan.fps - 1) / 4) + 1
+            plan = replace(plan, target_duration_seconds=seconds, num_frames=min(plan.num_frames, frames))
         self.update_state(state="PROGRESS", meta={"stage": "rendering"})
         destination = trial_path(project_id, scene_id, self.request.id)
         destination.parent.mkdir(parents=True, exist_ok=True)

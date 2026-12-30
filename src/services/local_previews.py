@@ -8,7 +8,7 @@ import httpx
 
 
 # Bump when the set of inputs to scene_signature changes.
-PREVIEW_SIGNATURE_VERSION = 2
+PREVIEW_SIGNATURE_VERSION = 3
 
 
 def local_device(base_url: str) -> dict | None:
@@ -123,6 +123,17 @@ def preview_opening(scene) -> Path:
     return opening
 
 
+def preview_duration_limit(scene) -> float | None:
+    """Recorded dialogue and motion-controlled shots keep their planned duration."""
+    from src.config import settings
+    from src.services import ltx_union
+
+    if getattr(scene, "audio_path", None) or ltx_union.independent_scene(scene):
+        return None
+    seconds = settings.GENERATION_VIDEO_PREVIEW_SECONDS
+    return seconds if seconds > 0 else None
+
+
 def scene_signature(scene) -> str:
     from src.config import settings
     from src.services.generation_review import fingerprint, file_hash
@@ -134,6 +145,14 @@ def scene_signature(scene) -> str:
         "character_name": scene.character_name, "image_prompt": scene.image_prompt,
         "script": scene.project.script if scene.project else None,
         "shot_spec": getattr(scene, "shot_spec", None),
+        "timing": {
+            "limit": preview_duration_limit(scene),
+            "dialogue_seconds": getattr(scene, "audio_duration", None),
+            "target": settings.GENERATION_VIDEO_TARGET_SECONDS,
+            "fps": max(8, int(settings.GENERATION_VIDEO_MODEL_FPS)),
+            "max_frames": settings.GENERATION_VIDEO_MAX_FRAMES,
+            "max_seconds": settings.GENERATION_VIDEO_MAX_SECONDS,
+        },
         "sampling": settings.video_sampling(None),
         "cfg": settings.GENERATION_VIDEO_CFG,
         "workflow": str(workflow),
@@ -171,7 +190,9 @@ def preview_take_status(path: Path, signature: str | None, *, take: dict | None 
         if not isinstance(stored, dict):
             return "unverified", "试拍记录无效"
         if "signature_version" in stored:
-            if stored["signature_version"] != PREVIEW_SIGNATURE_VERSION:
+            if type(stored["signature_version"]) is int and stored["signature_version"] == 2:
+                return "outdated", "旧版试拍缺少时长依据，请核对后按需重新试拍"
+            if type(stored["signature_version"]) is not int or stored["signature_version"] != PREVIEW_SIGNATURE_VERSION:
                 return "incompatible", "试拍服务签名版本不一致"
             if not stored.get("video_sha256"):
                 return "unverified", "缺少试拍文件摘要"

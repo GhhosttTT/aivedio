@@ -59,10 +59,11 @@ def listener():
 
 
 def healthy(port):
+    from src.services.local_previews import PREVIEW_SIGNATURE_VERSION
     try:
         with HTTP.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
             data = json.load(response)
-            return data.get("status") == "healthy" and data.get("preview_signature_version") == 2
+            return data.get("status") == "healthy" and data.get("preview_signature_version") == PREVIEW_SIGNATURE_VERSION
     except (OSError, ValueError):
         return False
 

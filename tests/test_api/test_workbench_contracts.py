@@ -2838,7 +2838,7 @@ def test_trial_submission_reuses_gpu_job_recovers_receipt_and_guards_reshoots(se
     catalog = client.get("/api/projects/1/local-previews").json()
     assert catalog["guarded_submissions"]
     revision = catalog["inventory"][0]["revision"]
-    body = {"signature_version": 2, "revision": revision, "only_missing": True}
+    body = {"signature_version": catalog["signature_version"], "revision": revision, "only_missing": True}
     assert client.post(url, json={**body, "signature_version": 1}).status_code == 409
     assert client.post(url, json={**body, "revision": "a"*64}).status_code == 409
     submit.assert_not_called()
@@ -3093,3 +3093,43 @@ def test_preview_poll_between_receipt_and_mp4_keeps_the_live_job(setup, monkeypa
     if outcome == "rejected":
         assert result["take_rejected"] and result["error"] == "flash"
     submit.assert_called_once()
+
+
+def test_preview_duration_change_retires_old_take_without_automatic_reshoot(setup, monkeypatch):
+    from src.config import settings
+    from src.services.local_previews import record_preview
+    from src.tasks.video_tasks import preview_scene_video_task
+
+    client, db, _ = setup
+    scene = db.query(Scene).one()
+    root = storage_manager.get_project_path(1)
+    frame = root / "opening.png"
+    frame.write_bytes(b"opening")
+    scene.image_path = str(frame)
+    db.commit()
+    monkeypatch.setattr("src.api.routes.media.local_device", lambda _: None)
+    submit = Mock()
+    monkeypatch.setattr(preview_scene_video_task, "apply_async", submit)
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 3.6)
+    url = "/api/projects/1/scenes/1/local-preview"
+    catalog = "/api/projects/1/local-previews"
+    data = client.get(catalog).json()
+    original = data["inventory"][0]["revision"]
+    clip = root / "previews" / f"scene_{scene.id}_{uuid4()}.mp4"
+    clip.parent.mkdir(exist_ok=True)
+    clip.write_bytes(b"initial cut")
+    record_preview(clip, original)
+    assert client.get(catalog).json()["inventory"][0]["state"] == "ready"
+
+    monkeypatch.setattr(settings, "GENERATION_VIDEO_PREVIEW_SECONDS", 1.5)
+    updated = client.get(catalog).json()
+    row = updated["inventory"][0]
+    assert row["state"] == "outdated" and row["revision"] != original
+    assert not updated["takes"] and len(updated["clips"]) == 1
+    body = {"signature_version": data["signature_version"], "revision": original, "only_missing": False}
+    assert client.post(url, json=body).status_code == 409
+    assert client.post(url, json={**body, "revision": row["revision"], "only_missing": True}).status_code == 409
+    submit.assert_not_called()
+    assert client.post(url, json={**body, "revision": row["revision"]}).status_code == 202
+    submit.assert_called_once()
+    assert clip.read_bytes() == b"initial cut"

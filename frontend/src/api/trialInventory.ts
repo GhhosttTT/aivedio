@@ -1,4 +1,4 @@
-export const signatureVersion = 2;
+export const signatureVersion = 3;
 
 const stateLabels = {
     missing: '待试拍',
